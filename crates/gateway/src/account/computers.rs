@@ -28,6 +28,7 @@ fn daily() -> Amount {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
+    expected_user: Option<UserId>,
     request: RequestKey,
     action: Action,
 }
@@ -481,6 +482,13 @@ impl<'a> Book<'a> {
     }
 
     fn act(&mut self, member: &access::Member, key: &ApiKey, cmd: Command) -> Result<(), Fail> {
+        if cmd
+            .expected_user
+            .as_ref()
+            .is_some_and(|user| *user != member.user)
+        {
+            return Err(AccessError::Forbidden.into());
+        }
         let id = cmd.request;
         if !valid(id.as_str()) {
             return Err(Fail::Http(400, "invalid_request"));
@@ -498,6 +506,22 @@ impl<'a> Book<'a> {
             .is_some()
         {
             return Err(AccessError::Conflict.into());
+        }
+        // M7 publishes this account-local UTC deadline. Never let a paused
+        // subscription prevent a stop, removal, evidence read or replay.
+        if !matches!(
+            cmd.action,
+            Action::Stop { .. } | Action::Remove { .. } | Action::DeleteSnapshot { .. }
+        ) {
+            let pause: Vec<Row> = self
+                .sql
+                .exec("SELECT k,v FROM gateway_meta WHERE k='billing_stop'", None)?
+                .to_array()?;
+            if let Some(deadline) = pause.first()
+                && self.now_ms >= deadline.v.parse::<i64>().map_err(|_| INCONSISTENT)?
+            {
+                return Err(Fail::Http(409, "billing_reconciliation"));
+            }
         }
         let price = self.price(member)?;
         let source_run = |source: &RequestKey| {
@@ -799,7 +823,7 @@ impl<'a> Book<'a> {
         let snapshots:Vec<_> = self.snapshots.values().filter(|s|visible(member,&s.actor))
             .map(|s|json!({"id":s.id,"size":s.size,"name":s.name,"expires":s.expires,"paid":s.paid})).collect();
         Ok(json!({
-            "contract":"gannet.computers.v1","account":self.account,"as_of":self.now,
+            "contract":"gannet.computers.v1","account":self.account,"user":member.user,"as_of":self.now,
             "balance":self.ledger.balance()?,"active":self.active(),"limit":price.limits.computers,
             "starts":price.limits.starts,"saved_slots":price.limits.saved_slots,
             "sizes":Catalog::current().machines.iter().filter(|m| sizes.contains(&m.size)).collect::<Vec<_>>(),
@@ -847,23 +871,26 @@ pub(super) fn handle(
     now: i64,
     op: Operation,
 ) -> Result<(Value, Option<i64>), Fail> {
-    let mut book = Book::open(sql, account, ledger, now)?;
-    let view = match op {
+    let (book, view) = match op {
         Operation::Control(c, clock) => {
+            let mut book = Book::open(sql, account, ledger, now)?;
             let probe = book.set_control(c, clock)?;
             book.refresh()?;
-            book.audit(probe)?
+            let view = book.audit(probe)?;
+            (book, view)
         }
         Operation::User(key, cmd) => {
             let (member, scope) = access::authenticate(sql, account, &key)?;
             if scope == Scope::Models {
                 return Err(AccessError::Forbidden.into());
             }
+            let mut book = Book::open(sql, account, ledger, now)?;
             book.refresh()?;
             if let Some(cmd) = cmd {
                 book.act(&member, &key, cmd)?;
             }
-            book.view(&member)?
+            let view = book.view(&member)?;
+            (book, view)
         }
     };
     book.save_control()?;

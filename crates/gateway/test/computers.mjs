@@ -242,6 +242,9 @@ export async function t9_isolation(t) {
   assert.equal((await control({isolated:true})).attempts.length,0);
   await submit('mine',create());
   const issue = async (by,scope) => (await system(t.base(),'keys/issue',account,{by,scope})).json;
+  const wrongMember = await user(t.base(),path,key,{expected_user:'ben',request:'wrong-member',action:create()});
+  assert.equal(wrongMember.status,403);
+  assert.equal((await submit()).user,'ana');
   const models = await issue('ana','models');
   assert.equal((await user(t.base(),path,models.token,null,'GET')).status,403);
   assert.equal((await user(t.base(),path,null,null,'GET')).status,401);
