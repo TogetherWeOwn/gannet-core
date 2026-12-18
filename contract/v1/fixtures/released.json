@@ -1,0 +1,26 @@
+{
+  "contract": "gannet.receipt.v1",
+  "account": "acct_fixture",
+  "request": "req-released",
+  "event": "evt-released",
+  "sequence": 7,
+  "recorded_at_ms": 1797573600000,
+  "price_version": "2026-12-18",
+  "item": {
+    "kind": "machine",
+    "size": "default"
+  },
+  "status": "released",
+  "reason": "not_dispatched",
+  "released": {
+    "monthly": "0.100000000000",
+    "wallet": "0.000000000000",
+    "total": "0.100000000000"
+  },
+  "balance": {
+    "monthly": "0.980000000000",
+    "wallet": "5.000000000000",
+    "held": "0.010000000000",
+    "spendable": "5.980000000000"
+  }
+}

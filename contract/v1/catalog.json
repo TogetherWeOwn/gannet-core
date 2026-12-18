@@ -1,0 +1,155 @@
+{
+  "contract": "gannet.catalog.v1",
+  "price_version": "2026-12-18",
+  "currency": "USD",
+  "amount_decimals": 12,
+  "rounding": "floor_per_line",
+  "models": [
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "input": "0.095000000000",
+      "output": "0.380000000000",
+      "cached": "0.004800000000",
+      "status": "pilot"
+    },
+    {
+      "id": "deepseek-flash-1017",
+      "name": "DeepSeek Flash 1017",
+      "input": "0.095000000000",
+      "output": "0.380000000000",
+      "cached": "0.004800000000",
+      "status": "pilot_after_version_check"
+    },
+    {
+      "id": "qwen3.8-27b",
+      "name": "Qwen3.8 27B",
+      "input": "0.063000000000",
+      "output": "1.970000000000",
+      "cached": "0.016000000000",
+      "status": "pilot"
+    },
+    {
+      "id": "glm-5.3-flash-fenrirone",
+      "name": "GLM 5.3 Flash · FenrirOne",
+      "input": "0.115000000000",
+      "output": "0.380000000000",
+      "cached": "0.021000000000",
+      "status": "conditional"
+    },
+    {
+      "id": "glm-5.3-flash-openscale",
+      "name": "GLM 5.3 Flash · OpenScale",
+      "input": "0.190000000000",
+      "output": "0.630000000000",
+      "cached": "0.038000000000",
+      "status": "find_cheaper_supply"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "input": "0.480000000000",
+      "output": "14.200000000000",
+      "cached": "0.315000000000",
+      "status": "only_for_suitable_workloads"
+    },
+    {
+      "id": "amazon-ergo-1.0",
+      "name": "Amazon Ergo 1.0",
+      "input": "1.260000000000",
+      "output": "2.370000000000",
+      "cached": "0.032000000000",
+      "status": "hold_general_offer"
+    },
+    {
+      "id": "minimax-m4",
+      "name": "MiniMax M4",
+      "input": "1.200000000000",
+      "output": "4.640000000000",
+      "cached": "0.075000000000",
+      "status": "find_cheaper_supply"
+    },
+    {
+      "id": "muse-ember-1.1",
+      "name": "Muse Ember 1.1",
+      "input": "0.111000000000",
+      "output": "0.551000000000",
+      "cached": "0.003200000000",
+      "status": "find_cheaper_supply"
+    }
+  ],
+  "machines": [
+    {
+      "size": "small",
+      "hourly": "0.050000000000"
+    },
+    {
+      "size": "default",
+      "hourly": "0.100000000000"
+    },
+    {
+      "size": "large",
+      "hourly": "0.200000000000"
+    },
+    {
+      "size": "extra_large",
+      "hourly": "0.400000000000"
+    }
+  ],
+  "tiers": [
+    {
+      "seat_price": "20.000000000000",
+      "monthly_credit": "20.000000000000",
+      "calls_per_minute": 5,
+      "tokens_per_minute": 500000,
+      "streams": 2,
+      "computers": 1,
+      "saved_slots": 0
+    },
+    {
+      "seat_price": "100.000000000000",
+      "monthly_credit": "105.000000000000",
+      "calls_per_minute": 15,
+      "tokens_per_minute": 1500000,
+      "streams": 5,
+      "computers": 3,
+      "saved_slots": 1
+    },
+    {
+      "seat_price": "250.000000000000",
+      "monthly_credit": "268.000000000000",
+      "calls_per_minute": 30,
+      "tokens_per_minute": 3000000,
+      "streams": 10,
+      "computers": 6,
+      "saved_slots": 2
+    },
+    {
+      "seat_price": "500.000000000000",
+      "monthly_credit": "545.000000000000",
+      "calls_per_minute": 50,
+      "tokens_per_minute": 5000000,
+      "streams": 16,
+      "computers": 10,
+      "saved_slots": 4
+    },
+    {
+      "seat_price": "1000.000000000000",
+      "monthly_credit": "1110.000000000000",
+      "calls_per_minute": 75,
+      "tokens_per_minute": 7500000,
+      "streams": 24,
+      "computers": 16,
+      "saved_slots": 8
+    },
+    {
+      "seat_price": "2000.000000000000",
+      "monthly_credit": "2250.000000000000",
+      "calls_per_minute": 100,
+      "tokens_per_minute": 10000000,
+      "streams": 32,
+      "computers": 24,
+      "saved_slots": 16
+    }
+  ]
+}

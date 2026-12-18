@@ -1,0 +1,150 @@
+use std::borrow::Cow;
+use std::fmt;
+use std::str::FromStr;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+const PICO_PER_USD: u64 = 1_000_000_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Amount(u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("amount overflow")]
+pub struct Overflow;
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "invalid amount {0:?}: expected digits, a dot and exactly 12 decimals, at most 9223372.036854775807"
+)]
+pub struct ParseAmountError(String);
+
+impl Amount {
+    pub const ZERO: Amount = Amount(0);
+    pub const MAX: Amount = Amount(i64::MAX as u64);
+
+    pub const fn from_pico(pico: u64) -> Result<Amount, Overflow> {
+        if pico > i64::MAX as u64 {
+            Err(Overflow)
+        } else {
+            Ok(Amount(pico))
+        }
+    }
+
+    pub(crate) const fn from_micros(micros: u64) -> Amount {
+        Amount(micros * 1_000_000)
+    }
+
+    pub const fn pico(self) -> u64 {
+        self.0
+    }
+
+    pub fn checked_add(self, other: Amount) -> Result<Amount, Overflow> {
+        Amount::from_pico(self.0.checked_add(other.0).ok_or(Overflow)?)
+    }
+
+    pub fn checked_sub(self, other: Amount) -> Option<Amount> {
+        self.0.checked_sub(other.0).map(Amount)
+    }
+
+    pub fn parse(s: &str) -> Result<Amount, ParseAmountError> {
+        let invalid = || ParseAmountError(s.to_owned());
+        let (whole, frac) = s.split_once('.').ok_or_else(invalid)?;
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        if !digits(whole) || !digits(frac) || frac.len() != 12 {
+            return Err(invalid());
+        }
+        let whole: u64 = whole.parse().map_err(|_| invalid())?;
+        let frac: u64 = frac.parse().map_err(|_| invalid())?;
+        let pico = whole
+            .checked_mul(PICO_PER_USD)
+            .and_then(|w| w.checked_add(frac))
+            .ok_or_else(invalid)?;
+        Amount::from_pico(pico).map_err(|_| invalid())
+    }
+}
+
+impl fmt::Display for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{:012}", self.0 / PICO_PER_USD, self.0 % PICO_PER_USD)
+    }
+}
+
+impl FromStr for Amount {
+    type Err = ParseAmountError;
+    fn from_str(s: &str) -> Result<Amount, ParseAmountError> {
+        Amount::parse(s)
+    }
+}
+
+impl Serialize for Amount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Amount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Amount, D::Error> {
+        let s = Cow::<str>::deserialize(deserializer)?;
+        Amount::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for Amount {
+    fn schema_name() -> Cow<'static, str> {
+        "Amount".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807. A string, never a JSON number.",
+            "type": "string",
+            "pattern": "^[0-9]+\\.[0-9]{12}$"
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_form_has_exactly_twelve_decimals() {
+        assert_eq!(Amount(760_000_000).to_string(), "0.000760000000");
+        assert_eq!(Amount::MAX.to_string(), "9223372.036854775807");
+        assert_eq!(Amount::parse("0.000760000000"), Ok(Amount(760_000_000)));
+        assert_eq!(Amount::parse("9223372.036854775807"), Ok(Amount::MAX));
+        for bad in [
+            "9223372.036854775808",
+            "0.00076",
+            "0.0007600000000",
+            "-0.000760000000",
+            "+0.000760000000",
+            "1e3.000000000000",
+            ".000760000000",
+            "1",
+            "",
+            "0.00076000000a",
+            "99999999999999999999.000000000000",
+        ] {
+            assert!(Amount::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn checked_arithmetic_never_wraps() {
+        assert_eq!(Amount::MAX.checked_add(Amount(1)), Err(Overflow));
+        assert_eq!(Amount(1).checked_sub(Amount(2)), None);
+        assert_eq!(Amount::from_pico(i64::MAX as u64 + 1), Err(Overflow));
+    }
+
+    #[test]
+    fn json_is_a_string() {
+        assert_eq!(
+            serde_json::to_string(&Amount(4_800)).unwrap(),
+            "\"0.000000004800\""
+        );
+        assert!(serde_json::from_str::<Amount>("760000000").is_err());
+    }
+}
