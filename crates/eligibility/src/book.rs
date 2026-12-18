@@ -8,8 +8,8 @@ use crate::money::{Overflow, Usd};
 use crate::projection::Projection;
 use crate::quantity::Quantities;
 use crate::reason::Reason;
-use crate::record::{Authority, Claim};
-use crate::supply::{ModelId, Service, Supply};
+use crate::record::{Authority, Claim, RecordProblem};
+use crate::supply::{ModelId, PoolId, Service, Supply};
 use crate::tier::{Contract, Feature, Seats, Tier};
 
 id!(ContractId);
@@ -251,6 +251,7 @@ struct Gate {
     reasons: Vec<Reason>,
     consulted: Vec<Basis>,
     claims: Vec<Claim>,
+    counted: Vec<(PoolId, Service)>,
 }
 
 impl Gate {
@@ -297,6 +298,12 @@ impl Gate {
                     self.reasons.extend(assessment.reasons);
                     self.consulted.extend(assessment.consulted);
                     self.claims.extend(assessment.claims);
+                    self.counted.extend(
+                        assessment
+                            .pools
+                            .into_iter()
+                            .map(|pool| (pool, service.clone())),
+                    );
                     assessment.burst_headroom
                 }
                 Err(overflow) => {
@@ -309,7 +316,36 @@ impl Gate {
         headroom
     }
 
+    /// Trusted records that stand against the caller hold the sale. Claims they merely fail to
+    /// prove are withheld.
     fn decide(mut self, authority: Option<&Authority<'_>>) -> Decision {
+        let mut withheld = Vec::new();
+        match authority {
+            None => withheld.push(Reason::LiveAuthorityAbsent),
+            Some(Authority { decision, registry }) => {
+                for (pool, service) in &self.counted {
+                    for claim in registry.refuted_routes(pool, service) {
+                        self.reasons.push(Reason::Record {
+                            claim: claim.to_string(),
+                            problem: RecordProblem::Refuted,
+                        });
+                    }
+                }
+                for claim in &self.claims {
+                    if let Err(problem) = registry.check(claim, decision) {
+                        let reason = Reason::Record {
+                            claim: claim.to_string(),
+                            problem,
+                        };
+                        if problem.holds() {
+                            self.reasons.push(reason);
+                        } else {
+                            withheld.push(reason);
+                        }
+                    }
+                }
+            }
+        }
         self.reasons.sort();
         self.reasons.dedup();
         if !self.reasons.is_empty() {
@@ -318,22 +354,8 @@ impl Gate {
             };
         }
         let weakest = self.consulted.into_iter().min().unwrap_or(Basis::Synthetic);
-        let mut withheld = Vec::new();
         if !weakest.is_live_grade() {
             withheld.push(Reason::EvidenceNotLiveGrade { weakest });
-        }
-        match authority {
-            None => withheld.push(Reason::LiveAuthorityAbsent),
-            Some(authority) => {
-                for claim in &self.claims {
-                    if let Err(problem) = authority.registry.check(claim, authority.decision) {
-                        withheld.push(Reason::Record {
-                            claim: claim.to_string(),
-                            problem,
-                        });
-                    }
-                }
-            }
         }
         withheld.sort();
         withheld.dedup();

@@ -1,6 +1,6 @@
 //! Live authority rests on records held by a trusted registry. Outside tests no registry can be
 //! built, so no sale is authorized until M9 supplies a verified record source.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::cash::CashPosition;
@@ -8,13 +8,15 @@ use crate::evidence::Basis;
 use crate::launch::LaunchCheck;
 use crate::projection::Projection;
 use crate::quantity::Quantities;
-use crate::supply::{ModelId, PoolId, RouteCheck, RouteId, UpstreamId};
+use crate::supply::{ModelId, PoolId, RouteCheck, RouteId, Service, UpstreamId};
 use crate::tier::{Feature, Tier};
 
 id!(SourceId);
 id!(DecisionId);
 
-/// What a record attests, with the exact values a decision relies on.
+/// What a record attests, with the exact values a decision relies on. A route's claims name the
+/// pool it reaches and the service it carries, so a record for one route never vouches for it
+/// in another pool or for another service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Claim {
     /// The decision opens this tier for sale.
@@ -23,12 +25,21 @@ pub enum Claim {
     Launch(LaunchCheck),
     Feature(Feature),
     Route {
+        pool: PoolId,
         route: RouteId,
+        service: Service,
         check: RouteCheck,
     },
     RouteCost {
+        pool: PoolId,
         route: RouteId,
+        service: Service,
         cost_bp: u64,
+    },
+    /// Every route the pool has, with the service each carries.
+    PoolRoutes {
+        pool: PoolId,
+        routes: BTreeMap<RouteId, Service>,
     },
     PoolUpstream {
         pool: PoolId,
@@ -50,8 +61,11 @@ impl fmt::Display for Claim {
             Claim::Catalog(_) => f.write_str("catalog"),
             Claim::Launch(check) => write!(f, "launch={}", check.name()),
             Claim::Feature(feature) => write!(f, "feature={}", feature.name()),
-            Claim::Route { route, check } => write!(f, "route={route} check={}", check.name()),
+            Claim::Route { route, check, .. } => {
+                write!(f, "route={route} check={}", check.name())
+            }
             Claim::RouteCost { route, .. } => write!(f, "route_cost={route}"),
+            Claim::PoolRoutes { pool, .. } => write!(f, "pool_routes={pool}"),
             Claim::PoolUpstream { pool, .. } => write!(f, "pool_upstream={pool}"),
             Claim::PoolCapacity { pool, .. } => write!(f, "pool_capacity={pool}"),
             Claim::Cash(_) => f.write_str("cash"),
@@ -78,7 +92,8 @@ pub struct Record {
     pub verdict: Verdict,
 }
 
-/// Why a consulted claim has no usable record. Later variants got further through the checks.
+/// Why a consulted claim has no usable record. Up to `WrongDecision`, later variants got further
+/// through the checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RecordProblem {
     Absent,
@@ -88,6 +103,15 @@ pub enum RecordProblem {
     Refuted,
     NotLiveGrade,
     WrongDecision,
+    /// A trusted, current record supports another value for the claim's subject.
+    Contradicted,
+}
+
+impl RecordProblem {
+    /// Trusted, current records stand against the claim, so the sale is held, not just withheld.
+    pub fn holds(self) -> bool {
+        matches!(self, RecordProblem::Refuted | RecordProblem::Contradicted)
+    }
 }
 
 /// Records from trusted sources, read at one instant. It has no public constructor, so code
@@ -126,10 +150,12 @@ impl Registry {
     }
 
     /// A claim passes when a trusted, current, live-grade record for `decision` supports its
-    /// exact values and no trusted, current record refutes them.
+    /// exact values, and no trusted, current record refutes them or supports other values for the
+    /// same subject. Records speak for the world, so those two count whatever their decision or basis.
     pub(crate) fn check(&self, claim: &Claim, decision: &DecisionId) -> Result<(), RecordProblem> {
         let subject = claim.to_string();
         let mut supported = false;
+        let mut against = None;
         let mut closest = RecordProblem::Absent;
         for record in self
             .records
@@ -138,11 +164,37 @@ impl Registry {
         {
             match self.judge(record, claim, decision) {
                 Ok(()) => supported = true,
-                Err(RecordProblem::Refuted) => return Err(RecordProblem::Refuted),
+                Err(problem) if problem.holds() => against = against.max(Some(problem)),
                 Err(problem) => closest = closest.max(problem),
             }
         }
-        if supported { Ok(()) } else { Err(closest) }
+        match against {
+            Some(problem) => Err(problem),
+            None if supported => Ok(()),
+            None => Err(closest),
+        }
+    }
+
+    /// Trusted, current refutations of any route check the records place in `pool` for `service`,
+    /// and of any upstream check there. Each excludes the pool, whatever routes the caller lists.
+    pub(crate) fn refuted_routes<'r>(
+        &'r self,
+        pool: &'r PoolId,
+        service: &'r Service,
+    ) -> impl Iterator<Item = &'r Claim> {
+        self.records
+            .iter()
+            .filter(|r| r.verdict == Verdict::Refutes && self.speaks(r))
+            .map(|r| &r.claim)
+            .filter(move |claim| {
+                matches!(claim, Claim::Route { pool: p, service: s, check, .. }
+                    if p == pool && (s == service || *check == RouteCheck::Upstream))
+            })
+    }
+
+    fn speaks(&self, record: &Record) -> bool {
+        self.trusted.contains(&record.source)
+            && (record.valid_from..record.valid_until).contains(&self.now)
     }
 
     fn judge(
@@ -152,7 +204,11 @@ impl Registry {
         decision: &DecisionId,
     ) -> Result<(), RecordProblem> {
         if record.claim != *claim {
-            Err(RecordProblem::WrongValue)
+            if record.verdict == Verdict::Supports && self.speaks(record) {
+                Err(RecordProblem::Contradicted)
+            } else {
+                Err(RecordProblem::WrongValue)
+            }
         } else if !self.trusted.contains(&record.source) {
             Err(RecordProblem::Unverifiable)
         } else if !(record.valid_from..record.valid_until).contains(&self.now) {

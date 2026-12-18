@@ -6,7 +6,15 @@
 
 - `HELD` lists every reason the sale fails. No gate short circuits.
 - `QUALIFIED` means every rule passes on the evidence given, but the sale is not permitted. The withheld reasons say what is still needed.
-- `AUTHORIZED` also requires an `Authority`: a decision id and a trusted `Registry`. Every claim the sale consulted needs a record in that registry. The record must match the claim's exact values and come from a trusted source. It must be valid now, live-grade (`SupplierWritten` or `Measured`) and bound to that decision. No trusted record may refute the claim. Claims cover the tier, catalog, launch checks, features, route checks and costs, pool upstreams and capacities, cash and projection.
+- `AUTHORIZED` also requires an `Authority`: a decision id and a trusted `Registry`. Every claim the sale consulted needs a record in that registry. The record must match the claim's exact values and come from a trusted source. It must be valid now, live-grade (`SupplierWritten` or `Measured`) and bound to that decision. Claims cover the tier, catalog, launch checks, features, route checks and costs, each pool's full route list, upstream and capacity, cash and projection.
+
+The caller proposes the supply, and the registry decides it. Each route check and cost names the route's pool and service, so a record for a route never vouches for it in another pool or for another model. Each counted pool's claim lists every route the caller gives it. Records speak for the world, so trusted, current records hold the sale whatever their decision or basis when they:
+
+- refute a consulted claim,
+- support another value for its subject, such as a second upstream or a longer route list, or
+- refute a check on any route they place in a counted pool for that service, or any route's `upstream` check there, even a route the caller left out.
+
+Records about pools the sale does not count, models it does not sell, or other subjects do not affect it.
 
 `Registry` has no public constructor. Until M9 supplies a verified record source, code outside this crate's own unit tests can reach at most `QUALIFIED`. Every sale stays held.
 
@@ -55,12 +63,13 @@ cargo test --offline --locked
 | `EVIDENCE_NOT_LIVE_GRADE` | Withheld. The weakest consulted basis is synthetic, simulation or research. |
 | `LIVE_AUTHORITY_ABSENT` | Withheld. No `Authority` was given. |
 | `RECORD_ABSENT` | Withheld. No record exists for the named claim. `RECORD_ABSENT tier=usd250` means the decision does not open that tier. |
-| `RECORD_WRONG_VALUE` | Withheld. A record names the claim's subject with other values, for example another upstream or capacity. |
+| `RECORD_WRONG_VALUE` | Withheld. The only records for the claim's subject carry other values and are untrusted, expired or refuting. |
 | `RECORD_UNVERIFIABLE` | Withheld. The only matching record comes from an untrusted source. |
 | `RECORD_EXPIRED` | Withheld. The matching record is outside its validity window. |
-| `RECORD_REFUTED` | Withheld. A trusted, current record refutes the claim, whatever else supports it. |
+| `RECORD_REFUTED` | Held. A trusted, current record refutes the claim, or a check on a route in a counted pool, whatever else supports it. |
 | `RECORD_NOT_LIVE_GRADE` | Withheld. The matching record is synthetic, simulation or research. |
 | `RECORD_WRONG_DECISION` | Withheld. The matching record belongs to another decision. |
+| `RECORD_CONTRADICTED` | Held. A trusted, current record supports other values for the claim's subject, for example another upstream, pool, service or route list. |
 
 Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL`.
 

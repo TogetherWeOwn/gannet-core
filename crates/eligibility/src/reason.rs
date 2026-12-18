@@ -75,7 +75,7 @@ pub enum Reason {
         weakest: Basis,
     },
     LiveAuthorityAbsent,
-    /// No trusted record proves `claim`, named by its subject.
+    /// No trusted record proves `claim`, named by its subject, or trusted records stand against it.
     Record {
         claim: String,
         problem: RecordProblem,
@@ -83,7 +83,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const CODES: [&'static str; 26] = [
+    pub const CODES: [&'static str; 27] = [
         "LAUNCH_CHECK_MISSING",
         "LAUNCH_CHECK_REFUTED",
         "FEATURE_EVIDENCE_MISSING",
@@ -110,6 +110,7 @@ impl Reason {
         "RECORD_REFUTED",
         "RECORD_NOT_LIVE_GRADE",
         "RECORD_WRONG_DECISION",
+        "RECORD_CONTRADICTED",
     ];
 
     pub(crate) fn launch_gap(check: LaunchCheck, gap: Gap) -> Reason {

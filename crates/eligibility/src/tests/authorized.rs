@@ -44,6 +44,17 @@ fn record_reason(claim: &Claim, problem: RecordProblem) -> Reason {
     }
 }
 
+/// Held when trusted records stand against the claim, otherwise withheld.
+#[track_caller]
+fn assert_record_problem(decision: &Decision, claim: &Claim, problem: RecordProblem) {
+    let reasons = if problem.holds() {
+        held_reasons(decision)
+    } else {
+        withheld(decision)
+    };
+    assert_eq!(reasons, [record_reason(claim, problem)], "{claim}");
+}
+
 #[test]
 fn authorization_trusted_live_records_for_every_claim_authorize() {
     let book = SalesBook::default();
@@ -71,13 +82,14 @@ fn authorization_trusted_live_records_for_every_claim_authorize() {
 fn authorization_every_consulted_claim_needs_its_own_record() {
     let world = two_route_world(LIVE);
     let records = proven(&SalesBook::default(), &usd100(), &world);
-    let kinds: [fn(&Claim) -> bool; 10] = [
+    let kinds: [fn(&Claim) -> bool; 11] = [
         |c| matches!(c, Claim::Tier(Tier::Usd100)),
         |c| matches!(c, Claim::Catalog(_)),
         |c| matches!(c, Claim::Launch(_)),
         |c| matches!(c, Claim::Feature(_)),
         |c| matches!(c, Claim::Route { .. }),
         |c| matches!(c, Claim::RouteCost { .. }),
+        |c| matches!(c, Claim::PoolRoutes { .. }),
         |c| matches!(c, Claim::PoolUpstream { .. }),
         |c| matches!(c, Claim::PoolCapacity { .. }),
         |c| matches!(c, Claim::Cash(_)),
@@ -147,8 +159,13 @@ fn authorization_a_record_must_be_trusted_current_live_grade_supporting_and_for_
             let mut spoiled = records.clone();
             spoil(&mut spoiled[i]);
             let decision = preview_with(spoiled, &usd100(), &world);
+            let reasons = if problem.holds() {
+                held_reasons(&decision)
+            } else {
+                withheld(&decision)
+            };
             assert_eq!(
-                withheld(&decision),
+                reasons,
                 [record_reason(&record.claim, problem)],
                 "{name} {}",
                 record.claim
@@ -163,41 +180,60 @@ fn other_value(claim: &Claim) -> Option<Claim> {
         Claim::Catalog(models) => {
             models.insert(ModelId::parse(MODEL_B).unwrap());
         }
-        Claim::RouteCost { cost_bp, .. } => *cost_bp -= 1,
+        Claim::Route { pool, .. } => *pool = PoolId::parse("syn-pool-other").unwrap(),
+        Claim::RouteCost { service, .. } => *service = model(MODEL_B),
+        Claim::PoolRoutes { routes, .. } => {
+            routes.pop_last();
+        }
         Claim::PoolUpstream { upstream, .. } => {
             *upstream = UpstreamId::parse("syn-up-other").unwrap();
         }
         Claim::PoolCapacity { capacity, .. } => capacity.0[0] += 1,
         Claim::Cash(position) => position.available = position.available.checked_add(dollars(1))?,
         Claim::Projection(projection) => projection.fixed_cost = dollars(1),
-        Claim::Tier(_) | Claim::Launch(_) | Claim::Feature(_) | Claim::Route { .. } => {
-            return None;
-        }
+        Claim::Tier(_) | Claim::Launch(_) | Claim::Feature(_) => return None,
     }
     Some(other)
 }
 
 #[test]
-fn authorization_a_record_of_different_values_is_wrong() {
+fn authorization_a_trusted_record_of_different_values_contradicts_the_claim() {
     let world = two_route_world(LIVE);
     let records = proven(&SalesBook::default(), &usd100(), &world);
-    let mut checked = 0;
+    let mut checked = std::collections::HashSet::new();
     for (i, record) in records.iter().enumerate() {
         let Some(other) = other_value(&record.claim) else {
             continue;
         };
-        let mut wrong = records.clone();
-        wrong[i].claim = other;
-        let decision = preview_with(wrong, &usd100(), &world);
-        assert_eq!(
-            withheld(&decision),
-            [record_reason(&record.claim, RecordProblem::WrongValue)],
-            "{}",
-            record.claim
-        );
-        checked += 1;
+        let mut instead = records.clone();
+        instead[i].claim = other.clone();
+        let decision = preview_with(instead.clone(), &usd100(), &world);
+        assert_record_problem(&decision, &record.claim, RecordProblem::Contradicted);
+
+        let mut alongside = records.clone();
+        alongside.push(instead[i].clone());
+        let decision = preview_with(alongside, &usd100(), &world);
+        assert_record_problem(&decision, &record.claim, RecordProblem::Contradicted);
+
+        for silent in [
+            |r: &mut Record| r.source = SourceId::parse("syn-source-research").unwrap(),
+            |r: &mut Record| r.valid_until = NOW,
+            |r: &mut Record| r.verdict = Verdict::Refutes,
+        ] {
+            let mut unheard = instead.clone();
+            silent(&mut unheard[i]);
+            let decision = preview_with(unheard.clone(), &usd100(), &world);
+            assert_record_problem(&decision, &record.claim, RecordProblem::WrongValue);
+
+            unheard.push(records[i].clone());
+            assert_eq!(
+                preview_with(unheard, &usd100(), &world),
+                Decision::Authorized
+            );
+        }
+        checked.insert(std::mem::discriminant(&record.claim));
     }
-    assert!(checked >= 6);
+    assert_eq!(checked.len(), 8);
 }
 
 #[test]
@@ -215,10 +251,7 @@ fn authorization_records_cannot_split_one_upstream_into_two_groups() {
         upstream: UpstreamId::parse("syn-up-a").unwrap(),
     };
     let decision = preview_with(records, &usd20(), &world);
-    assert_eq!(
-        withheld(&decision),
-        [record_reason(&claimed, RecordProblem::WrongValue)]
-    );
+    assert_record_problem(&decision, &claimed, RecordProblem::Contradicted);
 }
 
 #[test]
@@ -237,10 +270,7 @@ fn authorization_a_trusted_refutation_outweighs_a_supporting_record() {
         ..cash.clone()
     });
     let decision = preview_with(records.clone(), &usd20(), &world);
-    assert_eq!(
-        withheld(&decision),
-        [record_reason(&cash.claim, RecordProblem::Refuted)]
-    );
+    assert_record_problem(&decision, &cash.claim, RecordProblem::Refuted);
 
     let untrusted = records.last_mut().unwrap();
     untrusted.source = SourceId::parse("syn-source-research").unwrap();

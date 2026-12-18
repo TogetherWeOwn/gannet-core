@@ -140,15 +140,19 @@ impl Route {
         }
     }
 
-    fn claims(&self) -> impl Iterator<Item = Claim> + '_ {
+    fn claims<'a>(&'a self, pool: &'a PoolId) -> impl Iterator<Item = Claim> + 'a {
         let checks = RouteCheck::required(&self.service)
             .iter()
             .map(|&check| Claim::Route {
+                pool: pool.clone(),
                 route: self.id.clone(),
+                service: self.service.clone(),
                 check,
             });
         let cost = self.cost_bp.map(|cost_bp| Claim::RouteCost {
+            pool: pool.clone(),
             route: self.id.clone(),
+            service: self.service.clone(),
             cost_bp,
         });
         checks.chain(cost)
@@ -198,8 +202,10 @@ pub struct Assessment {
     pub reasons: Vec<Reason>,
     /// The basis of every check on every route counted in an eligible pool.
     pub consulted: Vec<Basis>,
-    /// Every fact that counting those pools relied on.
+    /// Every fact that counting those pools relied on, each pool's full route list included.
     pub claims: Vec<Claim>,
+    /// The pools counted. A trusted refutation of any route in one holds the sale.
+    pub pools: Vec<PoolId>,
     /// Capacity left after the worst group loss and the reserved base.
     pub burst_headroom: Quantities,
 }
@@ -236,6 +242,7 @@ impl Supply {
         let mut excluded = Vec::new();
         let mut consulted = Vec::new();
         let mut claims = Vec::new();
+        let mut pools = Vec::new();
         let mut eligible: Vec<(&UpstreamId, &Quantities)> = Vec::new();
 
         for pool in self.pools.values() {
@@ -256,7 +263,7 @@ impl Supply {
                     Ok(route_bases) => {
                         eligible_routes += 1;
                         bases.extend(route_bases);
-                        pool_claims.extend(route.claims());
+                        pool_claims.extend(route.claims(&pool.id));
                     }
                     Err(reasons) => {
                         refuted |= reasons
@@ -282,8 +289,17 @@ impl Supply {
                 }),
                 Some(upstream) if capacity_known && eligible_routes > 0 && !refuted => {
                     eligible.push((upstream, &pool.capacity));
+                    pools.push(pool.id.clone());
                     consulted.extend(bases);
                     claims.extend(pool_claims);
+                    claims.push(Claim::PoolRoutes {
+                        pool: pool.id.clone(),
+                        routes: pool
+                            .routes
+                            .iter()
+                            .map(|r| (r.id.clone(), r.service.clone()))
+                            .collect(),
+                    });
                     claims.push(Claim::PoolUpstream {
                         pool: pool.id.clone(),
                         upstream: upstream.clone(),
@@ -348,6 +364,7 @@ impl Supply {
             reasons,
             consulted,
             claims,
+            pools,
             burst_headroom,
         })
     }

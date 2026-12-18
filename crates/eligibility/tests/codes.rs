@@ -173,6 +173,10 @@ fn samples() -> Vec<(Reason, &'static str)> {
             record("route_cost=syn-route-b", RecordProblem::WrongDecision),
             "RECORD_WRONG_DECISION route_cost=syn-route-b",
         ),
+        (
+            record("pool_routes=syn-pool-b", RecordProblem::Contradicted),
+            "RECORD_CONTRADICTED pool_routes=syn-pool-b",
+        ),
     ]
 }
 
