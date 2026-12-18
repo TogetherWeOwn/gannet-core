@@ -24,7 +24,9 @@
     },
     "recorded_at_ms": {
       "type": "integer",
-      "format": "int64"
+      "format": "int64",
+      "maximum": 9007199254740991,
+      "minimum": -9007199254740991
     },
     "request": {
       "$ref": "#/$defs/RequestKey"
@@ -32,6 +34,7 @@
     "sequence": {
       "type": "integer",
       "format": "uint64",
+      "maximum": 9007199254740991,
       "minimum": 0
     }
   },
@@ -228,6 +231,7 @@
         "sequence": {
           "type": "integer",
           "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         }
       },
@@ -298,6 +302,7 @@
         "quantity": {
           "type": "integer",
           "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         },
         "unit_price": {
