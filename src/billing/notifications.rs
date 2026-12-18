@@ -1,0 +1,439 @@
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Amount, Billing, CENT, Context, Error, Next, Order, PRICE_VERSION, Payment, Purchase, Quote,
+    State, Subscription, TERM_MS, View, cents, check_key, period,
+};
+use crate::receipt::AccountId;
+
+/// A normalized fixture delivered over the signed synthetic system channel.
+/// No payment details or external processor credentials cross this boundary.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Notification {
+    pub account: AccountId,
+    pub currency: String,
+    pub price_version: String,
+    pub delivery: String,
+    pub event: Event,
+    pub clock_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Event {
+    Pending {
+        key: String,
+    },
+    Failed {
+        key: String,
+    },
+    Paid {
+        key: String,
+        payment: String,
+        amount: Amount,
+        fee: Amount,
+        settled: bool,
+    },
+    Settled {
+        key: String,
+        payment: String,
+        net: Amount,
+    },
+    Refund {
+        key: String,
+        payment: String,
+        refund: String,
+        amount: Amount,
+    },
+    Trigger {
+        key: String,
+    },
+    Boundary {
+        key: String,
+        end_ms: i64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub gross: Amount,
+    pub fees: Amount,
+    pub refunds: Amount,
+    pub pending_net: Amount,
+    #[serde(serialize_with = "signed")]
+    pub net_pico: i64,
+    #[serde(serialize_with = "signed")]
+    pub suspense_pico: i64,
+}
+
+// Signed totals stay decimal strings through the Worker binding.
+fn signed<S: serde::Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+impl Billing {
+    pub fn report(&self) -> Result<Report, Error> {
+        let mut totals = Report::default();
+        for order in self.orders.values() {
+            let i = &order.invoice;
+            totals.refunds = totals.refunds.checked_add(i.refund)?;
+            if let Some(p) = &order.payment {
+                totals.gross = totals.gross.checked_add(i.due)?;
+                totals.fees = totals.fees.checked_add(p.fee)?;
+                if !i.settled {
+                    totals.pending_net = totals
+                        .pending_net
+                        .checked_add(i.due.checked_sub(p.fee).ok_or(Error::Invalid)?)?;
+                }
+            }
+            if i.state == State::Review || (i.refund != Amount::ZERO && order.payment.is_none()) {
+                let pending = if order.payment.is_some() && i.grant == Amount::ZERO {
+                    i.due.pico() as i64
+                } else {
+                    0
+                };
+                totals.suspense_pico = totals
+                    .suspense_pico
+                    .checked_add(pending - i.refund.pico() as i64)
+                    .ok_or(Error::Overflow)?;
+            }
+        }
+        totals.net_pico = (totals.gross.pico() as i64 - totals.fees.pico() as i64)
+            .checked_sub(totals.refunds.pico() as i64)
+            .ok_or(Error::Overflow)?;
+        Ok(totals)
+    }
+
+    pub fn notify(&mut self, ctx: &Context, input: Notification) -> Result<View, Error> {
+        if input.account != ctx.account
+            || input.currency != "USD"
+            || input.price_version != PRICE_VERSION
+        {
+            return Err(Error::Invalid);
+        }
+        check_key(&input.delivery)?;
+        if let Some(event) = self.deliveries.get(&input.delivery) {
+            if event != &input.event {
+                return Err(Error::Conflict);
+            }
+            return self.view(ctx, None);
+        }
+        let mut next = self.clone();
+        let mut ctx = ctx.clone();
+        match &input.event {
+            Event::Trigger { key } => next.trigger(&ctx, key)?,
+            Event::Boundary { key, end_ms } => next.boundary(&mut ctx, key, *end_ms)?,
+            Event::Pending { key } => {
+                if !self.orders.contains_key(key) {
+                    return Err(Error::NotFound);
+                }
+            }
+            Event::Failed { key } => {
+                let order = next.orders.get_mut(key).ok_or(Error::NotFound)?;
+                if order.invoice.state == State::Pending {
+                    order.invoice.state = State::Failed;
+                    if matches!(order.purchase, Purchase::Reload { .. }) {
+                        next.reload.pending = false;
+                        next.reload.declines += 1;
+                        if next.reload.declines >= 3 {
+                            next.reload.enabled = false;
+                        }
+                    }
+                }
+            }
+            Event::Paid {
+                key,
+                payment,
+                amount,
+                fee,
+                settled,
+            } => {
+                next.check_link(key, payment)?;
+                let mut order = next.orders.remove(key).ok_or(Error::NotFound)?;
+                if *amount != order.quote.due
+                    || cents(*fee)? > cents(*amount)?
+                    || matches!(order.purchase, Purchase::RemoveSeats { .. })
+                {
+                    return Err(Error::Conflict);
+                }
+                if let Some(original) = &order.payment {
+                    if original.id != *payment || original.fee != *fee {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    let net = amount.checked_sub(*fee).ok_or(Error::Invalid)?;
+                    if order
+                        .settlement
+                        .as_ref()
+                        .is_some_and(|(_, value)| *value != net)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    order.payment = Some(Payment {
+                        id: payment.clone(),
+                        fee: *fee,
+                        wallet_debit: ctx.wallet_debit,
+                    });
+                    next.fulfill(&mut ctx, &mut order)?;
+                }
+                order.invoice.settled |= *settled || order.settlement.is_some();
+                next.orders.insert(key.clone(), order);
+            }
+            Event::Settled { key, payment, net } => {
+                next.check_link(key, payment)?;
+                let order = next.orders.get_mut(key).ok_or(Error::NotFound)?;
+                if cents(*net)? > cents(order.quote.due)?
+                    || order.settlement.as_ref().is_some_and(|(_, n)| n != net)
+                {
+                    return Err(Error::Conflict);
+                }
+                if let Some(p) = &order.payment {
+                    if order.quote.due.checked_sub(p.fee) != Some(*net) {
+                        return Err(Error::Conflict);
+                    }
+                    order.invoice.settled = true;
+                }
+                order.settlement = Some((payment.clone(), *net));
+            }
+            Event::Refund {
+                key,
+                payment,
+                refund,
+                amount,
+            } => {
+                next.check_link(key, payment)?;
+                check_key(refund)?;
+                let link = (key.clone(), payment.clone(), *amount);
+                if let Some(previous) = next.refunds.get(refund) {
+                    if previous != &link {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    let order = next.orders.get_mut(key).ok_or(Error::NotFound)?;
+                    order.reverse(&mut ctx, *amount)?;
+                    next.refunds.insert(refund.clone(), link);
+                }
+            }
+        }
+        next.deliveries.insert(input.delivery, input.event);
+        next.report()?;
+        self.commit(next, &ctx)
+    }
+
+    // Require a bijection even when settlement or a refund precedes confirmation.
+    fn check_link(&self, key: &str, payment: &str) -> Result<(), Error> {
+        check_key(payment)?;
+        let conflicts = |k: &str, p: &str| (k == key) != (p == payment);
+        for (k, order) in &self.orders {
+            if order.payment.as_ref().is_some_and(|p| conflicts(k, &p.id))
+                || order
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|(p, _)| conflicts(k, p))
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if self.refunds.values().any(|(k, p, _)| conflicts(k, p)) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn trigger(&mut self, ctx: &Context, key: &str) -> Result<(), Error> {
+        check_key(key)?;
+        if let Some(existing) = self.orders.get(key) {
+            return if matches!(existing.purchase, Purchase::Reload { .. }) {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if !self.reload.enabled {
+            return Err(Error::Disabled);
+        }
+        if self.reload.pending || self.blocks_spend(ctx.now_ms) || ctx.balance.held != Amount::ZERO
+        {
+            return Err(Error::Pending);
+        }
+        let amount = self.reload.amount;
+        if ctx.balance.wallet.pico() >= (amount.pico() / 10).max(500 * CENT) {
+            return Err(Error::Threshold);
+        }
+        self.roll_month(ctx.now_ms);
+        if self.reload.spent.checked_add(amount)? > self.reload.cap {
+            return Err(Error::Cap);
+        }
+        self.open(
+            ctx,
+            key,
+            Purchase::Reload { amount },
+            Quote::wallet(amount)?,
+        )?;
+        self.reload.pending = true;
+        Ok(())
+    }
+
+    fn roll_month(&mut self, now: i64) {
+        let month = period(now);
+        if self.month != month {
+            self.reload.spent = Amount::ZERO;
+            self.month = month;
+        }
+    }
+
+    fn boundary(&mut self, ctx: &mut Context, key: &str, end: i64) -> Result<(), Error> {
+        check_key(key)?;
+        if let Some(prior) = self.boundaries.get(key) {
+            return if *prior == end {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let sub = self.subscription.ok_or(Error::Invalid)?;
+        if sub.end != end || ctx.now_ms < end {
+            return Err(Error::Conflict);
+        }
+        if self.plan_pending() || self.reload.pending || self.review() {
+            return Err(Error::Pending);
+        }
+        if ctx.balance.held != Amount::ZERO {
+            return Err(Error::ResolveHolds);
+        }
+        self.boundaries.insert(key.to_owned(), end);
+        ctx.balance.monthly = Amount::ZERO;
+        if matches!(sub.next, Next::Cancel) {
+            self.subscription = None;
+            self.generation += 1;
+            self.reload.enabled = false;
+            ctx.burst_enabled = false;
+        } else {
+            let tier = match sub.next {
+                Next::Downgrade(tier) => tier,
+                _ => sub.tier,
+            };
+            let quote = Quote::plan(tier, sub.seats, self.invoice_credit, Amount::ZERO)?;
+            self.open(ctx, key, Purchase::Renew { tier }, quote)?;
+        }
+        Ok(())
+    }
+
+    fn fulfill(&mut self, ctx: &mut Context, order: &mut Order) -> Result<(), Error> {
+        let invoice = &mut order.invoice;
+        let quote = order.quote;
+        let reload = matches!(order.purchase, Purchase::Reload { .. });
+        let failed = invoice.state == State::Failed;
+        if reload && !failed {
+            self.reload.pending = false;
+        }
+        if invoice.refund != Amount::ZERO {
+            invoice.state = if invoice.refund == invoice.due {
+                State::Refunded
+            } else {
+                State::Review
+            };
+            return Ok(());
+        }
+        // A failed checkout already surrendered its seat. A decline cannot be
+        // revived to circumvent a reload cap. Manual wallet payments can recover.
+        if self.review() || (failed && !matches!(order.purchase, Purchase::Topup { .. })) {
+            invoice.state = State::Review;
+            return Ok(());
+        }
+        if order.purchase.wallet() {
+            if reload {
+                self.roll_month(ctx.now_ms);
+                self.reload.spent = self.reload.spent.checked_add(invoice.due)?;
+                self.reload.declines = 0;
+            }
+            ctx.balance.wallet = ctx.balance.wallet.checked_add(quote.grant)?;
+        } else {
+            let renewal = matches!(order.purchase, Purchase::Renew { .. });
+            if order.generation != self.generation
+                || ctx.now_ms >= order.expires
+                || ctx.balance.held != Amount::ZERO
+                || (!renewal && self.subscription.is_some_and(|s| ctx.now_ms >= s.end))
+                || (matches!(order.purchase, Purchase::Upgrade { .. })
+                    && ctx.balance.monthly != quote.reclaim)
+                || matches!(order.purchase, Purchase::Subscribe { seats, .. } if ctx.members > seats)
+            {
+                invoice.state = State::Review;
+                return Ok(());
+            }
+            let end = ctx.now_ms.checked_add(TERM_MS).ok_or(Error::Overflow)?;
+            let fresh = |tier, seats| Subscription {
+                tier,
+                seats,
+                end,
+                next: Next::Renew,
+            };
+            let current = || self.subscription.ok_or(Error::Invalid);
+            let plan = match order.purchase {
+                Purchase::Subscribe { tier, seats } => {
+                    ctx.burst_enabled = false;
+                    fresh(tier, seats)
+                }
+                Purchase::AddSeats { seats } => {
+                    let mut sub = current()?;
+                    sub.seats = sub.seats.checked_add(seats).ok_or(Error::Overflow)?;
+                    sub
+                }
+                Purchase::Renew { tier } | Purchase::Upgrade { tier } => {
+                    fresh(tier, current()?.seats)
+                }
+                _ => return Err(Error::Invalid),
+            };
+            if matches!(
+                order.purchase,
+                Purchase::Subscribe { .. } | Purchase::Renew { .. }
+            ) {
+                self.invoice_credit = self
+                    .invoice_credit
+                    .checked_sub(quote.offset)
+                    .ok_or(Error::Invalid)?;
+            }
+            ctx.balance.monthly = if matches!(order.purchase, Purchase::AddSeats { .. }) {
+                ctx.balance.monthly.checked_add(quote.grant)?
+            } else {
+                quote.grant
+            };
+            self.subscription = Some(plan);
+            self.generation += 1;
+        }
+        invoice.state = State::Paid;
+        invoice.grant = quote.grant;
+        Ok(())
+    }
+}
+
+impl Order {
+    fn reverse(&mut self, ctx: &mut Context, amount: Amount) -> Result<(), Error> {
+        let invoice = &mut self.invoice;
+        if cents(amount)? == 0 || invoice.refund.checked_add(amount)? > invoice.due {
+            return Err(Error::Conflict);
+        }
+        invoice.refund = invoice.refund.checked_add(amount)?;
+        let Some(payment) = &self.payment else {
+            return Ok(());
+        };
+        if invoice.refund == invoice.due
+            && (invoice.grant == Amount::ZERO
+                || (self.purchase.wallet()
+                    && ctx.balance.held == Amount::ZERO
+                    && ctx.wallet_debit == payment.wallet_debit
+                    && ctx.balance.wallet >= invoice.grant))
+        {
+            ctx.balance.wallet = ctx
+                .balance
+                .wallet
+                .checked_sub(invoice.grant)
+                .ok_or(Error::Invalid)?;
+            invoice.state = State::Refunded;
+        } else {
+            invoice.state = State::Review;
+        }
+        Ok(())
+    }
+}
