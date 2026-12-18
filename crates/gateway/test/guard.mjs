@@ -62,7 +62,11 @@ function inspect(db, cls) {
     const inventory = new Map(attempts.map(a => [a.attempt,a]));
     if (runs.length !== attempts.length || inventory.size !== runs.length || runs.some(r => {
       const a = inventory.get(name + '/attempt/' + r.id);
-      return !a || a.tenant !== name || a.size !== r.size;
+      return !a || a.tenant !== name || a.size !== r.size ||
+        (r.start !== null && a.start !== r.start) || (r.stop !== null && a.stop !== r.stop) ||
+        (a.start === null && !a.removed) || !a.machine?.startsWith(name + '/vm/') ||
+        (r.fresh ? a.machine !== name + '/vm/' + r.id :
+          inventory.get(name + '/attempt/' + a.source)?.machine !== a.machine);
     })) problems.push('computer inventory mismatch');
     if (runs.some(r => !['removed','refused'].includes(r.state)) ||
         control.unisolated || control.conflicting || attempts.some(a => !a.removed) ||

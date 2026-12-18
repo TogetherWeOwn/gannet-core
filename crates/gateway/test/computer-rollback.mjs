@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { guard, scan } from './guard.mjs';
 import { Runtime, SYSTEM_KEY, provision, sleep, system, user } from './runtime.mjs';
 
@@ -51,6 +52,35 @@ try {
   assert.equal((await guard(base(),inventory)).ready,false);
   await halt();
   assert.equal(scan(persist,inventory).ready,false);
+  // Lose one confirmed start in a closed copy, or restore a machine owned
+  // by a different account. Neither copy may release or replace the hold.
+  for (const [field, value] of [['start',null],['machine','another/vm/a']]) {
+    rt.persist = path.join(dir,'damaged-'+field);
+    fs.cpSync(persist,rt.persist,{recursive:true});
+    const files = rt.sqliteFiles().filter(f => path.basename(path.dirname(f)) === 'gannet-gateway-Account' &&
+      path.basename(f) !== 'metadata.sqlite');
+    assert.equal(files.length,1);
+    const db = new DatabaseSync(files[0]);
+    try {
+      const key = 'vm1/attempt/a';
+      const attempt = JSON.parse(db.prepare('SELECT v FROM gateway_meta WHERE k=?').get(key).v);
+      attempt[field] = value;
+      db.prepare('UPDATE gateway_meta SET v=? WHERE k=?').run(JSON.stringify(attempt),key);
+    } finally {
+      db.close();
+    }
+    const damaged = scan(rt.persist,inventory);
+    assert.ok(damaged.unsafe.some(o => o.problems.includes('computer inventory mismatch')));
+    await start('wrangler.toml');
+    const report = await system(base(),'computers/control',account,{at:80});
+    assert.equal(report.status,503);
+    assert.equal(report.json.error,'computer_evidence_missing');
+    const replacement = await user(base(),'/v1/computers',token,{request:'b',action:create});
+    assert.equal(replacement.status,503);
+    assert.deepEqual(await get('/v1/balance'),pending.balance);
+    await halt();
+  }
+  rt.persist = persist;
   await start('wrangler.toml');
   assert.deepEqual(await get('/v1/computers'),pending);
   await control('computers/control',{at:80});

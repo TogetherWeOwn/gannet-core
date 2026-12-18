@@ -22,13 +22,15 @@ The `gannet.computers.v1` view contains current spendable and held balances, rol
 
 Commands, runs, supplier attempts and retention records occupy separate `vm1/` keys in the account's existing SQLite metadata table. The ledger, access and simulation changes commit together. The simulator has its own partition per account. Its fault controls and inventory require signed synthetic system calls. A fixture sink accepts at most 1024 bytes per run and makes no network requests.
 
+Loss of isolation cuts off running and unconfirmed attempts in the affected partition. A late reply still needs reconciliation. A restored machine must belong to this tenant and match the original allocation or the kept machine it resumed. Losing a confirmed start in inventory cannot turn a disputed hold into a free retry. An inconsistent restore returns `503 computer_evidence_missing`. Preserve the hold and check the closed backup and supplier evidence before resuming.
+
 Keep the account writer and alarms running during a Web rollback. Before a Worker rollback, stop new jobs, reconcile pending inventory, remove kept machines and snapshots, and disable paid bursts. Freeze plan changes while an older reader cannot count start fees. Verify the complete inventory with the online and offline guards. Save all closed objects together. A stale copy must stay isolated until later events are replayed. Native paired files and rc.4 packages are unchanged.
 
 ## Hosted evidence
 
 - `scripts/check.sh` includes the shared arithmetic, rounding, overflow, replay and linked correction tests.
 - `crates/gateway/scripts/check.sh` runs the Rust start vectors and Worker scenarios. The reduced vectors come from the verified ComputeProof window and expiry cases. The tests compare the signed inventory, API and ledger, and reject four damaged histories. Web pins the same [lost-stop history](test/lost-stop.json). Only wall timestamps are normalized.
-- Build the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` in a separate checkout with `worker-build --release` in its gateway directory. Run `node crates/gateway/test/computer-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` against the built revisions. The drill kills each runtime before switching, compares the previous reader and later wallet grant, and removes its temporary state.
+- Build the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` in a separate checkout with `worker-build --release` in its gateway directory. Run `node crates/gateway/test/computer-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` against the built revisions. The drill kills each runtime before switching and tests two damaged copies of a pending stop. One loses a confirmed start, the other points to another tenant. Both must fail the offline scan, reject replacement and preserve the original balance. The healthy copy checks the previous reader and a later wallet grant. The drill removes its temporary state on exit.
 
 ## Release holds
 

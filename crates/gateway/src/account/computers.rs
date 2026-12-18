@@ -236,7 +236,8 @@ impl<'a> Book<'a> {
             .unwrap_or_default();
         let runs = records::<Run>(sql, "run")?;
         let supply = records::<Attempt>(sql, "attempt")?;
-        // Never reconstruct a missing attempt from the request or the ledger.
+        // Never turn a previously confirmed allocation into a no-charge
+        // refusal just because restored inventory lost its start time.
         if supply.len() != runs.len()
             || runs.iter().any(|(id, r)| {
                 supply.get(id).is_none_or(|a| {
@@ -244,6 +245,17 @@ impl<'a> Book<'a> {
                         || r.id != *id
                         || a.attempt != format!("{account}/attempt/{id}")
                         || a.size != r.size
+                        || (r.start.is_some() && r.start != a.start)
+                        || r.stop.is_some_and(|stop| stop != a.stop)
+                        || (a.start.is_none() && !a.removed)
+                        || (r.active() && a.start.is_some() && a.removed)
+                        || !a.machine.starts_with(&format!("{account}/vm/"))
+                        || (r.fresh && a.machine != format!("{account}/vm/{id}"))
+                        || (!r.fresh
+                            && a.source
+                                .as_ref()
+                                .and_then(|parent| supply.get(parent))
+                                .is_none_or(|parent| parent.machine != a.machine))
                 })
             })
         {
