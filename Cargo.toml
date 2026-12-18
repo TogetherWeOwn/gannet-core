@@ -6,15 +6,28 @@ rust-version = "1.98"
 publish = false
 
 [dependencies]
-flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 getrandom = "0.4"
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 thiserror = "2"
+
+# getrandom has no default source on wasm32-unknown-unknown. Workers expose Crypto.getRandomValues.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[features]
+default = ["native"]
+# The rusqlite ledger and the contract generator. crates/gateway builds without them for Workers.
+native = ["dep:rusqlite", "dep:tempfile", "dep:flate2"]
+
+[[bin]]
+name = "gannet-contract"
+required-features = ["native"]
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }

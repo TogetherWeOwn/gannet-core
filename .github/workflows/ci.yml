@@ -28,3 +28,21 @@ jobs:
           name: gannet-contract-1.1.2-rc.4
           path: target/package/gannet-contract-1.1.2-rc.4.tgz
           if-no-files-found: error
+
+  gannet-gateway-check:
+    name: gannet-gateway-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install worker-build 0.8.7
+        working-directory: crates/gateway
+        run: cargo install worker-build --version 0.8.7 --locked
+      # Builds the exact and lossy-control Workers and runs every case, Worker T5 included,
+      # against wrangler dev --local with synthetic suppliers.
+      - run: crates/gateway/scripts/check.sh

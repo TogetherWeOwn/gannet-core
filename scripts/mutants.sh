@@ -70,7 +70,7 @@ mutate account-cap src/access/account.rs \
 mutate request-conflict-user src/access/account.rs \
   '"user": holder.user,' ''
 mutate reconcile-on-open src/access/account.rs \
-  'account.reconcile(requests)?;' ''
+  'writer.reconcile(tx, requests)?;' ''
 mutate create-takes-over-a-ledger src/access/account.rs \
   'if paired || funded {' 'if false {'
 mutate open-creates-a-ledger src/access/account.rs \
@@ -93,10 +93,42 @@ mutate adopted-month src/access/account.rs \
 mutate ledger-behind-a-row src/access/account.rs \
   'if let Some(seen) = row.seen {' 'if let Some(seen) = None::<i64> {'
 mutate reconcile-skips-a-bad-row src/access/account.rs \
-  'follow(&tx, &self.ledger, self.clock, &request)?;' \
-  'let _ = follow(&tx, &self.ledger, self.clock, &request);'
+  'follow(tx, &self.ledger, self.clock, &request)?;' \
+  'let _ = follow(tx, &self.ledger, self.clock, &request);'
 mutate ledger-holds-more src/access/account.rs \
   'if open.0 != self.ledger.balance()?.held {' 'if false {'
+mutate job-slot src/access/account.rs \
+  'policy::job(holder.jobs, running(&tx, &holder.user)?)?;' ''
+mutate job-boundary src/access/policy.rs \
+  'running >= limit' 'running > limit'
+mutate running-ended src/access/account.rs \
+  "AND state != 'closed' AND ended = 0" "AND state != 'closed'"
+mutate running-closed src/access/account.rs \
+  "AND state != 'closed' AND ended = 0" "AND ended = 0"
+mutate jobs-owner-only src/access/account.rs \
+  'let setter = owner(&tx, by)?;' 'let setter = member(&tx, by)?;'
+mutate burst-owner-only src/access/account.rs \
+  'let granter = owner(&tx, by)?;' 'let granter = member(&tx, by)?;'
+mutate burst-permitted src/access/policy.rs \
+  'if !ask.permitted {' 'if false {'
+mutate burst-allowance src/access/policy.rs \
+  'ask.allowance.ok_or(Refusal::BurstDisabled)?' 'ask.allowance.unwrap_or(Amount::MAX)'
+mutate burst-wallet src/access/policy.rs \
+  'if ask.surcharge > ask.wallet {' 'if false {'
+mutate burst-cap src/access/policy.rs \
+  'if used > allowance {' 'if false {'
+mutate burst-spare src/access/policy.rs \
+  'if !ask.spare {' 'if false {'
+mutate burst-reset-on-removal src/access/account.rs \
+  'generation = generation + 1, burst = 0' 'generation = generation + 1'
+mutate downgrade-ended src/access/v3_down.sql \
+  'ALTER TABLE spend DROP COLUMN ended;' ''
+mutate downgrade-loses-controls src/access/account.rs \
+  'if lossy {' 'if false {'
+mutate mixed-paired-layout src/access/account.rs \
+  'if columns != expected {' 'if false {'
+mutate unwritten-checkpoints src/access/account.rs \
+  ' AND stamp!=zeroblob(32)' ''
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
 mutate catalog-null src/catalog.rs \

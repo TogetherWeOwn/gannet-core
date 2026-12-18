@@ -1,15 +1,19 @@
-use crate::ledger::LedgerError;
 use crate::money::Amount;
 use crate::receipt::{Receipt, Status};
 
 /// What one request still exposes, reduced from its persisted ledger receipts alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Exposure {
+pub enum Exposure {
     Open(Amount),
     Closed(Amount),
 }
 
-pub(crate) fn exposure(receipts: &[Receipt]) -> Result<Option<Exposure>, LedgerError> {
+/// The receipts are not a sequence the ledger can write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("receipts do not reduce to an exposure")]
+pub struct Unreducible;
+
+pub fn exposure(receipts: &[Receipt]) -> Result<Option<Exposure>, Unreducible> {
     use Exposure::{Closed, Open};
     receipts
         .iter()
@@ -22,13 +26,13 @@ pub(crate) fn exposure(receipts: &[Receipt]) -> Result<Option<Exposure>, LedgerE
             (Some(Closed(charged)), Status::Corrected { refunded, .. }) => charged
                 .checked_sub(refunded.total)
                 .map(|left| Some(Closed(left)))
-                .ok_or(LedgerError::Invariant),
-            _ => Err(LedgerError::Invariant),
+                .ok_or(Unreducible),
+            _ => Err(Unreducible),
         })
 }
 
 /// The UTC calendar month of a millisecond timestamp, as "YYYY-MM".
-pub(crate) fn period(at_ms: i64) -> String {
+pub fn period(at_ms: i64) -> String {
     let z = at_ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

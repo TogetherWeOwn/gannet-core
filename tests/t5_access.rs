@@ -912,7 +912,7 @@ fn access_rollback_fails_closed_and_never_touches_the_ledger() {
 
     rusqlite::Connection::open(&access)
         .unwrap()
-        .pragma_update(None, "user_version", 3)
+        .pragma_update(None, "user_version", 4)
         .unwrap();
     let bytes = std::fs::read(&access).unwrap();
     let newer = accounts.open(&acct("team-roll"));
@@ -1845,6 +1845,136 @@ fn matching_checkpoints_do_not_excuse_missing_receipts() {
     let before = files(&t, name);
     unreconciled(id(store.open(&acct(name))));
     assert_eq!(files(&t, name), before);
+}
+
+#[test]
+fn paired_v2_with_missing_receipts_cannot_migrate() {
+    let t = TestStore::new("paired_v2_with_missing_receipts_cannot_migrate");
+    let store = accounts(&t);
+    let name = "missing";
+    let mut a = team(&store, name, "own", &["mia"], monthly(CENT));
+    let k = key(&mut a, "mia", Scope::All);
+    a.hold(&k, &req("mine"), &model_hold(CENT)).unwrap();
+    drop(a);
+    store.downgrade(&acct(name)).unwrap();
+    let db = rusqlite::Connection::open(t.file(name)).unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM entry WHERE kind='hold'", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let before = files(&t, name);
+    unreconciled(id(store.open(&acct(name))));
+    unreconciled(id(create(&store, name, "own")));
+    unreconciled(store.downgrade(&acct(name)));
+    assert_eq!(files(&t, name), before);
+}
+
+#[test]
+fn ambiguous_v2_never_changes_either_file() {
+    let t = TestStore::new("ambiguous_v2_never_changes_either_file");
+    let store = accounts(&t);
+    for (name, change) in [
+        (
+            "preview",
+            "DROP TABLE checkpoint; DROP TABLE funds.access_checkpoint",
+        ),
+        ("mixed", "SELECT 1"),
+        ("no-access-mark", "DROP TABLE checkpoint"),
+        ("no-ledger-mark", "DROP TABLE funds.access_checkpoint"),
+        (
+            "short",
+            "UPDATE checkpoint SET stamp=x'01'; UPDATE funds.access_checkpoint SET stamp=x'01'",
+        ),
+        (
+            "unwritten",
+            "UPDATE checkpoint SET stamp=zeroblob(32); UPDATE funds.access_checkpoint SET stamp=zeroblob(32)",
+        ),
+        ("split", "UPDATE checkpoint SET stamp=randomblob(32)"),
+        ("without-seq", "ALTER TABLE spend DROP COLUMN ledger_seq"),
+        ("partial", "ALTER TABLE member ADD COLUMN jobs INTEGER"),
+    ] {
+        drop(create(&store, name, "own").unwrap());
+        if !matches!(name, "preview" | "mixed") {
+            store.downgrade(&acct(name)).unwrap();
+        }
+        let db = rusqlite::Connection::open(access_file(&t, name)).unwrap();
+        db.execute(
+            "ATTACH DATABASE ?1 AS funds",
+            [t.file(name).to_str().unwrap()],
+        )
+        .unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+        db.execute_batch(change).unwrap();
+        drop(db);
+        let before = files(&t, name);
+        unreconciled(id(store.open(&acct(name))));
+        unreconciled(id(create(&store, name, "own")));
+        unreconciled(store.downgrade(&acct(name)));
+        assert_eq!(files(&t, name), before, "{name}");
+    }
+}
+
+#[test]
+fn format_changes_commit_with_both_checkpoints_or_neither() {
+    let t = TestStore::new("format_changes_commit_with_both_checkpoints_or_neither");
+    let store = accounts(&t);
+    let name = "formats";
+    let account = acct(name);
+    let stamp = |version| {
+        let db = rusqlite::Connection::open(access_file(&t, name)).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            version
+        );
+        let local: Vec<u8> = db
+            .query_row("SELECT stamp FROM checkpoint", [], |r| r.get(0))
+            .unwrap();
+        let db = rusqlite::Connection::open(t.file(name)).unwrap();
+        let paired: Vec<u8> = db
+            .query_row("SELECT stamp FROM access_checkpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(local, paired);
+        local
+    };
+    let interrupt = |enabled| {
+        let db = rusqlite::Connection::open(t.file(name)).unwrap();
+        db.execute_batch(if enabled {
+            "CREATE TRIGGER stop_edit BEFORE UPDATE ON access_checkpoint
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;"
+        } else {
+            "DROP TRIGGER stop_edit"
+        })
+        .unwrap();
+    };
+    drop(create(&store, name, "own").unwrap());
+    let fresh = stamp(3);
+    interrupt(true);
+    let before = files(&t, name);
+    assert!(matches!(
+        store.downgrade(&account),
+        Err(AccessError::Storage(_))
+    ));
+    assert_eq!(files(&t, name), before);
+    interrupt(false);
+    store.downgrade(&account).unwrap();
+    let old = stamp(2);
+    assert_ne!(fresh, old);
+    interrupt(true);
+    let before = files(&t, name);
+    assert!(matches!(store.open(&account), Err(AccessError::Storage(_))));
+    assert_eq!(files(&t, name), before);
+    interrupt(false);
+    let before = files(&t, name);
+    conflict(id(create(&store, name, "other")));
+    assert_eq!(files(&t, name), before);
+    drop(create(&store, name, "own").unwrap());
+    let upgraded = stamp(3);
+    assert_ne!(upgraded, old);
+    drop(store.open(&account).unwrap());
+    assert_eq!(stamp(3), upgraded);
 }
 
 #[test]

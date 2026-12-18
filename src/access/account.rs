@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use super::spend::{self, Exposure};
 use super::{
     AccessError, AccountKind, Actor, ApiKey, DisplayName, IssuedKey, KeyId, MemberSpend, Role,
-    Scope, SpendReport, SpendState, UserId, key,
+    Scope, SpendReport, SpendState, UserId, key, policy,
 };
 use crate::catalog::Usage;
 use crate::ledger::{Correction, Credit, Hold, Ledger, LedgerError, Store};
@@ -22,8 +22,17 @@ use crate::receipt::{
     AccountId, Balance, EventKey, PendingReason, Receipt, ReleaseReason, RequestKey,
 };
 
-const SCHEMA: &str = include_str!("schema.sql");
-const SCHEMA_VERSION: i64 = 2;
+// Only the native writer attaches a separate ledger. The Worker shares the
+// identity and owner-control definitions, but has its own spend table.
+const PAIRED_SCHEMA: &str = concat!(
+    include_str!("schema.sql"),
+    include_str!("spend.sql"),
+    include_str!("checkpoint.sql"),
+);
+const PAIRED_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+const V3_UP: &str = include_str!("v2.sql"); // Also used by the single-file Worker.
+const V3_DOWN: &str = include_str!("v3_down.sql");
 
 pub struct Accounts {
     pub dir: PathBuf,
@@ -42,13 +51,15 @@ impl Accounts {
         owner: &UserId,
         name: &DisplayName,
     ) -> Result<Account, AccessError> {
-        let mut conn = self.connect(account, OpenFlags::default())?;
-        let tx = lock(&mut conn)?;
+        let writer = self.writer(self.connect(account, OpenFlags::default())?, account);
+        let tx = lock(&writer.ledger.conn)?;
         match user_version(&tx)? {
             0 => {
                 drop(self.store().open(account)?);
                 self.bind(&tx, account, true)?;
-                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(PAIRED_SCHEMA)?;
+                tx.execute_batch(V3_UP)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.execute(
                     "INSERT INTO account (id, account, kind, name) VALUES (1, ?1, ?2, ?3)",
                     params![account.as_str(), kind, name.as_str()],
@@ -64,11 +75,9 @@ impl Accounts {
                     "create",
                     account.as_str(),
                 )?;
-                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
-            SCHEMA_VERSION => {
-                same_account(&tx, account)?;
-                self.bind(&tx, account, false)?;
+            version => {
+                self.prepare(&tx, &writer, version)?;
                 let (stored_kind, stored_name): (AccountKind, String) =
                     tx.query_row("SELECT kind, name FROM account", [], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -78,34 +87,78 @@ impl Accounts {
                     return Err(AccessError::Conflict);
                 }
             }
-            1 => return Err(AccessError::Unreconciled),
-            _ => return Err(AccessError::SchemaTooNew),
         }
         tx.commit()?;
-        self.attach(conn, account)
+        Ok(writer)
     }
 
-    /// Never creates a file: a missing access file or ledger is `NotFound`. Reconciles both files first.
+    /// Opens both files without creating either. A failed reconciliation leaves the format unchanged.
     pub fn open(&self, account: &AccountId) -> Result<Account, AccessError> {
-        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
-        let mut conn = match self.connect(account, flags) {
-            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::CannotOpen => {
-                return Err(AccessError::NotFound);
-            }
-            conn => conn?,
-        };
-        let tx = lock(&mut conn)?;
-        match user_version(&tx)? {
-            0 => return Err(AccessError::NotFound),
-            SCHEMA_VERSION => {
-                same_account(&tx, account)?;
-                self.bind(&tx, account, false)?;
-            }
-            1 => return Err(AccessError::Unreconciled),
-            _ => return Err(AccessError::SchemaTooNew),
-        }
+        let writer = self.writer(self.existing(account)?, account);
+        let tx = lock(&writer.ledger.conn)?;
+        self.prepare(&tx, &writer, user_version(&tx)?)?;
         tx.commit()?;
-        self.attach(conn, account)
+        Ok(writer)
+    }
+
+    fn prepare(
+        &self,
+        tx: &Transaction<'_>,
+        writer: &Account,
+        version: i64,
+    ) -> Result<(), AccessError> {
+        self.verify_pair(tx, writer, version)?;
+        if version == PAIRED_VERSION {
+            tx.execute_batch(V3_UP)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            journal(
+                tx,
+                (self.clock)(),
+                Who::System,
+                "upgrade_v3",
+                writer.id.as_str(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Return to the paired writer only if v2 can express every stored control and job.
+    pub fn downgrade(&self, account: &AccountId) -> Result<(), AccessError> {
+        let writer = self.writer(self.existing(account)?, account);
+        let tx = lock(&writer.ledger.conn)?;
+        let version = user_version(&tx)?;
+        self.verify_pair(&tx, &writer, version)?;
+        if version == SCHEMA_VERSION {
+            let lossy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM member WHERE jobs IS NOT NULL OR burst != 0)
+                     OR EXISTS(SELECT 1 FROM spend WHERE ended != 0)",
+                [],
+                |r| r.get(0),
+            )?;
+            if lossy {
+                return Err(AccessError::UnsafeDowngrade);
+            }
+            tx.execute_batch(V3_DOWN)?;
+            tx.pragma_update(None, "user_version", PAIRED_VERSION)?;
+            journal(
+                &tx,
+                (self.clock)(),
+                Who::System,
+                "downgrade_v2",
+                account.as_str(),
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    fn existing(&self, account: &AccountId) -> Result<Connection, AccessError> {
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        match self.connect(account, flags) {
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::CannotOpen => {
+                Err(AccessError::NotFound)
+            }
+            conn => Ok(conn?),
+        }
     }
 
     fn connect(&self, account: &AccountId, flags: OpenFlags) -> rusqlite::Result<Connection> {
@@ -143,7 +196,7 @@ impl Accounts {
             return Err(AccessError::WrongAccount);
         }
         let paired: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM funds.sqlite_schema WHERE name='access_checkpoint')",
+            "SELECT EXISTS(SELECT 1 FROM funds.sqlite_schema WHERE type='table' AND name='access_checkpoint')",
             [],
             |r| r.get(0),
         )?;
@@ -161,7 +214,7 @@ impl Accounts {
             )?;
         } else {
             let marked: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='checkpoint')",
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='checkpoint')",
                 [],
                 |r| r.get(0),
             )?;
@@ -170,7 +223,8 @@ impl Accounts {
             }
             let matches: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.checkpoint
-                 JOIN funds.access_checkpoint USING(id,stamp))",
+                 JOIN funds.access_checkpoint USING(id,stamp)
+                 WHERE id=1 AND typeof(stamp)='blob' AND length(stamp)=32 AND stamp!=zeroblob(32))",
                 [],
                 |r| r.get(0),
             )?;
@@ -181,21 +235,55 @@ impl Accounts {
         Ok(())
     }
 
-    fn attach(&self, conn: Connection, account: &AccountId) -> Result<Account, AccessError> {
-        let requests = conn
+    fn writer(&self, conn: Connection, account: &AccountId) -> Account {
+        Account {
+            ledger: self.store().writer(conn, account),
+            id: account.clone(),
+            clock: self.clock,
+        }
+    }
+
+    // An unpaired preview also called itself v2. Never infer a pair from a
+    // version number, add missing markers, or migrate a mixed layout.
+    fn verify_pair(
+        &self,
+        tx: &Transaction<'_>,
+        writer: &Account,
+        version: i64,
+    ) -> Result<(), AccessError> {
+        let (member, spend) = match version {
+            0 => return Err(AccessError::NotFound),
+            1 => return Err(AccessError::Unreconciled),
+            PAIRED_VERSION => (
+                "user,role,active,generation,cap",
+                "request,user,key,period,fingerprint,exposure,state,ledger_seq,seq",
+            ),
+            SCHEMA_VERSION => (
+                "user,role,active,generation,cap,jobs,burst",
+                "request,user,key,period,fingerprint,exposure,state,ledger_seq,seq,ended",
+            ),
+            _ => return Err(AccessError::SchemaTooNew),
+        };
+        same_account(tx, &writer.id)?;
+        self.bind(tx, &writer.id, false)?;
+        for (table, expected) in [("member", member), ("spend", spend)] {
+            let columns: String = tx.query_row(
+                "SELECT coalesce(group_concat(name, ',' ORDER BY cid), '') FROM pragma_table_xinfo(?1, 'main')",
+                [table], |r| r.get(0),
+            )?;
+            if columns != expected {
+                return Err(AccessError::Unreconciled);
+            }
+        }
+        let requests = tx
             .prepare(
                 "SELECT event_key FROM funds.entry WHERE kind IN ('hold', 'deny') ORDER BY seq",
             )?
             .query_map([], |r| r.get::<_, String>(0))?
             .map(|r| RequestKey::parse(r?).map_err(conversion))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut account = Account {
-            ledger: self.store().writer(conn, account),
-            id: account.clone(),
-            clock: self.clock,
-        };
-        account.reconcile(requests)?;
-        Ok(account)
+        writer.reconcile(tx, requests)?;
+        Ok(())
     }
 
     fn store(&self) -> Store {
@@ -282,7 +370,8 @@ impl Account {
         Ok(tx.commit()?)
     }
 
-    /// An owner removes anyone; a member may remove itself. Every key of the removed user dies.
+    /// An owner removes anyone; a member may remove itself. Every key of the removed user dies, and so does
+    /// its burst grant.
     pub fn remove_member(&mut self, by: &UserId, user: &UserId) -> Result<(), AccessError> {
         let tx = begin(&self.ledger.conn)?;
         if member(&tx, by)?.role != Role::Owner && by != user {
@@ -295,7 +384,7 @@ impl Account {
             keep_an_owner(&tx, user)?;
         }
         tx.execute(
-            "UPDATE member SET active = 0, generation = generation + 1 WHERE user = ?1",
+            "UPDATE member SET active = 0, generation = generation + 1, burst = 0 WHERE user = ?1",
             [user.as_str()],
         )?;
         journal(
@@ -331,6 +420,54 @@ impl Account {
         Ok(tx.commit()?)
     }
 
+    /// Owner only. Lowering it stops nothing that already runs: new jobs wait until fewer run.
+    pub fn set_member_jobs(
+        &mut self,
+        by: &UserId,
+        user: &UserId,
+        jobs: Option<u32>,
+    ) -> Result<(), AccessError> {
+        let tx = begin(&self.ledger.conn)?;
+        let setter = owner(&tx, by)?;
+        member(&tx, user)?;
+        tx.execute(
+            "UPDATE member SET jobs = ?2 WHERE user = ?1",
+            params![user.as_str(), jobs],
+        )?;
+        journal(
+            &tx,
+            (self.clock)(),
+            Who::User(&setter.user),
+            "set_member_jobs",
+            user.as_str(),
+        )?;
+        Ok(tx.commit()?)
+    }
+
+    /// Owner only. Owners may always burst; the grant lets a member ask.
+    pub fn set_member_burst(
+        &mut self,
+        by: &UserId,
+        user: &UserId,
+        granted: bool,
+    ) -> Result<(), AccessError> {
+        let tx = begin(&self.ledger.conn)?;
+        let granter = owner(&tx, by)?;
+        member(&tx, user)?;
+        tx.execute(
+            "UPDATE member SET burst = ?2 WHERE user = ?1",
+            params![user.as_str(), granted],
+        )?;
+        journal(
+            &tx,
+            (self.clock)(),
+            Who::User(&granter.user),
+            "set_member_burst",
+            user.as_str(),
+        )?;
+        Ok(tx.commit()?)
+    }
+
     pub fn set_account_cap(&mut self, by: &UserId, cap: Option<Amount>) -> Result<(), AccessError> {
         let tx = begin(&self.ledger.conn)?;
         owner(&tx, by)?;
@@ -350,19 +487,23 @@ impl Account {
         owner(&self.ledger.conn, by)?;
         let period = spend::period((self.clock)());
         let mut stmt = self.ledger.conn.prepare(
-            "SELECT m.user, m.role, m.active, m.cap, COALESCE(SUM(s.exposure), 0)
+            "SELECT m.user, m.role, m.active, m.cap, COALESCE(SUM(s.exposure), 0), m.jobs, m.burst
              FROM member m LEFT JOIN spend s ON s.user = m.user AND s.period = ?1
              GROUP BY m.user HAVING m.active = 1 OR COUNT(s.request) > 0
              ORDER BY m.user",
         )?;
         let members = stmt
             .query_map([&period], |r| {
+                let (user, role, active): (UserId, Role, bool) = (r.get(0)?, r.get(1)?, r.get(2)?);
                 Ok(MemberSpend {
-                    user: r.get(0)?,
-                    role: r.get(1)?,
-                    active: r.get(2)?,
+                    running: running(&self.ledger.conn, &user)?,
+                    may_burst: active && policy::may_burst(role, r.get(6)?),
+                    user,
+                    role,
+                    active,
                     cap: r.get::<_, Option<Pico>>(3)?.map(|p| p.0),
                     spent: r.get::<_, Pico>(4)?.0,
+                    jobs: r.get(5)?,
                 })
             })?
             .collect::<Result<_, _>>()?;
@@ -484,6 +625,12 @@ impl Account {
         Ok(held?)
     }
 
+    /// Authenticates exactly as `hold` does; the account's burst allowance is checked by `policy::burst`.
+    pub fn may_burst(&self, key: &ApiKey) -> Result<bool, AccessError> {
+        let (holder, _) = authenticate(&self.ledger.conn, &self.id, key)?;
+        Ok(policy::may_burst(holder.role, holder.burst))
+    }
+
     pub fn balance(&self, actor: Actor<'_>) -> Result<Balance, AccessError> {
         self.actor(actor)?;
         Ok(self.ledger.balance()?)
@@ -538,6 +685,7 @@ impl Account {
         self.resolve(request, |ledger| ledger.release(request, event, reason))
     }
 
+    /// Billing only: the job keeps its slot until `confirm_end`, a settlement or a release.
     pub fn mark_pending(
         &mut self,
         request: &RequestKey,
@@ -547,6 +695,36 @@ impl Account {
         self.resolve(request, |ledger| {
             ledger.mark_pending(request, event, reason)
         })
+    }
+
+    /// System path for proof that a job stopped: a supplier's stop confirmation or a finished stream.
+    /// Frees the job slot and leaves money alone. An unknown stop never calls this. Idempotent: a closed or
+    /// already ended request is left alone.
+    pub fn confirm_end(&mut self, request: &RequestKey) -> Result<(), AccessError> {
+        let tx = begin(&self.ledger.conn)?;
+        let ended: bool = tx
+            .query_row(
+                "SELECT state = 'closed' OR ended = 1 FROM spend WHERE request = ?1",
+                [request.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(LedgerError::UnknownRequest)?;
+        if ended {
+            return Ok(());
+        }
+        let seq = journal(
+            &tx,
+            (self.clock)(),
+            Who::System,
+            "confirm_end",
+            request.as_str(),
+        )?;
+        tx.execute(
+            "UPDATE spend SET ended = 1, seq = ?2 WHERE request = ?1",
+            params![request.as_str(), seq],
+        )?;
+        Ok(tx.commit()?)
     }
 
     pub fn correct(
@@ -599,6 +777,7 @@ impl Account {
         if !self.ledger.receipts(request)?.is_empty() {
             return Err(AccessError::Conflict);
         }
+        policy::job(holder.jobs, running(&tx, &holder.user)?)?;
         let now = (self.clock)();
         let period = spend::period(now);
         let spent: Pico = tx.query_row(
@@ -664,15 +843,18 @@ impl Account {
     /// resolves it and no member can claim it. Fails closed with `Unreconciled`, changing nothing, when the ledger
     /// lacks a receipt a row reflects or holds more than the open rows: only restoring both files from one point
     /// resolves that.
-    fn reconcile(&mut self, ledger_requests: Vec<RequestKey>) -> Result<(), AccessError> {
-        let tx = begin(&self.ledger.conn)?;
+    fn reconcile(
+        &self,
+        tx: &Transaction<'_>,
+        ledger_requests: Vec<RequestKey>,
+    ) -> Result<(), AccessError> {
         let recorded: Vec<String> = tx
             .prepare("SELECT request FROM spend ORDER BY request")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for request in &recorded {
             let request = RequestKey::parse(request.as_str()).map_err(conversion)?;
-            follow(&tx, &self.ledger, self.clock, &request)?;
+            follow(tx, &self.ledger, self.clock, &request)?;
         }
         let recorded: HashSet<String> = recorded.into_iter().collect();
         for request in ledger_requests
@@ -681,7 +863,7 @@ impl Account {
         {
             let receipts = self.ledger.receipts(request)?;
             let row = ledger_row(&receipts)?.ok_or(LedgerError::Invariant)?;
-            let seq = journal(&tx, (self.clock)(), Who::System, "adopt", request.as_str())?;
+            let seq = journal(tx, (self.clock)(), Who::System, "adopt", request.as_str())?;
             tx.execute(
                 "INSERT INTO spend (request, period, fingerprint, exposure, state, ledger_seq, seq)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -704,7 +886,7 @@ impl Account {
         if open.0 != self.ledger.balance()?.held {
             return Err(AccessError::Unreconciled);
         }
-        Ok(tx.commit()?)
+        Ok(())
     }
 }
 
@@ -752,7 +934,10 @@ fn ledger_row(receipts: &[Receipt]) -> Result<Option<Row>, AccessError> {
     let Some(last) = receipts.last() else {
         return Ok(None);
     };
-    let (state, exposure) = match spend::exposure(receipts)?.ok_or(LedgerError::Invariant)? {
+    let (state, exposure) = match spend::exposure(receipts)
+        .map_err(|_| LedgerError::Invariant)?
+        .ok_or(LedgerError::Invariant)?
+    {
         Exposure::Open(amount) => (SpendState::Open, amount),
         Exposure::Closed(amount) => (SpendState::Closed, amount),
     };
@@ -783,6 +968,8 @@ struct Member {
     role: Role,
     generation: i64,
     cap: Option<Amount>,
+    jobs: Option<u32>,
+    burst: bool,
 }
 
 enum Who<'a> {
@@ -865,7 +1052,7 @@ struct KeyRow {
 
 fn active_member(conn: &Connection, user: &UserId) -> rusqlite::Result<Option<Member>> {
     conn.query_row(
-        "SELECT role, generation, cap FROM member WHERE user = ?1 AND active = 1",
+        "SELECT role, generation, cap, jobs, burst FROM member WHERE user = ?1 AND active = 1",
         [user.as_str()],
         |r| {
             Ok(Member {
@@ -873,6 +1060,8 @@ fn active_member(conn: &Connection, user: &UserId) -> rusqlite::Result<Option<Me
                 role: r.get(0)?,
                 generation: r.get(1)?,
                 cap: r.get::<_, Option<Pico>>(2)?.map(|p| p.0),
+                jobs: r.get(3)?,
+                burst: r.get(4)?,
             })
         },
     )
@@ -902,6 +1091,15 @@ fn keep_an_owner(conn: &Connection, leaving: &UserId) -> Result<(), AccessError>
     } else {
         Ok(())
     }
+}
+
+/// The holder's jobs that may still run: not closed and no confirmed end, whatever billing awaits.
+fn running(conn: &Connection, user: &UserId) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM spend WHERE user = ?1 AND state != 'closed' AND ended = 0",
+        [user.as_str()],
+        |r| r.get(0),
+    )
 }
 
 fn account_cap(conn: &Connection) -> rusqlite::Result<Option<Amount>> {
@@ -985,8 +1183,8 @@ fn begin(conn: &Connection) -> rusqlite::Result<Transaction<'_>> {
     Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
 }
 
-fn lock(conn: &mut Connection) -> Result<Transaction<'_>, AccessError> {
-    let tx = match conn.transaction_with_behavior(TransactionBehavior::Exclusive) {
+fn lock(conn: &Connection) -> Result<Transaction<'_>, AccessError> {
+    let tx = match Transaction::new_unchecked(conn, TransactionBehavior::Exclusive) {
         Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {
             return Err(AccessError::Busy);
         }
@@ -1080,7 +1278,7 @@ mod tests {
 
     #[test]
     fn a_hold_missing_from_the_request_list_fails_closed() {
-        let (_dir, mut a, _key, request, _slipped) = slipped();
+        let (_dir, a, _key, request, _slipped) = slipped();
         let rows = |a: &Account| -> i64 {
             a.ledger
                 .conn
@@ -1089,11 +1287,13 @@ mod tests {
         };
 
         assert!(matches!(
-            a.reconcile(Vec::new()),
+            a.reconcile(&begin(&a.ledger.conn).unwrap(), Vec::new()),
             Err(AccessError::Unreconciled)
         ));
         assert_eq!(rows(&a), 0);
-        a.reconcile(vec![request]).unwrap();
+        let tx = begin(&a.ledger.conn).unwrap();
+        a.reconcile(&tx, vec![request]).unwrap();
+        tx.commit().unwrap();
         assert_eq!(rows(&a), 1);
     }
 }
