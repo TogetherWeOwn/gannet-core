@@ -754,7 +754,7 @@ impl Account {
                 let key: String = from_wire(body.as_bytes())?;
                 let link = self.tx(move || {
                     billing::load(&sql)?
-                        .and_then(|b| b.stripe_link(&key).cloned())
+                        .and_then(|b| b.stripe_purchase(&key))
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;
                 Ok(json(200, &link)?)

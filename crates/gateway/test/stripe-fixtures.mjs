@@ -1,10 +1,10 @@
 // Fictional API records. Changing a lookup result must leave the registered
 // purchase, earlier snapshots and every other lookup untouched.
-export function makeSale({ account, key, tier = null, quantity = 1, cents, fee, tag }) {
+export function makeSale({ account, key, tier = null, quantity = 1, cents, fee, tag, subscription }) {
   const link = {
     sandbox: 'acct_gannet_fixture', account, key, customer: 'cus_' + account,
     checkout: 'cs_test_' + tag, invoice: 'in_' + tag, line: 'il_' + tag,
-    intent: 'pi_' + tag, charge: 'ch_' + tag, subscription: tier ? 'sub_' + tag : null,
+    intent: 'pi_' + tag, charge: 'ch_' + tag, subscription: tier ? subscription ?? 'sub_' + tag : null,
     price: tier ? 'price_' + tier : null, tier, quantity,
     amount: (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000',
   };

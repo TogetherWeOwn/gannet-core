@@ -64,6 +64,22 @@ impl Billing {
         self.orders.get(key)?.stripe.as_ref()
     }
 
+    /// An add-on line bills only the extra seats. Compare the subscription
+    /// with the resulting total before granting. After payment, a later invoice
+    /// can legitimately replace that total without invalidating old receipts.
+    pub fn stripe_purchase(&self, key: &str) -> Option<(StripeLink, Option<u64>)> {
+        let order = self.orders.get(key)?;
+        let link = order.stripe.as_ref()?;
+        let expected = if order.payment.is_some() || link.subscription.is_none() {
+            None
+        } else if let Purchase::AddSeats { seats } = order.purchase {
+            Some(self.subscription?.seats.checked_add(seats)?)
+        } else {
+            Some(link.quantity)
+        };
+        Some((link.clone(), expected))
+    }
+
     pub fn has_stripe_links(&self) -> bool {
         self.orders.values().any(|o| o.stripe.is_some())
     }

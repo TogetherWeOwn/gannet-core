@@ -680,12 +680,14 @@ fn stripe_addition_must_reference_the_paid_subscription_and_grants_once() {
     assert_eq!(a.register(&addon).unwrap_err(), Error::Conflict);
     addon.subscription = subscription.subscription;
     a.register(&addon).unwrap();
+    assert_eq!(a.book.stripe_purchase("second").unwrap().1, Some(2));
     for delivery in ["evt_add", "evt_add_again"] {
         let v = a
             .deliver(Some(&addon), delivery, payment(&addon, 175, true))
             .unwrap();
         assert_eq!((v.monthly, v.seats, v.stock.units), (money(15750), 2, 2));
     }
+    assert_eq!(a.book.stripe_purchase("second").unwrap().1, None);
     assert_eq!(a.book.report().unwrap().gross, money(15000));
 }
 

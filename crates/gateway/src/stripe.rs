@@ -274,15 +274,17 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         account,
         authorization: None,
     };
-    let link: StripeLink = gate.call("stripe/link", &key).await.map_err(|e| {
-        if e.status >= 500 {
-            Reject::Unavailable
-        } else {
-            Reject::Mismatch
-        }
-    })?;
+    let (link, expected_seats): (StripeLink, Option<u64>) =
+        gate.call("stripe/link", &key).await.map_err(|e| {
+            if e.status >= 500 {
+                Reject::Unavailable
+            } else {
+                Reject::Mismatch
+            }
+        })?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
-    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot).await? else {
+    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot, expected_seats).await?
+    else {
         return Ok(());
     };
     let delivery = Notification {
@@ -347,7 +349,13 @@ fn invoice_line(invoice: &Value, link: &StripeLink, cents: u64) -> Check<()> {
     price(line, link)
 }
 
-async fn validate_purchase(api: &Api, link: &StripeLink, cents: u64) -> Check<Value> {
+async fn validate_purchase(
+    api: &Api,
+    link: &StripeLink,
+    cents: u64,
+    expected_seats: Option<u64>,
+    issuing: bool,
+) -> Check<Value> {
     let customer = api.object("customers", "customer", &link.customer).await?;
     require(customer["metadata"]["gannet_account"] == link.account.as_str())?;
     let session = api
@@ -371,15 +379,21 @@ async fn validate_purchase(api: &Api, link: &StripeLink, cents: u64) -> Check<Va
         let subscription = api.object("subscriptions", "subscription", sub).await?;
         fields(
             &subscription,
-            json!({"customer":link.customer,"currency":"usd","latest_invoice":link.invoice}),
+            json!({"customer":link.customer,"currency":"usd"}),
         )?;
-        metadata(&subscription, link)?;
-        let item = single(&subscription["items"])?;
-        fields(
-            item,
-            json!({"object":"subscription_item","quantity":link.quantity}),
-        )?;
-        price(item, link)?;
+        if let Some(quantity) = expected_seats {
+            require(subscription["latest_invoice"] == link.invoice)?;
+            metadata(&subscription, link)?;
+            if issuing {
+                require(subscription["status"] == "active")?;
+            }
+            let item = single(&subscription["items"])?;
+            fields(
+                item,
+                json!({"object":"subscription_item","quantity":quantity}),
+            )?;
+            price(item, link)?;
+        }
     }
     Ok(session)
 }
@@ -428,11 +442,13 @@ async fn reconcile(
     link: &StripeLink,
     kind: &str,
     snapshot: &Value,
+    expected_seats: Option<u64>,
 ) -> Check<Option<(Event, Amount)>> {
     metadata(snapshot, link)?;
     let cents = link.amount.pico() / CENT;
     require(amount(cents)? == link.amount)?;
-    let session = validate_purchase(api, link, cents).await?;
+    let issuing = matches!(kind, "invoice.paid" | "payment_intent.succeeded");
+    let session = validate_purchase(api, link, cents, expected_seats, issuing).await?;
     // Receipt of a session or lifecycle notification never settles an invoice.
     let key = link.key.clone();
     match kind {

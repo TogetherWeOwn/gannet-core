@@ -26,6 +26,7 @@ const plans = [
   [2000, 2000, 88], [10000, 10500, 320], [25000, 26800, 755],
   [50000, 54500, 1480], [100000, 111000, 2930], [200000, 225000, 5830],
 ].map(([cents, grant, fee]) => ({ cents, grant, fee, tier: 'usd' + cents / 100, tag: 'plan' + cents }));
+const extraSeat = { ...plans[0], tag: 'extra' };
 const wallet = { cents: 20000, grant: 20400, fee: 610, tag: 'wallet' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
@@ -101,6 +102,7 @@ async function refusals(rt, c) {
     ['checkout/sessions/' + s.session.id, { invoice: null }],
     ['subscriptions/' + s.subscription.id, { customer: 'cus_other' }],
     ['subscriptions/' + s.subscription.id, { latest_invoice: 'in_other' }],
+    ['subscriptions/' + s.subscription.id, { status: 'canceled' }],
     ['checkout/sessions/' + s.session.id, { payment_intent: 'pi_other' }],
     ['invoices/' + s.invoice.id, { amount_paid: s.link.quantity }],
     ['invoices/' + s.invoice.id, { lines: { ...s.invoice.lines, has_more: true } }],
@@ -204,8 +206,44 @@ async function closeTerm(rt, { account, call, row, sale }) {
   console.log('M7 ' + row.tier + ' declines=3 cap=200 after cancellation monthly/wallet expected=0/204 actual=' + v.monthly + '/' + v.wallet);
 }
 
+async function addSeat(rt, makeOwner) {
+  const c = await begin(rt, extraSeat, makeOwner);
+  await pay(rt, c);
+  const { account, call, sale } = c;
+  const before = await call({ op: 'view' });
+  const purchase = { kind: 'add_seats', seats: 1 };
+  const { quote, revision } = await call({ op: 'quote', purchase });
+  // Within the first 1/2000 of a 30-day term, an additional $20
+  // seat rounds up to $20. The remaining grant rounds down to $19.99.
+  const elapsed = before.as_of_ms + 30 * 86400000 - before.renew_at_ms;
+  assert.ok(elapsed > 0 && elapsed < 30 * 86400000 / 2000);
+  assert.deepEqual([quote.due, quote.grant], [usd(2000), usd(1999)]);
+  const key = randomUUID();
+  await call({ op: 'checkout', key, purchase, expected_due: quote.due,
+    expected_grant: quote.grant, expected_reclaim: quote.reclaim }, revision);
+  const addition = makeSale({ ...extraSeat, account, key, tag: 'addition', subscription: sale.subscription.id });
+  addition.balance.status = 'available';
+  rt.publish(addition);
+  await rt.system(account, 'billing/stripe-link', addition.link);
+  await rt.send(addition.event, 409);
+  const unchanged = await call({ op: 'view' });
+  assert.deepEqual([unchanged.seats, unchanged.monthly], [1, usd(2000)]);
+  addition.subscription.items.data[0].quantity = 2;
+  await Promise.all([rt.send(addition.event), rt.send(notice(addition, 'payment_intent.succeeded', 'added'))]);
+  await rt.reopen();
+  await rt.send(sale.event);
+  await rt.send(addition.event);
+  const v = await call({ op: 'view' });
+  const ledger = await rt.system(account, 'ledger/state');
+  const cash = await rt.system(account, 'billing/report');
+  assert.deepEqual([v.seats, v.monthly, v.liability, ledger.entries.length, ledger.balance.monthly],
+    [2, usd(3999), usd(3999), 2, usd(3999)]);
+  assert.deepEqual([cash.gross, cash.fees, cash.net_pico], [usd(4000), usd(176), pico(3824)]);
+  console.log('M7 add seat wrong quantity=409 old invoice replay seats=2 postings=2 expected/actual monthly=39.99/' + v.monthly);
+}
+
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), cases.map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -249,6 +287,7 @@ export async function runPaired(makeOwner) {
     await early.register();
     early.sale.balance.status = 'available';
     await refund(rt, early, true);
+    await addSeat(rt, makeOwner);
   } finally { await rt.close(); }
 }
 
