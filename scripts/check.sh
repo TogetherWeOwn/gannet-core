@@ -29,6 +29,9 @@ pack() {
 step cargo fmt --all --check
 step cargo clippy --locked --all-targets -- -D warnings
 step cargo test --locked
+step cargo fmt --manifest-path crates/eligibility/Cargo.toml --check
+step cargo clippy --manifest-path crates/eligibility/Cargo.toml --locked --all-targets -- -D warnings
+step cargo test --manifest-path crates/eligibility/Cargo.toml --locked
 step pack
 # The consumer installs the tarball just packed, as the website does, at its locked integrity.
 step npm ci --prefix tests/node --ignore-scripts --no-audit --no-fund

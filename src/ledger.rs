@@ -340,6 +340,9 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = replay(&tx, event, &fingerprint)? {
+            return Ok(receipt);
+        }
         let (hold_seq, split, hold) = match find_hold(&tx, request)? {
             Found::Denied(receipt) => return Ok(receipt),
             Found::Held {
@@ -401,6 +404,9 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = replay(&tx, event, &fingerprint)? {
+            return Ok(receipt);
+        }
         let (hold_seq, split, hold) = match find_hold(&tx, request)? {
             Found::Denied(receipt) => return Ok(receipt),
             Found::Held {
@@ -440,6 +446,9 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = replay(&tx, event, &fingerprint)? {
+            return Ok(receipt);
+        }
         let (hold_seq, split, hold) = match find_hold(&tx, request)? {
             Found::Denied(receipt) => return Ok(receipt),
             Found::Held {
@@ -483,6 +492,9 @@ impl Ledger {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = replay(&tx, event, &fingerprint)? {
+            return Ok(receipt);
+        }
         let (hold_seq, hold) = match find_hold(&tx, request)? {
             Found::Denied(_) => return Err(LedgerError::NotSettled),
             Found::Held { seq, receipt, .. } => (seq, receipt),
@@ -633,18 +645,11 @@ fn insert(
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.extended_code.get() == ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
-            let existing: Option<(String, Option<String>)> = tx
-                .query_row(
-                    "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1 ORDER BY seq LIMIT 1",
-                    [entry.event_key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match (existing, entry.hold_seq) {
-                (Some((fingerprint, receipt)), _) if fingerprint == entry.fingerprint => {
-                    Ok(Inserted::Existing(receipt))
-                }
-                (Some(_), _) => Err(LedgerError::Conflict),
+            match (
+                prior(tx, entry.event_key, &entry.fingerprint)?,
+                entry.hold_seq,
+            ) {
+                (Some(receipt), _) => Ok(Inserted::Existing(receipt)),
                 (None, Some(hold_seq)) => {
                     let receipt =
                         resolution_of(tx, hold_seq, entry.kind)?.ok_or(LedgerError::Invariant)?;
@@ -655,6 +660,39 @@ fn insert(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// `None` when the event key is unused. The stored receipt column when this exact event was
+/// recorded before (a credit stores none). A conflict when the key names a different event.
+fn prior(
+    conn: &Connection,
+    event_key: &str,
+    fingerprint: &str,
+) -> Result<Option<Option<String>>, LedgerError> {
+    let existing: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1 ORDER BY seq LIMIT 1",
+            [event_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        None => Ok(None),
+        Some((stored, receipt)) if stored == fingerprint => Ok(Some(receipt)),
+        Some(_) => Err(LedgerError::Conflict),
+    }
+}
+
+/// The receipt an operation on a hold already returned for this exact event, so a replay
+/// answers the same however the hold has moved on since.
+fn replay(
+    conn: &Connection,
+    event: &EventKey,
+    fingerprint: &str,
+) -> Result<Option<Receipt>, LedgerError> {
+    prior(conn, event.as_str(), fingerprint)?
+        .map(|receipt| parse(&receipt.ok_or(LedgerError::Invariant)?))
+        .transpose()
 }
 
 fn resolution_of(
