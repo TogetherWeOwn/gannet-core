@@ -13,7 +13,7 @@ import http from 'node:http';
 export const now = () => performance.timeOrigin + performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function startProvider(port) {
+export function startProvider(port, scenarios = new Map()) {
   const log = [];
   const attempts = new Map();
   const beforeResponse = new Map();
@@ -54,9 +54,12 @@ export function startProvider(port) {
     let body = '';
     for await (const c of req) body += c;
     const input = JSON.parse(body);
-    const all = JSON.parse(req.headers['x-synthetic-scenario'] ?? '{}');
-    const s = { ...(all['*'] ?? {}), ...(all[route] ?? {}) };
     const attempt = input.attempt;
+    // Private web runs configure the simulator out of band. Only strip the
+    // account prefix and final attempt number. Request IDs may contain / and #.
+    const request = attempt.slice(attempt.indexOf('/') + 1, attempt.lastIndexOf('#'));
+    const all = scenarios.get(request) ?? JSON.parse(req.headers['x-synthetic-scenario'] ?? '{}');
+    const s = { ...(all['*'] ?? {}), ...(all[route] ?? {}) };
     if (s.drop_before_start) {
       record({ ev: 'drop_before_start', route, attempt, reused });
       req.socket.destroy();
@@ -160,6 +163,7 @@ export function startProvider(port) {
         port: server.address().port,
         log,
         attempts,
+        scenarios,
         beforeResponse,
         confirmNotStarted(id) {
           if (attempts.has(id) || !log.some((e) => e.attempt === id && e.ev === 'drop_before_start')) {

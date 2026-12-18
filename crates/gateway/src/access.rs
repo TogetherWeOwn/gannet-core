@@ -816,6 +816,14 @@ fn active_member(sql: &SqlStorage, target: &UserId) -> Result<Option<Member>, Fa
         .transpose()
 }
 
+/// The web session names one grant. Removing and re-adding the same user or
+/// recovering the account increments its generation and invalidates the session.
+pub fn web_member(sql: &SqlStorage, user: &UserId, generation: &str) -> Result<Member, Fail> {
+    Ok(active_member(sql, user)?
+        .filter(|m| m.generation.to_string() == generation)
+        .ok_or(AccessError::Unauthenticated)?)
+}
+
 fn member(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
     Ok(active_member(sql, target)?.ok_or(AccessError::NotFound)?)
 }

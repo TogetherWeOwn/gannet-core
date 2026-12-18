@@ -1,9 +1,10 @@
 //! Gannet gateway: routes a metered model request to a qualified synthetic supplier,
 //! streams it without buffering and settles one receipt in the account's Durable Object.
 //!
-//! Two doors. `/v1/*` takes an M4 API key as `Authorization: Bearer`; the account is
+//! `/v1/*` takes an M4 API key as `Authorization: Bearer`; the account is
 //! the key's own, and the account object authenticates it before any read or hold.
 //! `/system/*` takes an HMAC signature under `SYSTEM_KEY` and a fresh nonce.
+//! Synthetic `/web/*` uses a separate `WEB_KEY` and checks each membership generation.
 //!
 //! A paid burst also spends the one burst pot that every account and model shares
 //! (`capacity`), after the account holds its funds and before any supplier is asked.
@@ -17,6 +18,7 @@ mod ledger;
 pub mod limits;
 mod relay;
 mod system;
+mod web;
 
 use std::time::Duration;
 
@@ -238,15 +240,20 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
     if path == "/healthz" {
         return json(200, &serde_json::json!({ "ok": true, "mode": exact::MODE }));
     }
-    if let Some(op) = path.strip_prefix("/system/") {
-        return system(req, env, op).await;
+    if path.starts_with("/system/") || path.starts_with("/web/") {
+        return signed(req, env, &path).await;
     }
+    let receipts = req.method() == Method::Get
+        && (path == "/v1/receipts" || path.starts_with("/v1/receipts/"));
     let authorization = req.headers().get("authorization")?;
     let key = authorization
         .as_deref()
         .and_then(|a| a.strip_prefix("Bearer "))
         .map(ApiKey::parse);
     let Some(Ok(key)) = key else {
+        if receipts {
+            return receipt_error(401);
+        }
         return Fail::Access(AccessError::Unauthenticated).into_response();
     };
     let account = key.account().clone();
@@ -259,6 +266,17 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
         account,
         authorization,
     };
+    if receipts {
+        let url = req.url()?;
+        let target = match url.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+        let Ok(request) = gannet_core::api::receipts_request(&target) else {
+            return receipt_error(400);
+        };
+        return receipt_response(gate.call_text("receipts", &RequestRef { request }).await);
+    }
     match (req.method(), path.as_str()) {
         (Method::Post, "/v1/chat") => chat(req, gate, ctx).await,
         (Method::Post, "/v1/cancel") => {
@@ -303,20 +321,56 @@ fn raw_json(text: String) -> worker::Result<Response> {
     Ok(resp)
 }
 
-fn system_key(env: &Env) -> Option<String> {
-    env.secret("SYSTEM_KEY")
+// The generated rc.4 client expects {code, message} on refusal. Never forward a
+// storage diagnostic or a foreign identifier to a receipt reader.
+fn receipt_error(status: u16) -> worker::Result<Response> {
+    let (code, message) = match status {
+        400 => ("invalid_request", "Invalid request key."),
+        401 => ("unauthenticated", "Authentication required."),
+        404 => ("unknown_request", "Unknown request."),
+        _ => ("unavailable", "Receipt unavailable."),
+    };
+    json(
+        status,
+        &serde_json::json!({ "code": code, "message": message }),
+    )
+}
+
+fn receipt_response(result: Result<String, CallError>) -> worker::Result<Response> {
+    let mut resp = match result {
+        Ok(text) => raw_json(text)?,
+        Err(e) => receipt_error(e.status)?,
+    };
+    resp.headers_mut().set("cache-control", "no-store")?;
+    Ok(resp)
+}
+
+fn signing_key(env: &Env, name: &str) -> Option<String> {
+    env.secret(name)
         .map(|s| s.to_string())
-        .or_else(|_| env.var("SYSTEM_KEY").map(|v| v.to_string()))
+        .or_else(|_| env.var(name).map(|v| v.to_string()))
         .ok()
         .filter(|k| k.len() >= system::MIN_KEY_BYTES)
 }
 
-/// Verifies the signature and time, has the account object accept the nonce once,
-/// then runs the operation. Without a `SYSTEM_KEY` there is no system surface.
-async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response> {
-    let allowed = SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op));
-    let secret = system_key(&env);
-    let (true, Some(secret), Method::Post) = (allowed, secret, req.method()) else {
+/// Keep the web prefix all the way to the object. A web key operation must
+/// never dispatch to the system operation of the same name.
+async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Response> {
+    let system_key = signing_key(&env, "SYSTEM_KEY");
+    let web_key = signing_key(&env, "WEB_KEY");
+    if req.method() != Method::Post || (web_key.is_some() && web_key == system_key) {
+        return error(404, "no_route");
+    }
+    let (op, secret) = match path.strip_prefix("/system/") {
+        Some(op)
+            if SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op)) =>
+        {
+            (op, system_key)
+        }
+        None if synthetic(&env) && web::OPS.contains(&path) => (&path[1..], web_key),
+        _ => return error(404, "no_route"),
+    };
+    let Some(secret) = secret else {
         return error(404, "no_route");
     };
     let header = |name: &str| req.headers().get(name).ok().flatten();
@@ -328,9 +382,8 @@ async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response
     ) else {
         return error(401, "unauthenticated");
     };
-    let path = req.path();
     let body = req.text().await?;
-    let signed = system::message("POST", &path, &account, &at, &nonce, body.as_bytes());
+    let signed = system::message("POST", path, &account, &at, &nonce, body.as_bytes());
     if !system::verify(secret.as_bytes(), &signed, &signature) || !system::valid_nonce(&nonce) {
         return error(401, "unauthenticated");
     }
@@ -369,10 +422,16 @@ async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response
     if op == "reconcile" {
         return reconcile(gate).await;
     }
-    match gate.call_raw(op, body).await {
-        Ok(text) => raw_json(text),
-        Err(e) => passthrough(e),
+    let result = gate.call_raw(op, body).await;
+    if op == "web/receipts" {
+        return receipt_response(result);
     }
+    let mut resp = match result {
+        Ok(text) => raw_json(text)?,
+        Err(e) => passthrough(e)?,
+    };
+    resp.headers_mut().set("cache-control", "no-store")?;
+    Ok(resp)
 }
 
 async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Response> {
