@@ -1,9 +1,30 @@
 //! Decides whether a plan sale may proceed. Every gate fails closed.
 #![forbid(unsafe_code)]
 
+macro_rules! id {
+    ($name:ident) => {
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new(id: impl Into<String>) -> Self {
+                Self(id.into())
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
 pub mod evidence;
 pub mod money;
 pub mod quantity;
+pub mod reason;
+pub mod supply;
 pub mod tier;
 
 /// D5: 20% reserve on every base commitment.
