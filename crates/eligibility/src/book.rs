@@ -76,12 +76,16 @@ pub struct SupplyStatus {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SalesBook {
     contracts: BTreeMap<ContractId, Contract>,
+    committed_credit: Usd,
 }
 
 impl SalesBook {
+    /// `existing` must already be in the cash position's open credit. Credit this book commits
+    /// later is added to every snapshot's open credit, so one close never funds two sales.
     pub fn new(existing: BTreeMap<ContractId, Contract>) -> SalesBook {
         SalesBook {
             contracts: existing,
+            committed_credit: Usd::ZERO,
         }
     }
 
@@ -136,6 +140,7 @@ impl SalesBook {
 
         gate.hold(
             added_credit(&contract, replaced)
+                .and_then(|credit| credit.checked_add(self.committed_credit).ok_or(Overflow))
                 .and_then(|credit| cash::shortfall(&snapshot.cash, credit))
                 .map(|gap| gap.map(|shortfall| Reason::CashShortfall { shortfall })),
         );
@@ -168,14 +173,25 @@ impl SalesBook {
         authority: Option<&LiveAuthority>,
     ) -> Decision {
         let decision = self.preview(sale, snapshot, authority);
-        if decision == Decision::Authorized {
-            let contract = Contract {
-                tier: sale.tier,
-                seats: sale.seats,
-            };
-            self.contracts.insert(sale.contract.clone(), contract);
+        if decision != Decision::Authorized {
+            return decision;
         }
-        decision
+        let contract = Contract {
+            tier: sale.tier,
+            seats: sale.seats,
+        };
+        let committed = added_credit(&contract, self.contracts.get(&sale.contract))
+            .and_then(|credit| credit.checked_add(self.committed_credit).ok_or(Overflow));
+        match committed {
+            Ok(total) => {
+                self.committed_credit = total;
+                self.contracts.insert(sale.contract.clone(), contract);
+                decision
+            }
+            Err(overflow) => Decision::Held {
+                reasons: vec![overflow.into()],
+            },
+        }
     }
 
     /// Assesses the existing book only. Any pause reason drops every burst headroom to zero.

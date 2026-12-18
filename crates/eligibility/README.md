@@ -41,7 +41,7 @@ cargo test --offline
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
 | `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
-| `CASH_SHORTFALL` | Cash and eligible supplier balances cannot honor open credit, the new credit, bills and refunds. |
+| `CASH_SHORTFALL` | Cash cannot cover bills, refunds and the cost of honoring open credit, credit this book already committed and the new credit. Supplier balances offset only that honor cost. |
 | `STRESS_MARGIN_INSUFFICIENT` | The projection's net after a 10% supply price shock is not strictly positive. |
 | `PROJECTION_SHORT_OF_BOOK` | After the sale, the book holds more seats of a tier than the projection, so its margin does not cover the book. |
 | `NOT_AN_INCREASE` | A sale under an existing contract id does not raise the tier or the seats. |

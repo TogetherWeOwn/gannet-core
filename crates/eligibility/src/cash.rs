@@ -27,20 +27,23 @@ pub fn honor_cost(face: Usd) -> Result<Usd, Overflow> {
 }
 
 /// How far cash falls short of honoring open credit plus `added_credit`, bills and refunds.
+/// Supplier balances can only be spent at suppliers, so they offset the cost of honoring
+/// credit once and never pay bills or refunds.
 pub fn shortfall(position: &CashPosition, added_credit: Usd) -> Result<Option<Usd>, Overflow> {
-    let have = position
-        .available
-        .checked_add(position.eligible_supplier_balances)
-        .ok_or(Overflow)?;
     let face = position
         .open_credit_face
         .checked_add(added_credit)
         .ok_or(Overflow)?;
-    let need = honor_cost(face)?
+    let honor_from_cash = honor_cost(face)?
+        .checked_sub(position.eligible_supplier_balances)
+        .unwrap_or(Usd::ZERO);
+    let need = honor_from_cash
         .checked_add(position.near_term_bills)
         .and_then(|n| n.checked_add(position.refunds_due))
         .ok_or(Overflow)?;
-    Ok(need.checked_sub(have).filter(|gap| *gap > Usd::ZERO))
+    Ok(need
+        .checked_sub(position.available)
+        .filter(|gap| *gap > Usd::ZERO))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

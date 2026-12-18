@@ -86,8 +86,15 @@ mutant "burst headroom kept while paused" src/book.rs \
 	'let burst_headroom = if gate.reasons.is_empty() {' \
 	'let burst_headroom = if true {'
 mutant "commit records a qualified sale" src/book.rs \
-	'if decision == Decision::Authorized {' \
-	'if !matches!(decision, Decision::Held { .. }) {'
+	'if decision != Decision::Authorized {' \
+	'if matches!(decision, Decision::Held { .. }) {'
+mutant "committed credit forgotten" src/book.rs \
+	'.and_then(|credit| credit.checked_add(self.committed_credit).ok_or(Overflow))
+                .and_then(|credit| cash::shortfall(&snapshot.cash, credit))' \
+	'.and_then(|credit| cash::shortfall(&snapshot.cash, credit))'
+mutant "supplier balances pay bills and refunds" src/cash.rs \
+	'.checked_sub(position.available)' \
+	'.checked_sub(position.available.checked_add(position.eligible_supplier_balances).ok_or(Overflow)?)'
 mutant "a decrease accepted as an increase" src/book.rs \
 	'new.tier >= old.tier && new.seats >= old.seats && new != old' \
 	'new != old'
