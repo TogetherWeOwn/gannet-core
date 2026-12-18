@@ -155,6 +155,117 @@ test('the same text is only an error where an amount belongs', () => {
   }
 });
 
+// Every value in `value` with its keys and JSONPath.
+function* nodes(value, keys = [], path = '$') {
+  yield [keys, path, value];
+  if (typeof value !== 'object' || value === null) return;
+  for (const [key, item] of Object.entries(value)) {
+    const k = Array.isArray(value) ? Number(key) : key;
+    yield* nodes(item, [...keys, k], Array.isArray(value) ? `${path}[${k}]` : `${path}.${k}`);
+  }
+}
+const MARK = '\u0001probe\u0001';
+// The file as pretty JSON with `raw` written verbatim as the value at `keys`.
+function withRaw(file, keys, raw) {
+  const value = JSON.parse(current[file]);
+  if (keys.length === 0) return raw;
+  at(value, keys.slice(0, -1))[keys.at(-1)] = MARK;
+  return JSON.stringify(value, null, 2).replace(JSON.stringify(MARK), raw);
+}
+const INSTANCES = [...decoderOf.keys()].filter((path) => !path.startsWith('damaged/') && path in current);
+const rejectsAt = (decode, text, path, message) =>
+  assert.throws(() => decode(text), (error) => error instanceof ContractError && error.path === path, message);
+
+// Forms of `n` that JSON.parse reads as `n` and serde refuses where an integer belongs: a fraction
+// of zero, exponents, and fractions a double rounds away.
+const lossy = (n) =>
+  n === 0
+    ? ['0.0', '0e0', '0E+0', '-0', '1e-400']
+    : [`${n}.0`, `${n}e0`, `${n}E+0`, `${n}.0000000000000001`, `${n - Math.sign(n)}.99999999999999999`];
+
+test('every integer decodes exactly from plain digits and fails at its path in any other form', () => {
+  let positions = 0;
+  for (const file of INSTANCES) {
+    const decode = decoderOf.get(file);
+    for (const [keys, path, n] of nodes(JSON.parse(current[file]))) {
+      if (typeof n !== 'number') continue;
+      positions++;
+      assert.equal(at(decode(withRaw(file, keys, String(n))), keys), n, `${file} ${path}`);
+      for (const token of lossy(n)) {
+        assert.ok(JSON.parse(token) === n, token);
+        rejectsAt(decode, withRaw(file, keys, token), path, `${file} ${path} = ${token}`);
+      }
+    }
+  }
+  assert.ok(positions > 150, `${positions} integers`);
+});
+
+test('a member named twice fails at its path, whether the contract knows the name or not', () => {
+  for (const file of INSTANCES) {
+    const decode = decoderOf.get(file);
+    for (const [keys, path, value] of nodes(JSON.parse(current[file]))) {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) continue;
+      for (const [key, item] of [...Object.entries(value), ['external_reference', 'x']]) {
+        const body = JSON.stringify({ ...value, [key]: item }).slice(1, -1);
+        const twice = `{${body},${JSON.stringify(key)}:${JSON.stringify(item)}}`;
+        rejectsAt(decode, withRaw(file, keys, twice), `${path}.${key}`, `${file} ${path}.${key}`);
+      }
+    }
+  }
+});
+
+test('text keeps every code point and escape exactly, and a lone surrogate fails at its path', () => {
+  const text = 'x\u{1F600}é\u0000\u001f"\\/\b\f\n\r\t\u2028 ';
+  const escaped = String.raw`"x\ud83d\ude00\u00e9\u0000\u001f\"\\\/\b\f\n\r\t\u2028 "`;
+  assert.equal(JSON.parse(escaped), text);
+  for (const [file, keys] of [
+    ['fixtures/settled.json', ['price_version']],
+    ['fixtures/settled.json', ['external_reference']],
+    ['receipts/req-settled.json', [1, 'price_version']],
+    ['catalog.json', ['models', 0, 'name']],
+    ['errors/unknown-request.json', ['message']],
+  ]) {
+    const decode = decoderOf.get(file);
+    for (const raw of [escaped, JSON.stringify(text)]) assert.equal(at(decode(withRaw(file, keys, raw)), keys), text);
+    const path = keys.reduce((p, k) => (typeof k === 'number' ? `${p}[${k}]` : `${p}.${k}`), '$');
+    for (const raw of [String.raw`"\ud800"`, String.raw`"\udc00x"`, String.raw`"x\ude00\ud83d"`]) {
+      rejectsAt(decode, withRaw(file, keys, raw), path, `${file} ${path} = ${raw}`);
+    }
+  }
+});
+
+test('unknown members of every type decode as JSON.parse reads them', () => {
+  const extra = '{"a":"é","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true,"__proto__":{"g":1}}';
+  for (const file of INSTANCES) {
+    const keys = file.startsWith('receipts/') ? [0, 'external_reference'] : ['external_reference'];
+    const text = withRaw(file, keys, extra);
+    const decoded = decoderOf.get(file)(text);
+    assert.deepEqual(decoded, JSON.parse(text), file);
+    assert.ok(Object.hasOwn(at(decoded, keys), '__proto__'), file);
+    assert.equal(at(decoded, keys).g, undefined, file);
+  }
+});
+
+test('a number past the range of a double fails at its path, wherever it is', () => {
+  for (const raw of ['1e400', '-1e400', '1.8e308']) {
+    rejectsAt(parseQuote, withRaw('quotes/usd100x6.json', ['x'], `[0, ${raw}]`), '$.x[1]', raw);
+    rejectsAt(parseQuote, withRaw('quotes/usd100x6.json', ['seats'], raw), '$.seats', raw);
+  }
+  assert.equal(parseQuote(withRaw('quotes/usd100x6.json', ['x'], '1.7e308')).x, 1.7e308);
+});
+
+test('up to 127 nested arrays and objects decode, and only one JSON document with surrounding space', () => {
+  const nested = (n) => '['.repeat(n) + ']'.repeat(n);
+  const quote = 'quotes/usd100x6.json';
+  assert.equal(parseQuote(withRaw(quote, ['x'], nested(126))).x.flat(Infinity).length, 0);
+  rejectsAt(parseQuote, withRaw(quote, ['x'], nested(127)), `$.x${'[0]'.repeat(126)}`, '128 deep');
+  const text = current[quote];
+  assert.deepEqual(parseQuote(` \t\r\n${text} \t\r\n`), JSON.parse(text));
+  for (const bad of [`\uFEFF${text}`, `${text}{}`, `${text},`, text.slice(0, -2), '', ' ']) {
+    rejectsAt(parseQuote, bad, '$', JSON.stringify(bad.slice(0, 8)));
+  }
+});
+
 function stub(responses) {
   const calls = [];
   const fetch = async (url, init) => {

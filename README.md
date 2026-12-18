@@ -54,7 +54,7 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
-| 1.1.2-rc.1, unpublished candidate | `gannet-contract-1.1.2-rc.1.tgz` | `e267b4e0b3e76085870505b888eae94986026976a88a327f88b77dc82b22a890` | `sha512-ySRV4s48xBoLCFBDEeqOo6UIIbggY5q0ffi3BRclBoDF8911NrKKMN834Lym82uOxczQvEbzSqm87F6T2pen+g==` |
+| 1.1.2-rc.1, unpublished candidate | `gannet-contract-1.1.2-rc.1.tgz` | `5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2` | `sha512-yFkWEj9xsk8RCO1XSqypRqrCbuXezaXwWLL97H4/v3L+kbfpatjwNQkonRhM5/lYBkGcYyNb83G51U5iJt+C9Q==` |
 | 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
@@ -64,20 +64,44 @@ review releases its successor.
 
 The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
 `parseReceipt`, `parseReceipts`, `parseCatalog`, `parseQuote`, `parseError`, `createClient`,
-`ContractError`, `ApiError`, `openapi`, `version` and `fixtures`. Each decoder runs `JSON.parse` on
-the response text and checks the result against the embedded OpenAPI schemas. On any damage it
-throws `ContractError` with a JSONPath such as `$.lines[0].quantity`. Damage includes a missing
-field, an unknown enum value, money that is not a 12-decimal string of at most
-9223372.036854775807 and an integer that is not `Number.isSafeInteger`. The money pattern comes
-from `Amount::MAX` and accepts exactly what `Amount::parse` accepts, leading zeros included. Only
-fields the schema types as `Amount` are checked as money. Money stays the string that arrived. `createClient({ baseUrl, fetch })` has one method per
-operation and rejects with `ApiError` (status, code, message) or `ContractError`. The decoders read
-any valid document of their shape. The client also checks that the body answers its own request:
-`getQuote` resolves only to the quote for that tier and seat count, and `listReceipts` only to at
-least one receipt, each for that request, in ascending `sequence`. A request key of `.` or `..` is
-refused before fetching, because a URL resolves those segments away. `fixtures` holds the exact
-files of the current version and 1.0.0 by path. Nothing else imports it, so a bundler drops it from a
+`ContractError`, `ApiError`, `openapi`, `version` and `fixtures`. `fixtures` holds the exact files
+of the current version and 1.0.0 by path. Nothing else imports it, so a bundler drops it from a
 production build.
+
+Each decoder reads the response text, keeping the source text of every number, and checks the
+result against the embedded OpenAPI schemas. On any damage it throws `ContractError` with a JSONPath
+such as `$.lines[0].quantity`. Damage includes a missing field, an unknown enum value, money that is
+not a 12-decimal string of at most 9223372.036854775807, and an integer beyond ±(2^53 - 1) or
+written as anything but plain digits. The money pattern comes from `Amount::MAX` and accepts exactly
+what `Amount::parse` accepts, leading zeros included. Only fields the schema types as `Amount` are
+checked as money. Money stays the string that arrived, and every value is what `JSON.parse` returns.
+The decoders read any valid document of their shape.
+
+`createClient({ baseUrl, fetch })` has one method per operation and rejects with `ApiError` (status,
+code, message) or `ContractError`. It also checks that the body answers its own request: `getQuote`
+resolves only to the quote for that tier and seat count, and `listReceipts` only to at least one
+receipt, each for that request, in ascending `sequence`. A request key of `.` or `..` is refused
+before fetching, because a URL resolves those segments away.
+
+### What the decoders refuse beyond `JSON.parse`
+
+`tests/contract.rs` checks the first two groups at every integer, string and member of every
+committed instance, and the third at each instance's top level, in Rust and the generated client.
+
+- Schema requirements. An integer field holds an integer of at most 2^53 - 1 in magnitude.
+  `5.0000000000000001`, `4.99999999999999999` and `1e-400` are not integers, but a double rounds
+  them to 5, 5 and 0, so the client checks each number as written, not the double.
+- Compatibility choices that follow serde where JSON Schema is looser. An integer field takes plain
+  digits only, so not `5.0`, `5e0` or `-0`, which JSON Schema counts as integers. No object names a
+  member twice, no text holds a lone surrogate, no number exceeds the range of a double, and no
+  document nests more than 127 arrays and objects, the limit of `serde_json::Value`.
+- Residual differences. Rust skips an unknown member without reading it, except in a receipt, which
+  buffers unknown members for `#[serde(flatten)]`. So a quote, catalog or error body whose unknown
+  member holds a lone surrogate, `1e400` or 128 levels of nesting reads in Rust and fails in the
+  client, while a receipt fails in both. An unknown member named twice reads in Rust and fails in
+  the client for every type. Unknown numbers become the nearest double, as with `JSON.parse`.
+  `fetch`'s `response.text()` drops a leading byte order mark and replaces invalid UTF-8 with U+FFFD
+  before the client sees the text. Rust refuses both.
 
 ### Vendor and pin it in the website
 

@@ -58,7 +58,7 @@ mutate lossy-balance src/ledger.rs \
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
 mutate client-integer-guard packages/contract/index.js \
-  'integer: Number.isSafeInteger,' "integer: (v) => typeof v === 'number'," node
+  'Number.isSafeInteger(v) &&' "typeof v === 'number' &&" node
 mutate client-money-string packages/contract/index.js \
   "string: (v) => typeof v === 'string'," "string: (v) => ['string', 'number'].includes(typeof v)," node
 mutate client-amount-range packages/contract/index.js \
@@ -75,6 +75,16 @@ mutate client-receipt-empty packages/contract/index.js \
   'expect(receipts.length > 0,' 'expect(true,' node
 mutate client-dot-segments packages/contract/index.js \
   "expect(request !== '.' && request !== '..'," 'expect(true,' node
+mutate client-integer-token packages/contract/index.js \
+  '(token === undefined || INTEGER.test(token))' 'true' node
+mutate client-duplicate-member packages/contract/index.js \
+  'if (tokens.has(key))' 'if (false)' node
+mutate client-lone-surrogate packages/contract/index.js \
+  'if (!out.isWellFormed())' 'if (false)' node
+mutate client-depth packages/contract/index.js \
+  'if (depth === DEPTH)' 'if (false)' node
+mutate client-finite packages/contract/index.js \
+  'if (!Number.isFinite(number))' 'if (false)' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

@@ -99,7 +99,13 @@ export declare class ApiError extends Error {
   readonly body: ErrorBody;
 }
 
-/** Each decoder runs `JSON.parse` on the response text and throws `ContractError` on any damage. */
+/**
+ * Each decoder reads the response text and throws `ContractError` on any damage. Besides what the
+ * schema refuses, that is a syntax error, a member named twice in one object, text that is not
+ * well-formed Unicode, a number past the range of a double, more than 127 nested arrays and objects,
+ * and an integer field written with a fraction, an exponent or as `-0`. Values are what `JSON.parse`
+ * returns, unknown members included.
+ */
 export declare function parseReceipt(text: string): Receipt;
 export declare function parseReceipts(text: string): Receipts;
 export declare function parseCatalog(text: string): Catalog;

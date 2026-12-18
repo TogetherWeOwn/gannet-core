@@ -596,35 +596,6 @@ fn the_amount_pattern_accepts_exactly_what_amount_parse_accepts() {
     );
 }
 
-/// The JSON pointer and JSONPath of every string value, to change one at a time.
-fn strings(value: &Value, pointer: &str, path: &str, out: &mut Vec<(String, String)>) {
-    match value {
-        Value::String(_) => out.push((pointer.to_owned(), path.to_owned())),
-        Value::Array(items) => {
-            for (i, item) in items.iter().enumerate() {
-                strings(
-                    item,
-                    &format!("{pointer}/{i}"),
-                    &format!("{path}[{i}]"),
-                    out,
-                );
-            }
-        }
-        Value::Object(fields) => {
-            for (key, field) in fields {
-                let token = key.replace('~', "~0").replace('/', "~1");
-                strings(
-                    field,
-                    &format!("{pointer}/{token}"),
-                    &format!("{path}.{key}"),
-                    out,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Every valid instance of the current and the 1.0.0 contract, with the decoder that reads it.
 /// Each receipt also appears as a one-item list, the shape the fetch client returns.
 fn documents() -> Vec<(String, String, Value)> {
@@ -820,8 +791,8 @@ fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
     for (label, decoder, doc) in documents() {
         let schema = &validators[decoder.as_str()];
         let mut positions = Vec::new();
-        strings(&doc, "", "$", &mut positions);
-        for (pointer, path) in positions {
+        nodes(&doc, "", "$", &mut positions);
+        for (pointer, path, _) in positions.into_iter().filter(|(_, _, v)| v.is_string()) {
             let mut verdicts = Vec::new();
             for text in EDGES {
                 let mut changed = doc.clone();
@@ -956,6 +927,228 @@ fn the_generated_client_reads_each_amount_text_as_amount_parse_does() {
                 &doc,
                 serde_json::to_string_pretty(&changed).unwrap(),
                 (!parsed).then(|| path.to_owned()),
+            ));
+        }
+    }
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
+}
+
+/// Every value in `value`, with its JSON pointer and JSONPath.
+fn nodes<'a>(
+    value: &'a Value,
+    pointer: &str,
+    path: &str,
+    out: &mut Vec<(String, String, &'a Value)>,
+) {
+    out.push((pointer.to_owned(), path.to_owned(), value));
+    match value {
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                nodes(
+                    item,
+                    &format!("{pointer}/{i}"),
+                    &format!("{path}[{i}]"),
+                    out,
+                );
+            }
+        }
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                let token = key.replace('~', "~0").replace('/', "~1");
+                nodes(
+                    field,
+                    &format!("{pointer}/{token}"),
+                    &format!("{path}.{key}"),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A string no instance holds, written in place of the value a probe rewrites.
+const MARK: &str = "\u{1}probe\u{1}";
+
+/// `doc` as pretty JSON with `raw` written verbatim as the value at `pointer`.
+fn with_raw(doc: &Value, pointer: &str, raw: &str) -> String {
+    let mut changed = doc.clone();
+    *changed.pointer_mut(pointer).unwrap() = json!(MARK);
+    let text = serde_json::to_string_pretty(&changed).unwrap();
+    let mark = serde_json::to_string(MARK).unwrap();
+    assert_eq!(text.matches(&mark).count(), 1);
+    text.replace(&mark, raw)
+}
+
+/// `doc` as pretty JSON with the object at `pointer` holding `key` twice, both times with `value`.
+fn with_member_twice(doc: &Value, pointer: &str, key: &str, value: &Value) -> String {
+    let mut changed = doc.clone();
+    let object = changed
+        .pointer_mut(pointer)
+        .unwrap()
+        .as_object_mut()
+        .unwrap();
+    object.insert(key.to_owned(), value.clone());
+    object.insert(MARK.to_owned(), value.clone());
+    let text = serde_json::to_string_pretty(&changed).unwrap();
+    text.replace(
+        &serde_json::to_string(MARK).unwrap(),
+        &serde_json::to_string(key).unwrap(),
+    )
+}
+
+/// `n`, then forms of it that JSON.parse reads as `n` and serde refuses where an integer belongs: a
+/// fraction of zero, exponents, and fractions a double rounds away.
+fn integer_tokens(n: i64) -> Vec<String> {
+    let lossy = match n {
+        0 => ["0.0", "0e0", "0E+0", "-0", "1e-400"].map(String::from),
+        _ => [
+            format!("{n}.0"),
+            format!("{n}e0"),
+            format!("{n}E+0"),
+            format!("{n}.0000000000000001"),
+            format!("{}.99999999999999999", n - n.signum()),
+        ],
+    };
+    [vec![n.to_string()], lossy.to_vec()].concat()
+}
+
+/// The decoders read each token as serde does at every integer, string and member of every valid
+/// instance: integers only as plain digits, no lone surrogate in any text, no member named twice.
+/// Each probe also goes through the fetch client, which must fail at the same path.
+#[test]
+fn the_generated_client_reads_every_token_as_serde_does() {
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    let mut counts = [0; 3];
+    for (label, decoder, doc) in documents() {
+        let mut all = Vec::new();
+        nodes(&doc, "", "$", &mut all);
+        for (pointer, path, value) in all {
+            let mut probe = |what: String, text: String, reads: bool| {
+                probes.push(Probe::new(
+                    format!("{label} {path} {what}"),
+                    &decoder,
+                    &doc,
+                    text,
+                    (!reads).then(|| path.clone()),
+                ));
+            };
+            if let Some(n) = value.as_i64() {
+                for token in integer_tokens(n) {
+                    let text = with_raw(&doc, &pointer, &token);
+                    let reads = rust_accepts(&decoder, text.as_bytes());
+                    assert_eq!(reads, token == n.to_string(), "{label} {path} = {token}");
+                    probe(format!("= {token}"), text, reads);
+                }
+                counts[0] += 1;
+            }
+            if value.is_string() {
+                for raw in [r#""\ud800""#, r#""\udc00x""#, r#""x\ud83d\ude00""#] {
+                    let text = with_raw(&doc, &pointer, raw);
+                    let reads = rust_accepts(&decoder, text.as_bytes());
+                    assert!(!reads || !raw.contains("\\ud800"), "{label} {path} = {raw}");
+                    probe(format!("= {raw}"), text, reads);
+                }
+                counts[1] += 1;
+            }
+            if let Value::Object(fields) = value {
+                for (key, field) in fields {
+                    let text = with_member_twice(&doc, &pointer, key, field);
+                    assert!(
+                        !rust_accepts(&decoder, text.as_bytes()),
+                        "{label} {path}.{key} twice"
+                    );
+                    probes.push(Probe::new(
+                        format!("{label} {path}.{key} twice"),
+                        &decoder,
+                        &doc,
+                        text,
+                        Some(format!("{path}.{key}")),
+                    ));
+                    counts[2] += 1;
+                }
+            }
+        }
+    }
+    // Over the current and 1.0.0 instances, with each receipt also as a one-item list.
+    assert_eq!(counts, [339, 1043, 1542]);
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
+}
+
+/// Unknown members of every JSON type decode, with any nesting up to the 127 arrays and objects
+/// serde_json reads into a value. The client refuses an unknown member named twice, holding a lone
+/// surrogate or a number past the range of a double, or nested past that limit. serde ignores all
+/// four, except that a receipt buffers its unknown members for `#[serde(flatten)]` and so refuses
+/// the last three as well.
+#[test]
+fn unknown_members_decode_unless_named_twice_or_malformed() {
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    for (label, decoder, doc) in documents() {
+        let (root, at) = if doc.is_array() {
+            ("/0", "$[0].x")
+        } else {
+            ("", "$.x")
+        };
+        // The arrays and objects around `x`: the document, and a receipt in a list.
+        let outer = 1 + root.len() / 2;
+        let buffered = decoder.starts_with("receipt");
+        let mut extra = doc.clone();
+        let object = extra.pointer_mut(root).unwrap().as_object_mut().unwrap();
+        object.insert("x".into(), json!(MARK));
+        let x = format!("{root}/x");
+        let every_type = r#"{"a":"é😀\u0000","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true}"#;
+        for (what, text, error_path, rust) in [
+            (
+                "x twice",
+                with_member_twice(&extra, root, "x", &json!(1)),
+                Some(at.to_owned()),
+                true,
+            ),
+            (
+                "x = \"\\ud800\"",
+                with_raw(&extra, &x, r#""\ud800""#),
+                Some(at.to_owned()),
+                !buffered,
+            ),
+            (
+                "x 128 deep",
+                with_raw(&extra, &x, &nested(128 - outer)),
+                Some(format!("{at}{}", "[0]".repeat(127 - outer))),
+                !buffered,
+            ),
+            (
+                "x = -1e400",
+                with_raw(&extra, &x, "-1e400"),
+                Some(at.to_owned()),
+                !buffered,
+            ),
+            (
+                "x 127 deep",
+                with_raw(&extra, &x, &nested(127 - outer)),
+                None,
+                true,
+            ),
+            (
+                "x of every type",
+                with_raw(&extra, &x, every_type),
+                None,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                rust_accepts(&decoder, text.as_bytes()),
+                rust,
+                "{label} {what}"
+            );
+            probes.push(Probe::new(
+                format!("{label} {what}"),
+                &decoder,
+                &doc,
+                text,
+                error_path,
             ));
         }
     }
