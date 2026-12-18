@@ -23,6 +23,7 @@ macro_rules! id {
 pub mod cash;
 pub mod evidence;
 pub mod money;
+pub mod projection;
 pub mod quantity;
 pub mod reason;
 pub mod supply;
