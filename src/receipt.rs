@@ -75,6 +75,12 @@ branded_id!(AccountId, "^[a-z0-9_-]{1,64}$", |s| {
 branded_id!(RequestKey, "^[!-~]{1,128}$", printable_key);
 branded_id!(EventKey, "^[!-~]{1,128}$", printable_key);
 
+impl From<&RequestKey> for EventKey {
+    fn from(request: &RequestKey) -> EventKey {
+        EventKey(request.0.clone())
+    }
+}
+
 fn printable_key(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic())
 }
