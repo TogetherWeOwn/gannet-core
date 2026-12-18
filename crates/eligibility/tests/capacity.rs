@@ -38,7 +38,7 @@ fn ai_of(q: Quantities) -> [u64; 3] {
 }
 
 #[test]
-fn t10_t10_book_demand_and_reserved_requirement() {
+fn t10_example_book_demand_and_reserved_requirement() {
     let demand = t10_book().demand().unwrap();
     assert_eq!(ai_of(demand), [110, 11_000_000, 40]);
     assert_eq!(

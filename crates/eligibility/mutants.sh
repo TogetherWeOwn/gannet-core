@@ -112,7 +112,7 @@ if ! cargo test --offline --quiet >"$work/baseline.log" 2>&1; then
 fi
 
 failures=0
-printf '%-3s %-46s %-9s %s\n' "#" "mutant" "result" "caught by"
+printf '%-3s %-48s %-9s %s\n' "#" "mutant" "result" "caught by"
 for i in "${!names[@]}"; do
 	file="${files[$i]}"
 	detail=""
@@ -134,7 +134,7 @@ for i in "${!names[@]}"; do
 	fi
 	cp "$crate/$file" "$copy/$file"
 	[ "$result" = "CAUGHT" ] || failures=$((failures + 1))
-	printf '%-3s %-46s %-9s %s\n' "$((i + 1))" "${names[$i]}" "$result" "$detail"
+	printf '%-3s %-48s %-9s %s\n' "$((i + 1))" "${names[$i]}" "$result" "$detail"
 done
 
 echo "${#names[@]} mutants, $((${#names[@]} - failures)) caught, $failures not caught"
