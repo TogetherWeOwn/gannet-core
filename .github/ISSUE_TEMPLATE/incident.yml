@@ -49,7 +49,7 @@ body:
     id: reproduction
     attributes:
       label: Reproduction steps
-      description: Optional. Leave blank if you could not reproduce it.
+      description: Optional. Leave this blank if you could not reproduce it.
   - type: checkboxes
     id: data-check
     attributes:
