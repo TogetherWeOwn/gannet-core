@@ -2,6 +2,7 @@
 mod common;
 
 mod authorized;
+mod plan;
 mod regressions;
 mod topology;
 
