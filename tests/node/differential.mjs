@@ -42,7 +42,7 @@ for (const { decoder, text, hex, call } of JSON.parse(readFileSync(process.argv[
   }
   if (call !== null) {
     const status = decoder === 'error' ? 404 : 200;
-    const fetch = async () => ({ ok: status < 300, status, arrayBuffer: async () => new Uint8Array(bytes).buffer });
+    const fetch = async () => new Response(bytes, { status });
     const [method, ...args] = call;
     try {
       await createClient({ baseUrl: 'https://api.example.test', fetch })[method](...args);

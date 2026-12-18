@@ -55,15 +55,19 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
-| 1.1.2-rc.2, unpublished candidate | `gannet-contract-1.1.2-rc.2.tgz` | `34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6` | `sha512-s6E44pVHLwc9G/+5IE13UgpAp2RnU08FBf18E6p0jlJQf30cgXSb+9IIA1nT8bPChiLUtDvadMuyk9Nv56hUQw==` |
+| 1.1.2-rc.3, unpublished candidate | `gannet-contract-1.1.2-rc.3.tgz` | `9e65117e93b58a4defa8feeb6d87005e33e2f2c65280490cb9c7d8f894fa802c` | `sha512-VcJZgx6g/9sefpyiwinmLAm5eJufivPhYI0aLED5hYKemYG2hMrydB2DnTNOcL9fnY9WYWn+eueXxzOWRwtIcg==` |
+| 1.1.2-rc.2, superseded | `gannet-contract-1.1.2-rc.2.tgz` | `34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6` | `sha512-s6E44pVHLwc9G/+5IE13UgpAp2RnU08FBf18E6p0jlJQf30cgXSb+9IIA1nT8bPChiLUtDvadMuyk9Nv56hUQw==` |
 | 1.1.2-rc.1, superseded | `gannet-contract-1.1.2-rc.1.tgz` | `5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2` | `sha512-yFkWEj9xsk8RCO1XSqypRqrCbuXezaXwWLL97H4/v3L+kbfpatjwNQkonRhM5/lYBkGcYyNb83G51U5iJt+C9Q==` |
 | 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
 1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
-1.1.2-rc.2 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
-review releases its successor. 1.1.2-rc.1 was never released: it refused the request keys `.` and
-`..` instead of fetching them.
+1.1.2-rc.3 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
+review releases its successor. 1.1.2-rc.2 was never released: `listReceipts` resolved to histories
+no ledger records, such as a receipt of another account, an event twice, or a settle without its
+hold. 1.1.2-rc.1 was never released either: it refused the request keys `.` and `..` instead of
+fetching them. `packages` keeps the 1.1.1, 1.1.2-rc.1 and 1.1.2-rc.2 tarballs byte for byte, and
+`cargo test` checks each against its `.sha256`.
 
 The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
 `parseReceipt`, `parseReceipts`, `parseCatalog`, `parseQuote`, `parseError`, `createClient`,
@@ -82,9 +86,23 @@ The decoders read any valid document of their shape.
 
 `createClient({ baseUrl, fetch })` has one method per operation and rejects with `ApiError` (status,
 code, message) or `ContractError`. It reads each body as bytes and refuses any that are not UTF-8 or
-start with a byte order mark, which `response.text()` would replace or drop. It also checks that the
-body answers its own request: `getQuote` resolves only to the quote for that tier and seat count,
-and `listReceipts` only to at least one receipt, each for that request, in ascending `sequence`.
+start with a byte order mark, which `response.text()` would replace or drop. A custom `fetch` must
+therefore resolve to a `Response`, or an object with `ok`, `status` and `arrayBuffer()`. Without
+`arrayBuffer()` the client throws a `TypeError` that says so, and it never falls back to `text()`.
+
+The client also checks that the body answers its own request. `getQuote` resolves only to the quote
+for that tier and seat count. `listReceipts` resolves only to a history the ledger could have
+recorded for that request: at least one receipt, every one for that request and the account of the
+first, in ascending `sequence` with no event twice. It opens with the hold or denial whose event is
+the request, and a denial ends it. A hold goes pending at most once, then settles or releases once,
+and only a settle takes corrections, each naming that settle. These are the rules `src/ledger.rs`
+and `src/schema.sql` enforce. A history read while the request is open stops early, which the
+client accepts.
+
+The client cannot know which account the caller expects, or see a receipt left out where the rest
+still reads as a history, such as a pending before its settle or the latest correction. The caller
+compares `account` with the account it asked for, and the history with records it trusts, such as
+a manifest, before relying on it being complete.
 
 `listReceipts` fetches `/v1/receipts/{request}` with the key percent-encoded once, so `%2e` travels as
 `%252e` and `a/b` as `a%2Fb`. A URL drops the path segments `.` and `..`, so for exactly those two
@@ -92,8 +110,10 @@ keys it fetches `/v1/receipts?request=.` and `?request=..`. `receipts_target` in
 these URLs and `receipts_request` reads one back to its key, refusing a duplicate or extra parameter,
 a second path segment and `.` or `..` in the path. `contract/v1/requests.json` lists the URL for keys
 that are easy to get wrong. `cargo test --test transport` stores distinct histories for those keys in
-two accounts, reopens SQLite, serves it on 127.0.0.1 and reads every history back through the
-packaged client and Node's `fetch`, byte for byte.
+two accounts, one of each shape a ledger records, reopens SQLite, serves it on 127.0.0.1 and reads
+every history back through the packaged client and Node's `fetch`, byte for byte. It does the same
+for every run of up to four ledger operations on one request, 2800 runs in 11 shapes, and serves
+twelve substituted or impossible histories, which the client refuses where 1.1.2-rc.2 resolved six.
 
 ### What the decoders refuse beyond `JSON.parse`
 

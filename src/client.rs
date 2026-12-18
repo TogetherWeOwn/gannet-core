@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::api::VERSION;
 
 pub const NAME: &str = "@gannet/contract";
-pub const TARBALL: &str = "gannet-contract-1.1.2-rc.2.tgz";
+pub const TARBALL: &str = "gannet-contract-1.1.2-rc.3.tgz";
 pub const PREVIOUS: &str = "1.0.0";
 
 /// The JSON Schema keywords the runtime validator and the type generator understand.

@@ -222,6 +222,20 @@ export const parseCatalog = (text) => decode(text, ref('Catalog'));
 export const parseQuote = (text) => decode(text, ref('Quote'));
 export const parseError = (text) => decode(text, ref('ErrorBody'));
 
+// The statuses a ledger can record next in one request's history, after the status of the receipt
+// before (`undefined` for the first). A history opens with its hold or denial, and a denial ends it.
+// A hold goes pending at most once, then settles or releases once, and only a settle takes
+// corrections. A history read while the request is still open stops early, which is not an error.
+const NEXT = new Map([
+  [undefined, ['held', 'denied']],
+  ['held', ['pending', 'settled', 'released']],
+  ['pending', ['settled', 'released']],
+  ['settled', ['corrected']],
+  ['corrected', ['corrected']],
+  ['released', []],
+  ['denied', []],
+]);
+
 // `fatal` refuses bytes that are not UTF-8 instead of replacing them, and `ignoreBOM` keeps a byte
 // order mark in the text, where the parser refuses it.
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -232,6 +246,10 @@ export function createClient({ baseUrl, fetch = globalThis.fetch }) {
   // read any valid document of their shape, whoever asked for it.
   async function get(path, schema, answers) {
     const response = await fetch(base + path, { headers: { accept: 'application/json' } });
+    // No fallback to `text()`: it has already replaced invalid UTF-8 and dropped a byte order mark.
+    if (typeof response?.arrayBuffer !== 'function') {
+      throw new TypeError('fetch must resolve to a Response, or an object with ok, status and arrayBuffer(): the client reads the body as bytes and never calls text()');
+    }
     const bytes = await response.arrayBuffer();
     try {
       let text;
@@ -270,10 +288,31 @@ export function createClient({ baseUrl, fetch = globalThis.fetch }) {
       const path = request === '.' || request === '..' ? `?request=${request}` : `/${encodeURIComponent(request)}`;
       return get(`/v1/receipts${path}`, ref('Receipts'), (receipts) => {
         expect(receipts.length > 0, '$', 'at least one receipt: a request without any is a 404');
+        const { account } = receipts[0];
+        const events = new Set();
+        let settled;
         receipts.forEach((receipt, i) => {
-          expect(receipt.request === request, `$[${i}].request`, `${show(request)}, the request asked for`);
-          const before = receipts[i - 1]?.sequence ?? -1;
-          expect(receipt.sequence > before, `$[${i}].sequence`, `more than ${before}: receipts come in sequence order`);
+          const at = `$[${i}]`;
+          const prior = receipts[i - 1];
+          expect(receipt.request === request, `${at}.request`, `${show(request)}, the request asked for`);
+          const before = prior?.sequence ?? -1;
+          expect(receipt.sequence > before, `${at}.sequence`, `more than ${before}: receipts come in sequence order`);
+          expect(receipt.account === account, `${at}.account`, `${show(account)}: one history has one account`);
+          if (prior === undefined) {
+            expect(receipt.event === request, `${at}.event`, `${show(request)}: a history opens with the hold or denial whose event is its request`);
+          } else {
+            expect(!events.has(receipt.event), `${at}.event`, 'an event not already in this history');
+          }
+          events.add(receipt.event);
+          const next = NEXT.get(prior?.status);
+          const when = prior ? `after ${show(prior.status)}` : 'first';
+          expect(next.includes(receipt.status), `${at}.status`, `${next.map(show).join(' or ') || 'no receipt'} ${when}`);
+          if (receipt.status === 'settled') settled = receipt;
+          if (receipt.status === 'corrected') {
+            const which = `the settle at sequence ${settled.sequence}`;
+            expect(receipt.corrects.event === settled.event, `${at}.corrects.event`, `${show(settled.event)}, ${which}`);
+            expect(receipt.corrects.sequence === settled.sequence, `${at}.corrects.sequence`, `${settled.sequence}, ${which}`);
+          }
         });
       });
     },

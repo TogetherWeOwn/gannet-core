@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -14,8 +14,8 @@ use gannet_core::api::{ErrorBody, Receipts, receipts_request, receipts_target};
 use gannet_core::catalog::{Item, MachineSize, PRICE_VERSION, Usage};
 use gannet_core::client::{TARBALL, tarball};
 use gannet_core::contract::{REQUEST_NAMES, generate, package_tree, repo};
-use gannet_core::ledger::{Hold, Ledger, LedgerError};
-use gannet_core::receipt::{ErrorCode, Receipt, ReleaseReason};
+use gannet_core::ledger::{Correction, Hold, Ledger, LedgerError};
+use gannet_core::receipt::{CorrectionReason, ErrorCode, PendingReason, Receipt, ReleaseReason};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -23,7 +23,9 @@ use common::{TestStore, evt, req, untar, usd, wallet};
 
 type Histories = BTreeMap<String, Vec<Receipt>>;
 
-/// Holds each key, then settles, releases or leaves it held by its index, so no two histories match.
+/// Writes a history for each key, its shape picked by index: held then settled, released, left
+/// held, pending, pending then settled and corrected, pending then released, settled and corrected
+/// twice, and denied. Each hold asks for a different maximum, so no two histories match.
 fn write(ledger: &mut Ledger, account: &str, keys: &[&str], max_cents: usize) {
     ledger
         .credit(
@@ -32,36 +34,52 @@ fn write(ledger: &mut Ledger, account: &str, keys: &[&str], max_cents: usize) {
         )
         .unwrap();
     for (i, key) in keys.iter().enumerate() {
-        let item = match i % 3 {
-            1 => Item::Machine {
+        let (request, shape) = (req(key), i % 8);
+        let item = match shape {
+            1 | 5 => Item::Machine {
                 size: MachineSize::Default,
             },
             _ => Item::Model {
                 model: common::DEEPSEEK.into(),
             },
         };
+        let max = match shape {
+            7 => "60.000000000000".to_owned(),
+            _ => format!("0.{:02}0000000000", max_cents + i),
+        };
         let hold = Hold {
             price_version: PRICE_VERSION.into(),
             item,
-            max: usd(&format!("0.{:02}0000000000", max_cents + i)),
+            max: usd(&max),
         };
-        ledger.hold(&req(key), &hold).unwrap();
-        let event = evt(&format!("evt-{account}-{i}"));
-        let usage = Usage::Tokens {
-            input: 10 + i as u64,
-            output: 100,
-            cached: 0,
-        };
-        match i % 3 {
-            0 => {
-                ledger.settle(&req(key), &event, &usage).unwrap();
-            }
-            1 => {
-                ledger
-                    .release(&req(key), &event, ReleaseReason::NotDispatched)
-                    .unwrap();
-            }
-            _ => {}
+        ledger.hold(&request, &hold).unwrap();
+        let event = |step: &str| evt(&format!("evt-{account}-{i}-{step}"));
+        if matches!(shape, 3..=5) {
+            let reason = PendingReason::UsageUnknown;
+            ledger
+                .mark_pending(&request, &event("pending"), reason)
+                .unwrap();
+        }
+        if matches!(shape, 0 | 4 | 6) {
+            let usage = Usage::Tokens {
+                input: 10 + i as u64,
+                output: 100,
+                cached: 0,
+            };
+            ledger.settle(&request, &event("settle"), &usage).unwrap();
+        }
+        if matches!(shape, 1 | 5) {
+            let reason = ReleaseReason::NotDispatched;
+            ledger.release(&request, &event("release"), reason).unwrap();
+        }
+        let corrections = [0, 0, 0, 0, 1, 0, 2, 0][shape];
+        for n in 0..corrections {
+            let refund = Correction {
+                refund: usd("0.000000000001"),
+                reason: CorrectionReason::BillingError,
+            };
+            let event = event(&format!("correct-{n}"));
+            ledger.correct(&request, &event, &refund).unwrap();
         }
     }
 }
@@ -175,8 +193,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The packaged client of this commit and the frozen 1.1.1 one, as module files in `dir`.
-fn clients(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+/// The packaged client of this commit, then the kept 1.1.2-rc.2 and 1.1.1 ones, as module files in
+/// `dir`.
+fn clients(dir: &std::path::Path) -> [std::path::PathBuf; 3] {
     let packaged = tarball(&package_tree(&generate()));
     let committed =
         std::fs::read_to_string(repo().join(format!("packages/{TARBALL}.sha256"))).unwrap();
@@ -185,11 +204,19 @@ fn clients(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         committed,
         "the client under test is the committed tarball"
     );
-    let frozen = std::fs::read(repo().join("packages/gannet-contract-1.1.1.tgz")).unwrap();
-    let (current, previous) = (dir.join("current.mjs"), dir.join("1.1.1.mjs"));
-    std::fs::write(&current, untar(&packaged, "package/index.js")).unwrap();
-    std::fs::write(&previous, untar(&frozen, "package/index.js")).unwrap();
-    (current, previous)
+    let kept = |version: &str| {
+        std::fs::read(repo().join(format!("packages/gannet-contract-{version}.tgz"))).unwrap()
+    };
+    [
+        ("current", packaged),
+        ("1.1.2-rc.2", kept("1.1.2-rc.2")),
+        ("1.1.1", kept("1.1.1")),
+    ]
+    .map(|(name, tgz)| {
+        let module = dir.join(format!("{name}.mjs"));
+        std::fs::write(&module, untar(&tgz, "package/index.js")).unwrap();
+        module
+    })
 }
 
 #[test]
@@ -221,7 +248,7 @@ fn every_stored_history_reads_back_exactly_through_the_packaged_client() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let (current, previous) = clients(tmp.path());
+    let [current, rc2, previous] = clients(tmp.path());
     let (a, b) = (serve(honest(a)), serve(honest(b)));
     let (base_a, base_b) = (a.base.clone(), b.base.clone());
     let mut calls: Vec<(&str, &str)> = REQUEST_NAMES
@@ -250,6 +277,7 @@ fn every_stored_history_reads_back_exactly_through_the_packaged_client() {
 
     let after = node(&current, &calls, &raw);
     let before = node(&previous, &calls, &[]);
+    let candidate = node(&rc2, &calls, &[]);
     let (seen_a, seen_b) = (a.stop(), b.stop());
 
     let mut expected: Vec<Value> = REQUEST_NAMES
@@ -260,6 +288,10 @@ fn every_stored_history_reads_back_exactly_through_the_packaged_client() {
     expected.extend(theirs.map(|key| resolved(&other[key])));
     expected.push(rejected("ApiError", 404, Some("unknown_request"), None));
     assert_eq!(after["calls"], json!(expected));
+    assert_eq!(
+        candidate["calls"], after["calls"],
+        "1.1.2-rc.2 reads every history alike"
+    );
     assert_ne!(
         ours["."], other["."],
         "each account keeps its own history of `.`"
@@ -299,9 +331,16 @@ fn every_stored_history_reads_back_exactly_through_the_packaged_client() {
     assert_eq!(before["calls"], json!(before_expected));
     let rest = &seen_a[want_a.len() + want_raw.len()..];
     assert_eq!(rest[..2], ["/v1/receipts/", "/v1/"]);
-    assert_eq!(rest[2..], want_a[2..]);
+    assert_eq!(rest[2..want_a.len()], want_a[2..]);
+    assert_eq!(
+        rest[want_a.len()..],
+        want_a,
+        "1.1.2-rc.2 asks for the same targets"
+    );
     let rest = &seen_b[want_b.len()..];
     assert_eq!(rest[..2], ["/v1/receipts/", "/v1/"]);
+    assert_eq!(rest[2..want_b.len()], want_b[2..]);
+    assert_eq!(rest[want_b.len()..], want_b);
     for (i, key) in REQUEST_NAMES.iter().enumerate() {
         eprintln!(
             "{key:>12}  {:<28}  1.1.1 {}",
@@ -318,59 +357,205 @@ fn fractional(body: Vec<u8>) -> Vec<u8> {
     format!("{}.0{}", &text[..end], &text[end..]).into_bytes()
 }
 
+/// Answers each target with the bodies queued for it, one per request, in order.
+fn replay(answers: &[(String, Vec<u8>)]) -> Server {
+    let mut queued: BTreeMap<String, VecDeque<Vec<u8>>> = BTreeMap::new();
+    for (target, body) in answers {
+        queued
+            .entry(target.clone())
+            .or_default()
+            .push_back(body.clone());
+    }
+    serve(move |target| {
+        let body = queued.get_mut(target).and_then(VecDeque::pop_front);
+        (200, body.expect("each answer is asked for once"))
+    })
+}
+
 #[test]
-fn substituted_and_fractional_replies_fail_over_http() {
+fn substituted_impossible_and_fractional_replies_fail_over_http() {
     let store = TestStore::new("transport-lies");
     write(&mut store.open("acct-a"), "a", &REQUEST_NAMES, 1);
     let ours = read(&store.open("acct-a"), &REQUEST_NAMES);
+    let rows = |key: &str| -> Vec<Value> {
+        ours[key]
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect()
+    };
+    let body = |rows: Vec<Value>| serde_json::to_vec(&rows).unwrap();
+    // `.` is held then settled, `..` released, `%2e` pending, settled and corrected, `%2e%2e`
+    // settled and corrected twice, and `%2E%2E` denied.
+    let dot = rows(".");
+    let mut other_account = dot.clone();
+    other_account[1]["account"] = json!("acct-b");
+    let mut repeated = dot.clone();
+    repeated.push(dot[1].clone());
+    repeated[2]["sequence"] = json!(dot[1]["sequence"].as_u64().unwrap() + 1);
+    let mut unsettled = rows("%2e");
+    unsettled.remove(2);
+    let mut after_denial = rows("%2E%2E");
+    after_denial.push(rows("..")[1].clone());
+    after_denial[1]["request"] = json!("%2E%2E");
+    after_denial[1]["sequence"] = json!(after_denial[0]["sequence"].as_u64().unwrap() + 1);
+    let mut misnamed = rows("%2e%2e");
+    misnamed[2]["corrects"]["sequence"] = misnamed[0]["sequence"].clone();
+    let mut swapped = rows("%2e%2e");
+    swapped.swap(2, 3);
+    // Each lie with the path where this client refuses it, and whether 1.1.2-rc.2 resolved it.
     let lies = [
-        (".", "..", None, "$[0].request"),
-        ("%2e", ".", None, "$[0].request"),
-        ("a+b", "a&b", None, "$[0].request"),
-        ("req-held", "req-settled", Some("mixed"), "$[1].request"),
-        ("a?b#c", "a?b#c", Some("reversed"), "$[1].sequence"),
-        ("a/b", "a/b", Some("fractional"), "$[0].sequence"),
+        (".", body(rows("..")), "$[0].request", false),
+        ("%2e", body(rows(".")), "$[0].request", false),
+        ("a+b", body(rows("a&b")), "$[0].request", false),
+        (
+            "req-held",
+            body([rows("req-held"), rows("req-settled")].concat()),
+            "$[4].request",
+            false,
+        ),
+        ("%2e%2e", body(swapped), "$[3].sequence", false),
+        ("a/b", fractional(body(rows("a/b"))), "$[0].sequence", false),
+        (".", body(other_account), "$[1].account", true),
+        (".", body(repeated), "$[2].event", true),
+        (".", body(vec![dot[1].clone()]), "$[0].event", true),
+        ("%2e", body(unsettled), "$[2].status", true),
+        ("%2E%2E", body(after_denial), "$[1].status", true),
+        ("%2e%2e", body(misnamed), "$[2].corrects.sequence", true),
     ];
-    let answers: BTreeMap<String, Vec<u8>> = lies
+    let answers: Vec<(String, Vec<u8>)> = lies
         .iter()
-        .map(|(asked, answered, how, _)| {
-            let mut rows = ours[*answered].clone();
-            match how {
-                Some("mixed") => rows = [ours[*asked].clone(), rows].concat(),
-                Some("reversed") => rows.reverse(),
-                _ => {}
-            }
-            let body = serde_json::to_vec(&Receipts(rows)).unwrap();
-            let body = if *how == Some("fractional") {
-                fractional(body)
-            } else {
-                body
-            };
-            (receipts_target(&req(asked)), body)
+        .map(|(asked, body, ..)| (receipts_target(&req(asked)), body.clone()))
+        .collect();
+    let tmp = tempfile::tempdir().unwrap();
+    let [current, rc2, previous] = clients(tmp.path());
+    let run = |client: &std::path::Path, skip: &[&str]| {
+        let server = replay(&answers);
+        let calls: Vec<(&str, &str)> = lies
+            .iter()
+            .filter(|(asked, ..)| !skip.contains(asked))
+            .map(|(asked, ..)| (server.base.as_str(), *asked))
+            .collect();
+        let result = node(client, &calls, &[]);
+        server.stop();
+        result["calls"].clone()
+    };
+
+    let refused = |path: &str| rejected("ContractError", 200, None, Some(path));
+    let expected: Vec<Value> = lies.iter().map(|(.., path, _)| refused(path)).collect();
+    assert_eq!(run(&current, &[]), json!(expected));
+    // 1.1.2-rc.2 refused the substitutions and the fractional sequence alike, and resolved every
+    // history no ledger records.
+    let candidate: Vec<Value> = lies
+        .iter()
+        .map(|(_, body, path, resolved)| match resolved {
+            true => json!({ "receipts": serde_json::from_slice::<Value>(body).unwrap() }),
+            false => refused(path),
         })
         .collect();
-    let server = serve(move |target| (200, answers[target].clone()));
-    let base = server.base.clone();
+    assert_eq!(run(&rc2, &[]), json!(candidate));
+    // 1.1.1 resolved every lie it could fetch. It never asked for `.`.
+    let before = run(&previous, &["."]);
+    for call in before.as_array().unwrap() {
+        assert!(call.get("receipts").is_some(), "1.1.1 accepted {call}");
+    }
+}
+
+/// Every history a ledger records in up to four operations on one request reads back exactly
+/// through the packaged client over HTTP. A read between operations returns the history of a
+/// shorter run, so this covers every reply a caller could see along the way.
+#[test]
+fn every_history_of_four_ledger_operations_reads_back_exactly() {
+    let store = TestStore::new("transport-runs");
+    let mut ledger = store.open("acct-a");
+    ledger
+        .credit(&evt("evt-topup"), &wallet("50.000000000000"))
+        .unwrap();
+    let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut keys = Vec::new();
+    for _ in 0..4 {
+        runs = runs
+            .iter()
+            .flat_map(|run| (0..7).map(move |op| [run.as_slice(), &[op]].concat()))
+            .collect();
+        for run in &runs {
+            let key = format!("q{}", keys.len());
+            let request = req(&key);
+            for (step, op) in run.iter().enumerate() {
+                let event = evt(&format!("e{}-{step}", keys.len()));
+                let refund = |amount: &str| Correction {
+                    refund: usd(amount),
+                    reason: CorrectionReason::BillingError,
+                };
+                let usage = Usage::Tokens {
+                    input: 10,
+                    output: 100,
+                    cached: 0,
+                };
+                // Each operation may be refused. A refusal records nothing.
+                let _ = match op {
+                    0 => ledger.hold(&request, &common::model_hold("0.010000000000")),
+                    1 => ledger.hold(&request, &common::model_hold("90.000000000000")),
+                    2 => ledger.mark_pending(&request, &event, PendingReason::UsageUnknown),
+                    3 => ledger.settle(&request, &event, &usage),
+                    4 => ledger.release(&request, &event, ReleaseReason::NotDispatched),
+                    5 => ledger.correct(&request, &event, &refund("0.000000000001")),
+                    _ => ledger.correct(&request, &event, &refund("90.000000000000")),
+                };
+            }
+            keys.push(key);
+        }
+    }
+    drop(ledger);
+    let ledger = store.open("acct-a");
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let histories = read(&ledger, &keys);
+
+    let shape = |rows: &[Receipt]| -> String {
+        let statuses = rows
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap()["status"].clone());
+        statuses
+            .map(|status| status.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let shapes: BTreeSet<String> = histories.values().map(|rows| shape(rows)).collect();
+    assert_eq!(
+        shapes,
+        BTreeSet::from([
+            "",
+            "denied",
+            "held",
+            "held pending",
+            "held pending released",
+            "held pending settled",
+            "held pending settled corrected",
+            "held released",
+            "held settled",
+            "held settled corrected",
+            "held settled corrected corrected",
+        ])
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    );
+
     let tmp = tempfile::tempdir().unwrap();
-    let (current, previous) = clients(tmp.path());
-    let calls: Vec<(&str, &str)> = lies
+    let [current, ..] = clients(tmp.path());
+    let server = serve(honest(ledger));
+    let calls: Vec<(&str, &str)> = keys
         .iter()
-        .map(|(asked, ..)| (base.as_str(), *asked))
+        .map(|key| (server.base.as_str(), *key))
         .collect();
     let after = node(&current, &calls, &[]);
-    let before = node(&previous, &calls[1..], &[]);
     server.stop();
-    let expected: Vec<Value> = lies
+    let expected: Vec<Value> = keys
         .iter()
-        .map(|(.., path)| rejected("ContractError", 200, None, Some(path)))
+        .map(|key| match histories[*key].as_slice() {
+            [] => rejected("ApiError", 404, Some("unknown_request"), None),
+            rows => resolved(rows),
+        })
         .collect();
     assert_eq!(after["calls"], json!(expected));
-    // 1.1.1 resolved every lie it could fetch. It never asked for `.`.
-    for (i, call) in before["calls"].as_array().unwrap().iter().enumerate() {
-        assert!(
-            call.get("receipts").is_some(),
-            "1.1.1 accepted {}: {call}",
-            lies[i + 1].0
-        );
-    }
+    eprintln!("{} runs, {} shapes", keys.len(), shapes.len());
 }

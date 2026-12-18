@@ -16,7 +16,7 @@ import {
   version,
 } from '@gannet/contract';
 
-const current = fixtures['1.1.2-rc.2'];
+const current = fixtures['1.1.2-rc.3'];
 const previous = fixtures['1.0.0'];
 const cases = JSON.parse(current['cases.json']);
 const decoders = {
@@ -30,13 +30,13 @@ const decoderOf = new Map(cases.map((c) => [c.file, decoders[c.decoder]]));
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const RECEIPTS = ['held', 'settled', 'settled-split', 'released', 'denied', 'pending', 'corrected'];
 
-test('the package is version 1.1.2-rc.2 and the previous contract is 1.0.0', () => {
-  assert.equal(version, '1.1.2-rc.2');
-  assert.equal(openapi.info.version, '1.1.2-rc.2');
-  assert.deepEqual(Object.keys(fixtures), ['1.1.2-rc.2', '1.0.0']);
+test('the package is version 1.1.2-rc.3 and the previous contract is 1.0.0', () => {
+  assert.equal(version, '1.1.2-rc.3');
+  assert.equal(openapi.info.version, '1.1.2-rc.3');
+  assert.deepEqual(Object.keys(fixtures), ['1.1.2-rc.3', '1.0.0']);
 });
 
-for (const [name, files] of [['1.1.2-rc.2', current], ['1.0.0', previous]]) {
+for (const [name, files] of [['1.1.2-rc.3', current], ['1.0.0', previous]]) {
   test(`${name}: every embedded file matches its SHA256SUMS`, () => {
     const sums = files.SHA256SUMS.trim().split('\n').map((line) => line.split('  '));
     assert.deepEqual(sums.map(([, path]) => path), Object.keys(files).filter((p) => p !== 'SHA256SUMS'));
@@ -266,13 +266,14 @@ test('up to 127 nested arrays and objects decode, and only one JSON document wit
   }
 });
 
+// A fetch that answers each call with the next `[status, body]` as a real `Response`.
 function stub(responses) {
   const calls = [];
   const fetch = async (url, init) => {
     calls.push({ url, init });
     const [status, body] = responses.shift();
     const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : new Uint8Array(body);
-    return { ok: status >= 200 && status < 300, status, arrayBuffer: async () => bytes.buffer };
+    return new Response(bytes, { status, headers: { 'content-type': 'application/json' } });
   };
   return { calls, client: createClient({ baseUrl: 'https://api.example.test/', fetch }) };
 }
@@ -314,7 +315,8 @@ test('fetch client: catalog, quote and argument checks', async () => {
     [200, current['catalog.json']],
     [200, current['quotes/usd20x5.json']],
     [200, current['quotes/usd20x5.json'].replace('"seats": 5', '"seats": 9007199254740993')],
-    [200, current['receipts/req-held.json'].replace('"request": "req-held"', '"request": "req/held?#"')],
+    // The request and the event of its hold.
+    [200, current['receipts/req-held.json'].replaceAll('"req-held"', '"req/held?#"')],
   ]);
   assert.equal((await client.getCatalog()).plans.length, 6);
   assert.equal((await client.getQuote('usd20', 5)).limits.calls_per_minute, 9);
@@ -404,7 +406,7 @@ test('fetch client: every receipt answers the request asked for, in sequence ord
     ['req-held', [...held, ...settled], '$[1].request'],
     ['req-settled', [...settled, ...held], '$[2].request'],
     ['req-held', [], '$'],
-    ['req-settled', [...settled].reverse(), '$[1].sequence'],
+    ['req-settled', [settled[0], { ...settled[1], sequence: settled[0].sequence }], '$[1].sequence'],
     ['req-settled', [settled[0], settled[0], settled[1]], '$[1].sequence'],
   ];
   for (const [request, list, path] of answers) {
@@ -416,7 +418,7 @@ test('fetch client: every receipt answers the request asked for, in sequence ord
 });
 
 test('fetch client: every request key reaches its one URL and comes back exactly', async () => {
-  const history = (request) => JSON.stringify(JSON.parse(current['receipts/req-held.json']).map((r) => ({ ...r, request })));
+  const history = (request) => JSON.stringify(JSON.parse(current['receipts/req-held.json']).map((r) => ({ ...r, request, event: request })));
   // `requests.json` holds the target Rust's `receipts_target` builds for keys that are easy to get wrong.
   const targets = JSON.parse(current['requests.json']);
   assert.deepEqual(targets.slice(0, 2), [
@@ -483,4 +485,77 @@ test('fetch client: a body must be UTF-8 bytes with no byte order mark', async (
   }
   const error = Uint8Array.from([0xef, 0xbb, 0xbf, ...encode(current['errors/unknown-request.json'])]);
   await assert.rejects(stub([[404, error]]).client.listReceipts('req-x'), { name: 'ContractError', path: '$', status: 404 });
+});
+
+const list = (name) => JSON.parse(current[`receipts/${name}.json`]);
+const listReceipts = (request, receipts) => stub([[200, JSON.stringify(receipts)]]).client.listReceipts(request);
+
+test('fetch client: every history a ledger records reads back, also as read before it ended', async () => {
+  for (const asked of LISTS) {
+    const receipts = JSON.parse(current[asked]);
+    for (let end = 1; end <= receipts.length; end += 1) {
+      const before = receipts.slice(0, end);
+      assert.deepEqual(await listReceipts(receipts[0].request, before), before, `${asked} to ${end}`);
+    }
+  }
+  // A 1.0.0 receipt in place of the current one at its sequence.
+  for (const name of RECEIPTS) {
+    const older = JSON.parse(previous[`fixtures/${name}.json`]);
+    const history = list(older.request).map((r) => (r.sequence === older.sequence ? older : r));
+    assert.ok(history.includes(older), name);
+    assert.deepEqual(await listReceipts(older.request, history), history, name);
+  }
+});
+
+test('fetch client: a history no ledger records fails at the receipt that breaks it', async () => {
+  const dot = list('dot');
+  const [held, settled, corrected] = list('req-corrected');
+  const [, pending] = list('req-pending');
+  const [, released] = list('req-released');
+  const [denied] = list('req-denied');
+  // `next` is a receipt of req-corrected's history after `prior`, as another status would record it.
+  const next = (prior, receipt, rest = {}) => ({ ...receipt, request: 'req-corrected', sequence: prior.sequence + 1, ...rest });
+  const cases = [
+    ['.', [dot[0], { ...dot[1], account: 'acct_other' }], '$[1].account', '"acct_fixture": one history has one account'],
+    ['.', [...dot, { ...dot[1], sequence: dot[1].sequence + 1 }], '$[2].event', 'an event not already in this history'],
+    ['.', [dot[1]], '$[0].event', '".": a history opens with the hold or denial whose event is its request'],
+    ['req-corrected', [{ ...held, event: 'evt-other' }], '$[0].event', '"req-corrected": a history opens with the hold or denial whose event is its request'],
+    ['req-corrected', [{ ...settled, event: 'req-corrected' }], '$[0].status', '"held" or "denied" first'],
+    ['req-corrected', [held, next(held, pending, { event: 'req-corrected' })], '$[1].event', 'an event not already in this history'],
+    ['req-corrected', [held, next(held, held, { event: 'evt-again' })], '$[1].status', '"pending" or "settled" or "released" after "held"'],
+    ['req-corrected', [held, corrected], '$[1].status', '"pending" or "settled" or "released" after "held"'],
+    ['req-corrected', [held, next(held, pending), next(next(held, pending), pending, { event: 'evt-again' })], '$[2].status', '"settled" or "released" after "pending"'],
+    ['req-corrected', [held, settled, next(settled, pending)], '$[2].status', '"corrected" after "settled"'],
+    ['req-corrected', [held, settled, next(settled, released)], '$[2].status', '"corrected" after "settled"'],
+    ['req-corrected', [held, next(held, released), next(next(held, released), settled, { event: 'evt-again' })], '$[2].status', 'no receipt after "released"'],
+    ['req-denied', [denied, { ...settled, request: 'req-denied', sequence: denied.sequence + 1 }], '$[1].status', 'no receipt after "denied"'],
+    ['req-corrected', [held, settled, { ...corrected, corrects: { ...corrected.corrects, event: 'evt-other' } }], '$[2].corrects.event', '"evt-corrected-settle", the settle at sequence 12'],
+    ['req-corrected', [held, settled, { ...corrected, corrects: { ...corrected.corrects, sequence: 11 } }], '$[2].corrects.sequence', '12, the settle at sequence 12'],
+  ];
+  for (const [request, receipts, path, expected] of cases) {
+    await assert.rejects(listReceipts(request, receipts), (error) => {
+      assert.ok(error instanceof ContractError, path);
+      assert.deepEqual([error.path, error.expected, error.status], [path, expected, 200]);
+      return true;
+    });
+    // The decoder alone has no history to judge, so it reads the same text.
+    assert.deepEqual(parseReceipts(JSON.stringify(receipts)), receipts);
+  }
+});
+
+test('fetch client: a custom fetch must resolve to something with arrayBuffer(), and text() is never read', async () => {
+  const body = current['receipts/dot.json'];
+  let read = 0;
+  const textOnly = async () => ({ ok: true, status: 200, text: async () => ((read += 1), body) });
+  for (const fetch of [textOnly, async () => undefined]) {
+    await assert.rejects(createClient({ baseUrl: 'https://api.example.test', fetch }).listReceipts('.'), (error) => {
+      assert.ok(error instanceof TypeError);
+      assert.match(error.message, /^fetch must resolve to a Response, or an object with ok, status and arrayBuffer\(\)/);
+      assert.match(error.message, /never calls text\(\)$/);
+      return true;
+    });
+  }
+  assert.equal(read, 0);
+  const plain = async () => ({ ok: true, status: 200, arrayBuffer: async () => new TextEncoder().encode(body).buffer });
+  assert.deepEqual(await createClient({ baseUrl: 'https://api.example.test', fetch: plain }).listReceipts('.'), JSON.parse(body));
 });

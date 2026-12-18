@@ -97,6 +97,36 @@ mutate client-depth packages/contract/index.js \
   'if (depth === DEPTH)' 'if (false)' node
 mutate client-finite packages/contract/index.js \
   'if (!Number.isFinite(number))' 'if (false)' node
+mutate one-pending-per-hold src/schema.sql \
+  'CREATE UNIQUE INDEX entry_one_pending_per_hold' 'CREATE INDEX entry_one_pending_per_hold'
+mutate pending-after-resolution src/ledger.rs \
+  'resolution_of(&tx, hold_seq, Kind::Settle)? {' 'resolution_of(&tx, hold_seq, Kind::Settle)?.filter(|_| false) {'
+mutate client-history-account packages/contract/index.js \
+  'expect(receipt.account === account,' 'expect(true,' node
+mutate client-history-opening-event packages/contract/index.js \
+  'expect(receipt.event === request,' 'expect(true,' node
+mutate client-history-event-once packages/contract/index.js \
+  'expect(!events.has(receipt.event),' 'expect(true,' node
+mutate client-history-status packages/contract/index.js \
+  'expect(next.includes(receipt.status),' 'expect(true,' node
+mutate client-history-opening-status packages/contract/index.js \
+  "[undefined, ['held', 'denied']]," "[undefined, ['held', 'denied', 'settled']]," node
+mutate client-history-correct-unsettled packages/contract/index.js \
+  "['held', ['pending', 'settled', 'released']]," "['held', ['pending', 'settled', 'released', 'corrected']]," node
+mutate client-history-pending-once packages/contract/index.js \
+  "['pending', ['settled', 'released']]," "['pending', ['pending', 'settled', 'released']]," node
+mutate client-history-resolve-once packages/contract/index.js \
+  "['settled', ['corrected']]," "['settled', ['corrected', 'pending', 'released']]," node
+mutate client-history-release-ends packages/contract/index.js \
+  "['released', []]," "['released', ['settled']]," node
+mutate client-history-denial-ends packages/contract/index.js \
+  "['denied', []]," "['denied', ['settled']]," node
+mutate client-corrects-event packages/contract/index.js \
+  'expect(receipt.corrects.event === settled.event,' 'expect(true,' node
+mutate client-corrects-sequence packages/contract/index.js \
+  'expect(receipt.corrects.sequence === settled.sequence,' 'expect(true,' node
+mutate client-fetch-without-bytes packages/contract/index.js \
+  "if (typeof response?.arrayBuffer !== 'function') {" 'if (false) {' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2
