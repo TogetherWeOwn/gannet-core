@@ -257,6 +257,42 @@ impl Ledger {
         self.balance()
     }
 
+    /// One posting can replace an allowance or reclaim an unused grant. Holds
+    /// belong to their original requests and cannot move here. The space in
+    /// the key puts these entries outside both public key alphabets.
+    pub fn post_billing(
+        &self,
+        event: &str,
+        before: Balance,
+        monthly: Amount,
+        wallet: Amount,
+    ) -> Result<(), LedgerError> {
+        let entry = Entry {
+            event_key: event,
+            fingerprint: fingerprint(json!({
+                "op": "billing", "event": event, "before": before,
+                "monthly": monthly, "wallet": wallet,
+            })),
+            kind: Kind::Credit,
+            hold_seq: None,
+            deltas: Deltas {
+                monthly_available: signed(monthly) - signed(before.monthly),
+                wallet_available: signed(wallet) - signed(before.wallet),
+                ..Deltas::default()
+            },
+        };
+        // A replay never gets this far. A previously posted revision here
+        // means the billing state and the ledger no longer agree.
+        if matches!(self.insert(&entry)?, Inserted::Existing(_)) {
+            return Err(LedgerError::Invariant);
+        }
+        let after = self.balance()?;
+        if (after.monthly, after.wallet, after.held) != (monthly, wallet, before.held) {
+            return Err(LedgerError::Invariant);
+        }
+        Ok(())
+    }
+
     pub fn hold(&self, request: &RequestKey, hold: &Hold) -> Result<Receipt, LedgerError> {
         if hold.max == Amount::ZERO || hold.surcharge > hold.max {
             return Err(LedgerError::InvalidRequest);
@@ -468,6 +504,20 @@ impl Ledger {
             held: unsigned(row.monthly_held)?.checked_add(unsigned(row.wallet_held)?)?,
             spendable: monthly.checked_add(wallet)?,
         })
+    }
+
+    /// A balance alone cannot prove that a wallet grant is still unused. A
+    /// later top-up may have replaced money consumed by an earlier settlement.
+    pub fn last_wallet_debit(&self) -> Result<i64, LedgerError> {
+        let row: SeqRow = self
+            .sql
+            .exec(
+                "SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq FROM entry
+                 WHERE kind = 'settle' AND wallet_held + wallet_available < 0",
+                None,
+            )?
+            .one()?;
+        Ok(row.seq)
     }
 
     pub fn receipts(&self, request: &RequestKey) -> Result<Vec<Receipt>, LedgerError> {

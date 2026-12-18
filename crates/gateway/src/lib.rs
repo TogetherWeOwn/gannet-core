@@ -3,7 +3,8 @@
 //!
 //! Two doors. `/v1/*` takes an M4 API key as `Authorization: Bearer`; the account is
 //! the key's own, and the account object authenticates it before any read or hold.
-//! `/system/*` takes an HMAC signature under `SYSTEM_KEY` and a fresh nonce.
+//! `/system/*` takes an HMAC signature and a fresh nonce. Only the synthetic owner
+//! route accepts `BILLING_OWNER_KEY`. Other operations require `SYSTEM_KEY`.
 //!
 //! A paid burst also spends the one burst pot that every account and model shares
 //! (`capacity`), after the account holds its funds and before any supplier is asked.
@@ -11,8 +12,10 @@
 
 mod access;
 mod account;
+mod billing;
 mod capacity;
 mod exact;
+mod inventory;
 mod ledger;
 pub mod limits;
 mod relay;
@@ -67,6 +70,10 @@ const SYSTEM_OPS: &[&str] = &[
 ];
 /// Signed test operations, served only in synthetic mode.
 const SYNTHETIC_OPS: &[&str] = &[
+    "billing/owner",
+    "billing/event",
+    "billing/report",
+    "capacity/inventory",
     "ledger/state",
     "ledger/receipt",
     "ledger/settle",
@@ -303,10 +310,10 @@ fn raw_json(text: String) -> worker::Result<Response> {
     Ok(resp)
 }
 
-fn system_key(env: &Env) -> Option<String> {
-    env.secret("SYSTEM_KEY")
+fn signing_key(env: &Env, name: &str) -> Option<String> {
+    env.secret(name)
         .map(|s| s.to_string())
-        .or_else(|_| env.var("SYSTEM_KEY").map(|v| v.to_string()))
+        .or_else(|_| env.var(name).map(|v| v.to_string()))
         .ok()
         .filter(|k| k.len() >= system::MIN_KEY_BYTES)
 }
@@ -315,7 +322,13 @@ fn system_key(env: &Env) -> Option<String> {
 /// then runs the operation. Without a `SYSTEM_KEY` there is no system surface.
 async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response> {
     let allowed = SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op));
-    let secret = system_key(&env);
+    let secret = if op == "billing/owner" {
+        // The Web server cannot sign payments, issue keys, or resize inventory.
+        signing_key(&env, "BILLING_OWNER_KEY")
+            .filter(|owner| signing_key(&env, "SYSTEM_KEY").is_some_and(|system| system != *owner))
+    } else {
+        signing_key(&env, "SYSTEM_KEY")
+    };
     let (true, Some(secret), Method::Post) = (allowed, secret, req.method()) else {
         return error(404, "no_route");
     };
@@ -365,6 +378,12 @@ async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response
         .await
     {
         return passthrough(e);
+    }
+    if op == "capacity/inventory" && gate.account.as_str() != inventory::POT {
+        return error(404, "no_route");
+    }
+    if matches!(op, "billing/owner" | "billing/event") {
+        return inventory::dispatch(gate, op, body).await;
     }
     if op == "reconcile" {
         return reconcile(gate).await;

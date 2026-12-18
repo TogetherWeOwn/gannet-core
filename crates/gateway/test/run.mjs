@@ -14,7 +14,8 @@ import * as T10 from './burst.mjs';
 import * as T7M from './members.mjs';
 import * as T5O from './owner.mjs';
 import { startProvider, now } from './provider.mjs';
-import { ROOT, Runtime, SYSTEM_KEY, call, system } from './runtime.mjs';
+import { billing } from './billing.mjs';
+import { ROOT, Runtime, BILLING_OWNER_KEY, SYSTEM_KEY, call, system } from './runtime.mjs';
 
 const { values: opt } = parseArgs({
   options: {
@@ -28,7 +29,7 @@ const OUT = path.resolve(opt.out);
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 const PROVIDER_PORT = 18788;
-const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY };
+const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, BILLING_OWNER_KEY };
 const only = opt.only ? new Set(opt.only.split(',')) : null;
 const want = (name) => !only || only.has(name);
 
@@ -154,6 +155,7 @@ try {
     exact.vars = VARS;
     await exact.restart();
   }
+  if (want('t8_billing')) await runCase(exact, 'direct', 't8_billing', billing, provider);
   if (want('storage_rollback')) await runCase(exact, 'direct', 'storage_rollback', (t) => C.storage_rollback(t, fs), provider);
   exact.kill();
 
@@ -212,7 +214,7 @@ for (const f of fs.readdirSync(OUT, { recursive: true })) {
   const file = path.join(OUT, f);
   if (!fs.statSync(file).isFile()) continue;
   const bytes = fs.readFileSync(file).toString('latin1');
-  if (bytes.includes(SYSTEM_KEY) || TOKEN.test(bytes)) leaks.push(f);
+  if (bytes.includes(SYSTEM_KEY) || bytes.includes(BILLING_OWNER_KEY) || TOKEN.test(bytes)) leaks.push(f);
 }
 summary.credential_scan = { files: fs.readdirSync(OUT, { recursive: true }).length, leaks };
 if (leaks.length) summary.failed.push('credential_scan');

@@ -11,6 +11,8 @@ use gannet_core::access::policy::{self, BurstAsk};
 use gannet_core::access::{
     AccessError, AccountKind, ApiKey, DisplayName, KeyId, Role, Scope, UserId,
 };
+use gannet_core::api::from_wire;
+use gannet_core::billing::{Notification, Owner};
 use gannet_core::catalog::{Catalog, Item, PRICE_VERSION, Usage};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
@@ -24,12 +26,12 @@ use worker::{
     durable_object,
 };
 
-use crate::access;
 use crate::exact::{self, int};
 use crate::ledger::{Credit, Hold, Ledger, LedgerError, M1_SCHEMA};
 use crate::limits::{self, Band, Limits, WINDOW_MS};
+use crate::{access, billing};
 
-const SCHEMA_VERSION: &str = "2";
+pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
 const GATEWAY_SCHEMA: &str = "
@@ -517,14 +519,8 @@ impl Account {
                 )?;
                 Ok(())
             })?;
-        } else {
-            let version: Vec<ValueRow> = self
-                .sql()
-                .exec("SELECT v FROM gateway_meta WHERE k = 'schema'", None)?
-                .to_array()?;
-            if version.first().map(|r| r.v.as_str()) != Some(SCHEMA_VERSION) {
-                return Err(Fail::Http(503, "schema_mismatch"));
-            }
+        } else if billing::load(&sql)?.is_some() && !crate::synthetic(&self.env) {
+            return Err(Fail::Http(503, "sandbox_required"));
         }
         let sql = self.sql();
         self.tx(move || access::upgrade(&sql))?;
@@ -701,6 +697,7 @@ impl Account {
                         Some(f) if f != fingerprint => return Err(AccessError::Conflict.into()),
                         Some(_) => {}
                         None => {
+                            billing::check_spend(&sql, now)?;
                             policy::job(holder.jobs, access::running(&sql, &holder.user)?)
                                 .map_err(AccessError::from)?;
                             access::caps(&sql, now, &holder, hold.max)?
@@ -725,6 +722,49 @@ impl Account {
                 Ok(json(receipt_status(&receipt), &receipt)?)
             }
             // ---- system operations: the Worker verified the caller's signature and nonce
+            "billing/owner" | "billing/preflight" if crate::synthetic(&self.env) => {
+                let command: Owner = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_billing_request"))?;
+                let at = billing::clock(now, self.controlled_clock(), command.clock_ms)?;
+                let preflight = op == "billing/preflight";
+                let view = self.tx(move || {
+                    access::owner(&sql, &command.by)?;
+                    let reference = command.action.key().map(|key| format!("owner {key}"));
+                    billing::apply(&sql, &ledger, id, at, preflight, reference, |book, ctx| {
+                        book.owner(ctx, command)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            "billing/event" if crate::synthetic(&self.env) => {
+                let event: Notification = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_billing_request"))?;
+                if event.account != id {
+                    return Err(Fail::Http(409, "wrong_account"));
+                }
+                let at = billing::clock(now, self.controlled_clock(), event.clock_ms)?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("event {}", event.delivery));
+                    billing::apply(&sql, &ledger, id, at, false, reference, |book, ctx| {
+                        book.notify(ctx, event)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            "billing/stock" if crate::synthetic(&self.env) => {
+                let stock =
+                    self.tx(move || Ok(billing::load(&sql)?.unwrap_or_default().stock()))?;
+                Ok(json(200, &stock)?)
+            }
+            "billing/report" if crate::synthetic(&self.env) => {
+                let report = self.tx(move || {
+                    billing::load(&sql)?
+                        .unwrap_or_default()
+                        .report()
+                        .map_err(|e| Fail::Http(409, e.code()))
+                })?;
+                Ok(json(200, &report)?)
+            }
             "members/add" => {
                 #[derive(Deserialize)]
                 struct In {
@@ -773,7 +813,7 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !access::guarded(&sql)? {
+                if billing::load(&sql)?.is_some() || !access::guarded(&sql)? {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
@@ -864,7 +904,10 @@ impl Account {
                     credit: Credit,
                 }
                 let input: In = serde_json::from_str(body)?;
-                let balance = self.tx(move || Ok(ledger.credit(&input.event, &input.credit)?))?;
+                let balance = self.tx(move || {
+                    billing::require_unmanaged(&sql)?;
+                    Ok(ledger.credit(&input.event, &input.credit)?)
+                })?;
                 Ok(json(200, &balance)?)
             }
             "ledger/settle" => {
@@ -964,20 +1007,8 @@ impl Account {
                 let plan: Plan = serde_json::from_str(body)?;
                 let limits = plan.limits().ok_or(Fail::Http(400, "unknown_plan"))?;
                 self.tx(move || {
-                    sql.exec(
-                        "INSERT INTO plan (id, seat_price, members, purchased, burst_enabled, burst_cap)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT (id) DO UPDATE SET seat_price = excluded.seat_price, members = excluded.members,
-                           purchased = excluded.purchased, burst_enabled = excluded.burst_enabled, burst_cap = excluded.burst_cap",
-                        vec![
-                            plan.seat_price.to_string().into(),
-                            int(to_i64(plan.members)?),
-                            int(to_i64(plan.purchased)?),
-                            int(0),
-                            int(0),
-                        ],
-                    )?;
-                    access::set_allowance(&sql, plan.burst_enabled, plan.burst_cap)
+                    billing::require_unmanaged(&sql)?;
+                    set_plan(&sql, &plan)
                 })?;
                 Ok(json(200, &limits)?)
             }
@@ -1449,6 +1480,7 @@ fn reserve(
             receipts: ledger.receipts(&input.request)?,
         });
     }
+    billing::check_spend(sql, now)?;
     let plan = plan(sql)?;
     let limits = plan.limits().ok_or(Fail::Http(500, "unknown_plan"))?;
     let refused = |why: Refusal, retry_after_ms, band| {
@@ -1818,7 +1850,22 @@ fn set_state(
     Ok(())
 }
 
-fn plan(sql: &SqlStorage) -> Result<Plan, Fail> {
+pub(crate) fn set_plan(sql: &SqlStorage, plan: &Plan) -> Result<(), Fail> {
+    sql.exec(
+        "INSERT INTO plan (id, seat_price, members, purchased, burst_enabled, burst_cap)
+         VALUES (1, ?1, ?2, ?3, 0, 0)
+         ON CONFLICT (id) DO UPDATE SET seat_price = excluded.seat_price, members = excluded.members,
+           purchased = excluded.purchased, burst_enabled = 0, burst_cap = 0",
+        vec![
+            plan.seat_price.to_string().into(),
+            int(to_i64(plan.members)?),
+            int(to_i64(plan.purchased)?),
+        ],
+    )?;
+    access::set_allowance(sql, plan.burst_enabled, plan.burst_cap)
+}
+
+pub(crate) fn plan(sql: &SqlStorage) -> Result<Plan, Fail> {
     let rows: Vec<PlanRow> = sql
         .exec(
             "SELECT seat_price, CAST(members AS TEXT) AS members, CAST(purchased AS TEXT) AS purchased
@@ -1899,11 +1946,6 @@ fn statements(schema: &str) -> impl Iterator<Item = &str> {
 #[derive(Deserialize)]
 struct NameRow {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct ValueRow {
-    v: String,
 }
 
 #[derive(Deserialize)]

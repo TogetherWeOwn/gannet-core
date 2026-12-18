@@ -1,0 +1,200 @@
+//! Durable billing state belongs to the same writer as holds and membership.
+//! Unmanaged accounts stay on schema 2. At the first mutation the writer marks
+//! the account so that an old Worker cannot spend past renewal or a refund.
+
+use gannet_core::billing::{Billing, Context, Error, TERM_MS, View};
+use gannet_core::int::MAX_SAFE;
+use gannet_core::money::Amount;
+use gannet_core::plan::TierId;
+use gannet_core::receipt::AccountId;
+use serde::Deserialize;
+use worker::SqlStorage;
+
+use crate::access;
+use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
+use crate::ledger::Ledger;
+
+const VERSION: &str = "2+billing-v1";
+
+pub fn clock(now: i64, controlled: bool, at: Option<i64>) -> Result<i64, Fail> {
+    match at {
+        None => Ok(now),
+        Some(t) if controlled && (0..=MAX_SAFE as i64 - TERM_MS).contains(&t) => Ok(t),
+        _ => Err(Fail::Http(400, "invalid_billing_clock")),
+    }
+}
+
+pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        version: Option<String>,
+        billing: Option<String>,
+        posting: Option<String>,
+        latest: Option<String>,
+        revisions: String,
+        stop_at: Option<String>,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT (SELECT v FROM gateway_meta WHERE k = 'schema') AS version,
+                    (SELECT v FROM gateway_meta WHERE k = 'billing') AS billing,
+                    (SELECT v FROM gateway_meta WHERE k = 'billing_post') AS posting,
+                    (SELECT v FROM gateway_meta WHERE k = 'billing_stop') AS stop_at,
+                    (SELECT CAST(COUNT(*) AS TEXT) FROM gateway_meta WHERE k GLOB 'billing *') AS revisions,
+                    (SELECT event_key FROM entry WHERE event_key GLOB 'billing *'
+                     ORDER BY seq DESC LIMIT 1) AS latest",
+            None,
+        )?
+        .one()?;
+    let mismatch = || Fail::Http(503, "schema_mismatch");
+    if row.latest != row.posting {
+        return Err(mismatch());
+    }
+    match (row.version.as_deref(), row.billing) {
+        (Some(SCHEMA_VERSION), None)
+            if row.posting.is_none() && row.stop_at.is_none() && row.revisions == "0" =>
+        {
+            Ok(None)
+        }
+        (Some(VERSION), Some(data)) => {
+            let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
+            if book.revision() == 0
+                || row.revisions != book.revision().to_string()
+                || row.stop_at != Some(book.stop_at().to_string())
+                || row.posting.is_some_and(|key| {
+                    key.strip_prefix("billing ")
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .is_none_or(|n| n > book.revision())
+                })
+            {
+                return Err(mismatch());
+            }
+            Ok(Some(book))
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+pub fn require_unmanaged(sql: &SqlStorage) -> Result<(), Fail> {
+    if load(sql)?.is_some() {
+        return Err(Fail::Http(409, "billing_managed"));
+    }
+    Ok(())
+}
+
+fn members(sql: &SqlStorage) -> Result<u64, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        n: String,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT CAST(COUNT(*) AS TEXT) AS n FROM member WHERE active = 1",
+            None,
+        )?
+        .one()?;
+    row.n
+        .parse()
+        .map_err(|_| Fail::Http(503, "invalid_members"))
+}
+
+pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
+    if let Some(book) = load(sql)?
+        && (book.blocks_spend(now) || members(sql)? >= book.seat_limit().unwrap_or(1))
+    {
+        return Err(Fail::Http(409, "no_free_seat"));
+    }
+    Ok(())
+}
+
+pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
+    #[derive(Deserialize)]
+    struct Gate {
+        #[serde(deserialize_with = "crate::exact::de_opt")]
+        stop: Option<i64>,
+    }
+    let gate: Gate = sql
+        .exec(
+            "SELECT (SELECT v FROM gateway_meta WHERE k = 'billing_stop') AS stop",
+            None,
+        )?
+        .one()?;
+    if gate.stop.is_some_and(|stop| now >= stop) {
+        return Err(Fail::Http(409, "billing_reconciliation"));
+    }
+    Ok(())
+}
+
+/// Called only inside Account::tx. A preflight observes a proposed change
+/// before requesting inventory. The real checkout rechecks the owner, ledger,
+/// member count and billing revision after the inventory round trip.
+pub fn apply(
+    sql: &SqlStorage,
+    ledger: &Ledger,
+    account: AccountId,
+    now_ms: i64,
+    preflight: bool,
+    reference: Option<String>,
+    step: impl FnOnce(&mut Billing, &Context) -> Result<View, Error>,
+) -> Result<View, Fail> {
+    let mut book = load(sql)?.unwrap_or_default();
+    let revision = book.revision();
+    let prior_seats = book.seat_limit();
+    let plan = account::plan(sql)?;
+    let ctx = Context {
+        account,
+        now_ms,
+        members: members(sql)?,
+        burst_enabled: plan.burst_enabled,
+        balance: ledger.balance()?,
+        wallet_debit: ledger.last_wallet_debit()?,
+    };
+    let view = step(&mut book, &ctx).map_err(|e| Fail::Http(409, e.code()))?;
+    if preflight || book.revision() == revision {
+        return Ok(view);
+    }
+    // The same key joins an M1 posting to its originating command or delivery.
+    // A replay, a quote and a preflight never append to this history.
+    let event = format!("billing {}", book.revision());
+    let reference = reference.ok_or(Fail::Http(500, "missing_billing_reference"))?;
+    sql.exec(
+        "INSERT INTO gateway_meta (k, v) VALUES (?1, ?2)",
+        vec![event.as_str().into(), reference.into()],
+    )?;
+    if (view.monthly, view.wallet) != (ctx.balance.monthly, ctx.balance.wallet) {
+        ledger.post_billing(&event, ctx.balance, view.monthly, view.wallet)?;
+        sql.exec(
+            "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('billing_post', ?1)",
+            vec![event.into()],
+        )?;
+    }
+    if let Some(seats) = book.seat_limit() {
+        let price = view.tier.unwrap_or(TierId::Usd20).seat_price();
+        if prior_seats != Some(seats)
+            || (price, seats) != (plan.seat_price, plan.purchased)
+            || plan.members > seats
+        {
+            account::set_plan(
+                sql,
+                &Plan {
+                    seat_price: price,
+                    members: ctx.members.min(seats),
+                    purchased: seats,
+                    burst_enabled: view.burst_enabled,
+                    burst_cap: if view.burst_enabled {
+                        plan.burst_cap
+                    } else {
+                        Amount::ZERO
+                    },
+                },
+            )?;
+        } else if plan.burst_enabled && !view.burst_enabled {
+            access::set_allowance(sql, false, Amount::ZERO)?;
+        }
+    }
+    sql.exec(
+        "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('schema', ?1), ('billing', ?2), ('billing_stop', ?3)",
+        vec![VERSION.into(), serde_json::to_string(&book)?.into(), book.stop_at().to_string().into()],
+    )?;
+    Ok(view)
+}

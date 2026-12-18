@@ -531,6 +531,11 @@ impl Capacity {
         }
         let now = worker::Date::now().as_millis() as i64;
         match op {
+            "capacity/inventory" | "inventory/apply"
+                if crate::synthetic(&self.env) && subject == crate::inventory::POT =>
+            {
+                crate::inventory::handle(&self.state, op, body)
+            }
             "nonce" => {
                 #[derive(Deserialize)]
                 struct In {

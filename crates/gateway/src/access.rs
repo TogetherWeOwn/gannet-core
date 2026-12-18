@@ -338,7 +338,8 @@ pub fn add_member(
     match active_member(sql, target)? {
         Some(current) if current.role == role => return Ok(()),
         Some(current) if current.role == Role::Owner => keep_an_owner(sql, target)?,
-        _ => {}
+        Some(_) => {}
+        None => crate::billing::check_new_member(sql, now)?,
     }
     sql.exec(
         "INSERT INTO member (user, role, active, generation) VALUES (?1, ?2, 1, 0)
@@ -820,7 +821,7 @@ fn member(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
     Ok(active_member(sql, target)?.ok_or(AccessError::NotFound)?)
 }
 
-fn owner(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
+pub(crate) fn owner(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
     let found = member(sql, target)?;
     match found.role {
         Role::Owner => Ok(found),

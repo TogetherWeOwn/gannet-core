@@ -15,6 +15,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /// This run's system signing key. Lives only in this process and the runtime's
 /// environment; `run.mjs` fails if it appears in anything written to --out.
+export const BILLING_OWNER_KEY = crypto.randomBytes(32).toString('hex');
 export const SYSTEM_KEY = crypto.randomBytes(32).toString('hex');
 
 export class Runtime {
