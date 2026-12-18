@@ -1,6 +1,11 @@
+mod common;
+
+use common::{held_reasons, m9r_world, sale};
+use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::Usd;
 use gannet_eligibility::projection::Projection;
+use gannet_eligibility::reason::Reason;
 use gannet_eligibility::tier::{Contract, Seats, Tier};
 
 const PICO_PER_CENT: i128 = 10_000_000_000;
@@ -78,4 +83,64 @@ fn t12_includes_reports_whether_the_mix_holds_a_tier() {
     };
     assert!(small.includes(Tier::Usd20));
     assert!(!small.includes(Tier::Usd100));
+}
+
+fn preview_with(projection: Projection, tier: Tier) -> Decision {
+    let mut snapshot = m9r_world(Basis::Synthetic);
+    snapshot.projection = projection;
+    SalesBook::default().preview(&sale("syn-buyer-1", tier, 1), &snapshot, None)
+}
+
+#[test]
+fn t12_the_approved_mix_holds_a_sale_on_its_stress_margin() {
+    assert_eq!(
+        held_reasons(&preview_with(approved_mix(), Tier::Usd20)),
+        [Reason::StressMarginInsufficient {
+            deficit: cents(4_106)
+        }]
+    );
+}
+
+#[test]
+fn t12_a_positive_stressed_net_lets_the_sale_qualify() {
+    let lean = Projection {
+        fixed_cost: cents(50_000),
+        ..approved_mix()
+    };
+    assert!(matches!(
+        preview_with(lean, Tier::Usd20),
+        Decision::Qualified { .. }
+    ));
+}
+
+#[test]
+fn t12_an_exactly_zero_stressed_net_holds() {
+    let zero = Projection {
+        basis: Basis::Synthetic,
+        mix: singles(Tier::Usd20, 1),
+        other_variable_cost: Usd::ZERO,
+        fixed_cost: cents(680),
+    };
+    assert_eq!(
+        held_reasons(&preview_with(zero, Tier::Usd20)),
+        [Reason::StressMarginInsufficient { deficit: Usd::ZERO }]
+    );
+}
+
+#[test]
+fn t12_a_projection_without_the_sold_tier_holds() {
+    let only_usd20 = Projection {
+        basis: Basis::Synthetic,
+        mix: singles(Tier::Usd20, 3),
+        other_variable_cost: Usd::ZERO,
+        fixed_cost: Usd::ZERO,
+    };
+    assert!(matches!(
+        preview_with(only_usd20.clone(), Tier::Usd20),
+        Decision::Qualified { .. }
+    ));
+    assert_eq!(
+        held_reasons(&preview_with(only_usd20, Tier::Usd100)),
+        [Reason::ProjectionExcludesTier { tier: Tier::Usd100 }]
+    );
 }

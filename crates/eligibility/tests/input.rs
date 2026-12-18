@@ -1,4 +1,11 @@
+mod common;
+
+use common::{ai, book, contract, held_reasons, m9r_world, sale, two_group_pools, world};
+use gannet_eligibility::book::{ContractId, Decision, SalesBook};
+use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::{Overflow, Usd};
+use gannet_eligibility::reason::Reason;
+use gannet_eligibility::tier::Tier;
 
 #[test]
 fn t16_usd_beyond_the_i64_cap_is_rejected() {
@@ -20,4 +27,44 @@ fn t16_usd_displays_twelve_decimal_places() {
         "$41.060000000000"
     );
     assert_eq!(Usd::from_pico(1).unwrap().to_string(), "$0.000000000001");
+}
+
+#[test]
+fn t16_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
+    let huge = sale("syn-buyer-1", Tier::Usd2000, u32::MAX);
+    let snapshot = m9r_world(Basis::Synthetic);
+    let mut book = SalesBook::default();
+    let decision = book.preview(&huge, &snapshot, None);
+    assert!(held_reasons(&decision).contains(&Reason::ArithmeticOverflow));
+    assert_eq!(book.commit(&huge, &snapshot, None), decision);
+    assert!(book.contracts().is_empty());
+}
+
+#[test]
+fn t16_a_sale_under_an_existing_id_must_increase_it() {
+    let id = ContractId::new("syn-contract-1");
+    let existing = book(vec![vec![(id.clone(), contract(Tier::Usd100, 2))]]);
+    let snapshot = world(
+        two_group_pools(ai(1_000, 100_000_000, 500), Basis::Synthetic),
+        Basis::Synthetic,
+    );
+    let not_an_increase = [Reason::NotAnIncrease {
+        contract: id.clone(),
+    }];
+    for (tier, seats) in [
+        (Tier::Usd100, 1),
+        (Tier::Usd100, 2),
+        (Tier::Usd20, 10),
+        (Tier::Usd250, 1),
+    ] {
+        let decision = existing.preview(&sale("syn-contract-1", tier, seats), &snapshot, None);
+        assert_eq!(held_reasons(&decision), not_an_increase, "{tier} x {seats}");
+    }
+    for (tier, seats) in [(Tier::Usd100, 3), (Tier::Usd250, 2), (Tier::Usd2000, 2)] {
+        let decision = existing.preview(&sale("syn-contract-1", tier, seats), &snapshot, None);
+        assert!(
+            matches!(decision, Decision::Qualified { .. }),
+            "{tier} x {seats}: {decision}"
+        );
+    }
 }
