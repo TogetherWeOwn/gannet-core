@@ -194,16 +194,7 @@ fn t10_a_supplier_downgrade_pauses_sales_and_keeps_every_contract() {
             100
         )]
     );
-    assert_eq!(
-        status.burst_headroom.keys().cloned().collect::<Vec<_>>(),
-        [model(MODEL_A), Service::Compute]
-    );
-    assert!(
-        status
-            .burst_headroom
-            .values()
-            .all(|q| *q == Quantities::ZERO)
-    );
+    assert_eq!(status.burst_headroom, Quantities::ZERO);
     assert_eq!(accepted.contracts(), &before);
 
     let new_sale = accepted.preview(&sale("syn-buyer-1", Tier::Usd20, 1), &downgraded, None);
@@ -233,13 +224,62 @@ fn t10_burst_headroom_is_worst_remaining_minus_required() {
     let status = t10_book().status(&world(pools, SYN));
     assert_eq!(status.pause, []);
     assert_eq!(
-        status.burst_headroom[&model(MODEL_A)],
-        ai(12, 1_250_000, 10)
+        status.burst_headroom,
+        Quantities([12, 1_250_000, 10, 9_972, 9_977, 9_922, 99_780, 9_995])
     );
+}
+
+/// Each model alone must carry the book after losing either pool, so the models share what is
+/// left. The pot never lets bursts eat into the base or the 20% reserve.
+#[test]
+fn t10_models_that_share_pools_share_one_burst_headroom() {
+    let capacity = ai(100, 10_000_000, 50);
+    let both_models = |id: &str, up: &str| {
+        let routes = vec![
+            route(&format!("{id}-a"), model(MODEL_A), SYN),
+            route(&format!("{id}-b"), model(MODEL_B), SYN),
+        ];
+        pool(id, up, capacity, routes)
+    };
+    let mut pools = vec![
+        both_models("syn-pool-a", "syn-up-a"),
+        both_models("syn-pool-b", "syn-up-b"),
+    ];
+    pools.extend(compute_pools(SYN));
+    let mut shared = world(pools, SYN);
+    shared.catalog.insert(ModelId::parse(MODEL_B).unwrap());
+
+    let accepted = book(vec![singles("syn-t10", Tier::Usd20, 10)]);
+    let required = accepted.demand().unwrap().required_with_reserve().unwrap();
+    let status = accepted.status(&shared);
+    assert_eq!(status.pause, []);
+    let rpm = Resource::AiRequestsPerMinute;
     assert_eq!(
-        status.burst_headroom[&Service::Compute],
-        Quantities([0, 0, 0, 9_972, 9_977, 9_922, 99_780, 9_995])
+        (
+            accepted.demand().unwrap()[rpm],
+            required[rpm],
+            status.burst_headroom[rpm]
+        ),
+        (50, 63, 37)
     );
+    for resource in Resource::AI {
+        assert_eq!(
+            required[resource] + status.burst_headroom[resource],
+            capacity[resource],
+            "{}",
+            resource.name()
+        );
+    }
+
+    let large = ai(1_000, 100_000_000, 500);
+    let mut pools = two_group_pools(capacity, SYN);
+    for (id, up) in [("syn-pool-c", "syn-up-c"), ("syn-pool-d", "syn-up-d")] {
+        let routes = vec![route(&format!("{id}-b"), model(MODEL_B), SYN)];
+        pools.push(pool(id, up, large, routes));
+    }
+    let mut separate = world(pools, SYN);
+    separate.catalog.insert(ModelId::parse(MODEL_B).unwrap());
+    assert_eq!(accepted.status(&separate).burst_headroom[rpm], 37);
 }
 
 #[test]
@@ -256,21 +296,11 @@ fn t10_burst_headroom_is_zero_whenever_sales_pause() {
             137
         )]
     );
-    assert!(
-        status
-            .burst_headroom
-            .values()
-            .all(|q| *q == Quantities::ZERO)
-    );
+    assert_eq!(status.burst_headroom, Quantities::ZERO);
 
     let starved = t10_book().status(&world(two_group_pools(ai(1, 1, 1), SYN), SYN));
     assert!(!starved.pause.is_empty());
-    assert!(
-        starved
-            .burst_headroom
-            .values()
-            .all(|q| *q == Quantities::ZERO)
-    );
+    assert_eq!(starved.burst_headroom, Quantities::ZERO);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::evidence::{self, Basis, Evidence, Gap};
 use crate::launch::LaunchCheck;
 use crate::money::{Overflow, Usd};
 use crate::projection::Projection;
-use crate::quantity::Quantities;
+use crate::quantity::{Quantities, Resource};
 use crate::reason::Reason;
 use crate::record::{Authority, Claim, RecordProblem};
 use crate::supply::{ModelId, PoolId, Service, Supply};
@@ -64,7 +64,10 @@ impl fmt::Display for Decision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SupplyStatus {
     pub pause: Vec<Reason>,
-    pub burst_headroom: BTreeMap<Service, Quantities>,
+    /// One pot for every service, because services that share a pool share its capacity. Each
+    /// resource holds the smallest headroom of any service that uses it, so a burst on any
+    /// service spends it for all and the base and reserve stay whole.
+    pub burst_headroom: Quantities,
 }
 
 /// Accepted contracts. Nothing reduces or removes one.
@@ -205,20 +208,23 @@ impl SalesBook {
         }
     }
 
-    /// Assesses the existing book only. Any pause reason drops every burst headroom to zero.
+    /// Assesses the existing book only. Any pause reason drops the burst headroom to zero.
     pub fn status(&self, snapshot: &Snapshot) -> SupplyStatus {
         let mut gate = Gate::default();
         let headroom = gate.assess_services_at_full_demand(snapshot, self.demand());
         gate.reasons.sort();
         gate.reasons.dedup();
-        let burst_headroom = if gate.reasons.is_empty() {
-            headroom
-        } else {
-            headroom
-                .into_keys()
-                .map(|service| (service, Quantities::ZERO))
-                .collect()
-        };
+        let mut burst_headroom = Quantities::ZERO;
+        if gate.reasons.is_empty() {
+            for resource in Resource::ALL {
+                burst_headroom[resource] = headroom
+                    .iter()
+                    .filter(|(service, _)| service.resources().contains(&resource))
+                    .map(|(_, room)| room[resource])
+                    .min()
+                    .unwrap_or(0);
+            }
+        }
         SupplyStatus {
             pause: gate.reasons,
             burst_headroom,

@@ -20,7 +20,7 @@ Records about pools the sale does not count, models it does not sell, or other s
 
 Every id parses only as lowercase ASCII words joined by single hyphens, with no placeholder word such as `tbd`. Case, spacing, punctuation and invisible variants of a name are rejected rather than counted as a second supplier, failure group, record or decision. A caller maps an upstream that does not parse to unknown, which holds its pool.
 
-`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection must cover every tier's seats in the book after the sale. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply.
+`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection must cover every tier's seats in the book after the sale. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. Each resource holds the smallest headroom of any service that uses it. A burst on any service spends the pot for all, so bursts never reach the base or the 20% reserve. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
 
 The crate has no dependencies, no I/O, no clocks and no randomness. The same inputs always give the same output.
 

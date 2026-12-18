@@ -5,6 +5,7 @@ use super::{Live, NOW, proven};
 use crate::book::{Decision, Sale, SalesBook, Snapshot};
 use crate::evidence::{Basis, Evidence};
 use crate::launch::LaunchCheck;
+use crate::quantity::Resource;
 use crate::reason::Reason;
 use crate::record::{Claim, DecisionId, Record, RecordProblem, SourceId, Verdict};
 use crate::supply::{ModelId, PoolId, RouteCheck, Supply, UpstreamId};
@@ -466,16 +467,16 @@ fn t10_accepting_a_base_sale_lowers_burst_headroom() {
         singles("syn-t10-a", Tier::Usd20, 10),
         singles("syn-t10-b", Tier::Usd100, 4),
     ]);
-    let before = accepted.status(&snapshot).burst_headroom[&model(MODEL_A)];
-    assert_eq!(before, ai(12, 1_250_000, 10));
+    let ai_headroom = |book: &SalesBook| {
+        let room = book.status(&snapshot).burst_headroom;
+        Resource::AI.map(|resource| room[resource])
+    };
+    assert_eq!(ai_headroom(&accepted), [12, 1_250_000, 10]);
 
     let buyer = usd20();
     let live = Live::new(proven(&accepted, &buyer, &snapshot));
     let decision = accepted.commit(&buyer, &snapshot, Some(&live.authority()));
     assert_eq!(decision, Decision::Authorized);
-    assert_eq!(
-        accepted.status(&snapshot).burst_headroom[&model(MODEL_A)],
-        ai(6, 625_000, 7)
-    );
+    assert_eq!(ai_headroom(&accepted), [6, 625_000, 7]);
     assert_eq!(accepted.contracts().len(), 15);
 }
