@@ -3,7 +3,9 @@ use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::int::{SafeUint, UnsafeInteger};
 use crate::money::{Amount, Overflow};
+use crate::plan::{Burst, Plan, TierId, burst};
 
 pub const PRICE_VERSION: &str = "2026-12-18";
 
@@ -36,6 +38,14 @@ pub struct Catalog {
     pub models: Vec<ModelPrice>,
     pub machines: Vec<MachinePrice>,
     pub tiers: Vec<Tier>,
+    /// Since 1.1.0. One entry per tier, with its id, starts, ceilings, features and machine sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<Plan>")]
+    pub plans: Option<Vec<Plan>>,
+    /// Since 1.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Burst")]
+    pub burst: Option<Burst>,
 }
 
 /// Unit prices are USD per million tokens.
@@ -80,11 +90,11 @@ pub struct MachinePrice {
 pub struct Tier {
     pub seat_price: Amount,
     pub monthly_credit: Amount,
-    pub calls_per_minute: u32,
-    pub tokens_per_minute: u64,
-    pub streams: u32,
-    pub computers: u32,
-    pub saved_slots: u32,
+    pub calls_per_minute: SafeUint,
+    pub tokens_per_minute: SafeUint,
+    pub streams: SafeUint,
+    pub computers: SafeUint,
+    pub saved_slots: SafeUint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -134,7 +144,7 @@ impl Per {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Line {
     pub meter: Meter,
-    pub quantity: u64,
+    pub quantity: SafeUint,
     pub unit_price: Amount,
     pub per: Per,
     pub amount: Amount,
@@ -146,8 +156,9 @@ impl Line {
         quantity: u64,
         unit_price: Amount,
         per: Per,
-    ) -> Result<Line, Overflow> {
-        let pico = u128::from(quantity)
+    ) -> Result<Line, PriceError> {
+        let quantity = SafeUint::new(quantity)?;
+        let pico = u128::from(quantity.get())
             .checked_mul(u128::from(unit_price.pico()))
             .ok_or(Overflow)?
             / per.quantity();
@@ -168,6 +179,8 @@ pub enum PriceError {
     UnknownItem,
     #[error("usage does not match the item kind")]
     UsageMismatch,
+    #[error(transparent)]
+    UnsafeInteger(#[from] UnsafeInteger),
     #[error(transparent)]
     Overflow(#[from] Overflow),
 }
@@ -257,26 +270,6 @@ fn model(
         output: usd(output),
         cached: usd(cached),
         status,
-    }
-}
-
-fn tier(
-    seat: u64,
-    credit: u64,
-    calls: u32,
-    tokens: u64,
-    streams: u32,
-    computers: u32,
-    slots: u32,
-) -> Tier {
-    Tier {
-        seat_price: usd(seat * 1_000_000),
-        monthly_credit: usd(credit * 1_000_000),
-        calls_per_minute: calls,
-        tokens_per_minute: tokens,
-        streams,
-        computers,
-        saved_slots: slots,
     }
 }
 
@@ -380,14 +373,23 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
                 hourly: usd(400_000),
             },
         ],
-        tiers: vec![
-            tier(20, 20, 5, 500_000, 2, 1, 0),
-            tier(100, 105, 15, 1_500_000, 5, 3, 1),
-            tier(250, 268, 30, 3_000_000, 10, 6, 2),
-            tier(500, 545, 50, 5_000_000, 16, 10, 4),
-            tier(1000, 1110, 75, 7_500_000, 24, 16, 8),
-            tier(2000, 2250, 100, 10_000_000, 32, 24, 16),
-        ],
+        tiers: TierId::ALL
+            .into_iter()
+            .map(|id| {
+                let one = id.single_seat();
+                Tier {
+                    seat_price: id.seat_price(),
+                    monthly_credit: id.monthly_credit(),
+                    calls_per_minute: one.calls_per_minute,
+                    tokens_per_minute: one.tokens_per_minute,
+                    streams: one.streams,
+                    computers: one.computers,
+                    saved_slots: one.saved_slots,
+                }
+            })
+            .collect(),
+        plans: Some(TierId::ALL.map(TierId::plan).into()),
+        burst: Some(burst()),
     }
 });
 

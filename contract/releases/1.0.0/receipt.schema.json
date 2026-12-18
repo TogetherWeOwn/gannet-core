@@ -1,0 +1,383 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Receipt",
+  "description": "One receipt per ledger event. Amounts are USD strings with 12 decimals, floored per line.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "$ref": "#/$defs/AccountId"
+    },
+    "balance": {
+      "$ref": "#/$defs/Balance"
+    },
+    "contract": {
+      "$ref": "#/$defs/ReceiptContract"
+    },
+    "event": {
+      "$ref": "#/$defs/EventKey"
+    },
+    "item": {
+      "$ref": "#/$defs/Item"
+    },
+    "price_version": {
+      "type": "string"
+    },
+    "recorded_at_ms": {
+      "type": "integer",
+      "format": "int64"
+    },
+    "request": {
+      "$ref": "#/$defs/RequestKey"
+    },
+    "sequence": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "held": {
+          "$ref": "#/$defs/Split"
+        },
+        "status": {
+          "type": "string",
+          "const": "held"
+        }
+      },
+      "required": [
+        "status",
+        "held"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "disputed": {
+          "$ref": "#/$defs/Split"
+        },
+        "reason": {
+          "$ref": "#/$defs/PendingReason"
+        },
+        "status": {
+          "type": "string",
+          "const": "pending"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "disputed"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "charged": {
+          "$ref": "#/$defs/Split"
+        },
+        "lines": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Line"
+          }
+        },
+        "released": {
+          "$ref": "#/$defs/Split"
+        },
+        "status": {
+          "type": "string",
+          "const": "settled"
+        }
+      },
+      "required": [
+        "status",
+        "lines",
+        "charged",
+        "released"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/ReleaseReason"
+        },
+        "released": {
+          "$ref": "#/$defs/Split"
+        },
+        "status": {
+          "type": "string",
+          "const": "released"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "released"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "reason": {
+          "$ref": "#/$defs/DenyReason"
+        },
+        "required": {
+          "$ref": "#/$defs/Amount"
+        },
+        "spendable": {
+          "$ref": "#/$defs/Amount"
+        },
+        "status": {
+          "type": "string",
+          "const": "denied"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "required",
+        "spendable"
+      ]
+    },
+    {
+      "type": "object",
+      "properties": {
+        "corrects": {
+          "$ref": "#/$defs/Corrects"
+        },
+        "reason": {
+          "$ref": "#/$defs/CorrectionReason"
+        },
+        "refunded": {
+          "$ref": "#/$defs/Split"
+        },
+        "status": {
+          "type": "string",
+          "const": "corrected"
+        }
+      },
+      "required": [
+        "status",
+        "reason",
+        "corrects",
+        "refunded"
+      ]
+    }
+  ],
+  "required": [
+    "contract",
+    "account",
+    "request",
+    "event",
+    "sequence",
+    "recorded_at_ms",
+    "price_version",
+    "item",
+    "balance"
+  ],
+  "$defs": {
+    "AccountId": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{1,64}$"
+    },
+    "Amount": {
+      "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807. A string, never a JSON number.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]{12}$"
+    },
+    "Balance": {
+      "description": "Balance after the event. `held` is every outstanding hold; `spendable` = `monthly` + `wallet`.",
+      "type": "object",
+      "properties": {
+        "held": {
+          "$ref": "#/$defs/Amount"
+        },
+        "monthly": {
+          "$ref": "#/$defs/Amount"
+        },
+        "spendable": {
+          "$ref": "#/$defs/Amount"
+        },
+        "wallet": {
+          "$ref": "#/$defs/Amount"
+        }
+      },
+      "required": [
+        "monthly",
+        "wallet",
+        "held",
+        "spendable"
+      ]
+    },
+    "CorrectionReason": {
+      "type": "string",
+      "enum": [
+        "billing_error"
+      ]
+    },
+    "Corrects": {
+      "type": "object",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/EventKey"
+        },
+        "sequence": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "event",
+        "sequence"
+      ]
+    },
+    "DenyReason": {
+      "type": "string",
+      "enum": [
+        "insufficient_funds"
+      ]
+    },
+    "EventKey": {
+      "type": "string",
+      "pattern": "^[!-~]{1,128}$"
+    },
+    "Item": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "model"
+            },
+            "model": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "model"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "machine"
+            },
+            "size": {
+              "$ref": "#/$defs/MachineSize"
+            }
+          },
+          "required": [
+            "kind",
+            "size"
+          ]
+        }
+      ]
+    },
+    "Line": {
+      "description": "amount = floor(quantity * unit_price / per), in picodollars.",
+      "type": "object",
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/Amount"
+        },
+        "meter": {
+          "$ref": "#/$defs/Meter"
+        },
+        "per": {
+          "$ref": "#/$defs/Per"
+        },
+        "quantity": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "unit_price": {
+          "$ref": "#/$defs/Amount"
+        }
+      },
+      "required": [
+        "meter",
+        "quantity",
+        "unit_price",
+        "per",
+        "amount"
+      ]
+    },
+    "MachineSize": {
+      "type": "string",
+      "enum": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    },
+    "Meter": {
+      "type": "string",
+      "enum": [
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "machine_seconds"
+      ]
+    },
+    "PendingReason": {
+      "type": "string",
+      "enum": [
+        "usage_unknown"
+      ]
+    },
+    "Per": {
+      "type": "string",
+      "enum": [
+        "million_tokens",
+        "hour"
+      ]
+    },
+    "ReceiptContract": {
+      "type": "string",
+      "enum": [
+        "gannet.receipt.v1"
+      ]
+    },
+    "ReleaseReason": {
+      "type": "string",
+      "enum": [
+        "not_dispatched",
+        "reconciled_no_charge"
+      ]
+    },
+    "RequestKey": {
+      "type": "string",
+      "pattern": "^[!-~]{1,128}$"
+    },
+    "Split": {
+      "type": "object",
+      "properties": {
+        "monthly": {
+          "$ref": "#/$defs/Amount"
+        },
+        "total": {
+          "$ref": "#/$defs/Amount"
+        },
+        "wallet": {
+          "$ref": "#/$defs/Amount"
+        }
+      },
+      "required": [
+        "monthly",
+        "wallet",
+        "total"
+      ]
+    }
+  }
+}

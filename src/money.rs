@@ -44,6 +44,10 @@ impl Amount {
         Amount::from_pico(self.0.checked_add(other.0).ok_or(Overflow)?)
     }
 
+    pub fn checked_mul(self, n: u64) -> Result<Amount, Overflow> {
+        Amount::from_pico(self.0.checked_mul(n).ok_or(Overflow)?)
+    }
+
     pub fn checked_sub(self, other: Amount) -> Option<Amount> {
         self.0.checked_sub(other.0).map(Amount)
     }
@@ -63,6 +67,54 @@ impl Amount {
             .ok_or_else(invalid)?;
         Amount::from_pico(pico).map_err(|_| invalid())
     }
+
+    /// A regular expression for exactly the strings `parse` accepts: digits with any leading
+    /// zeros, a dot, 12 decimals, and a value of at most `MAX`. Below MAX's whole digits any
+    /// decimals pass; with as many, MAX's digits must hold up to one that is lower.
+    pub fn pattern() -> String {
+        let max = Amount::MAX.to_string();
+        let whole = max.find('.').expect("amounts have a dot");
+        let digits: Vec<u8> = max.bytes().filter(u8::is_ascii_digit).collect();
+        let mut branches = vec![format!("[0-9]{{1,{}}}\\.[0-9]{{12}}", whole - 1)];
+        for at in 0..=digits.len() {
+            let mut atoms: Vec<String> =
+                digits[..at].iter().map(|d| char::from(*d).into()).collect();
+            if let Some(&digit) = digits.get(at) {
+                match digit {
+                    b'0' => continue,
+                    b'1' => atoms.push("0".into()),
+                    _ => atoms.push(format!("[0-{}]", char::from(digit - 1))),
+                }
+                atoms.resize(digits.len(), "[0-9]".into());
+            }
+            branches.push(format!(
+                "{}\\.{}",
+                runs(&atoms[..whole]),
+                runs(&atoms[whole..])
+            ));
+        }
+        format!("^0*(?:{})$", branches.join("|"))
+    }
+}
+
+/// Joins regex atoms, writing each run of `[0-9]` once with a count.
+fn runs(atoms: &[String]) -> String {
+    let mut out = String::new();
+    let mut any = 0;
+    for atom in atoms.iter().map(String::as_str).chain([""]) {
+        if atom == "[0-9]" {
+            any += 1;
+            continue;
+        }
+        match any {
+            0 => {}
+            1 => out += "[0-9]",
+            n => out += &format!("[0-9]{{{n}}}"),
+        }
+        any = 0;
+        out += atom;
+    }
+    out
 }
 
 impl fmt::Display for Amount {
@@ -98,9 +150,9 @@ impl JsonSchema for Amount {
 
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807. A string, never a JSON number.",
+            "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807, leading zeros allowed. A string, never a JSON number.",
             "type": "string",
-            "pattern": "^[0-9]+\\.[0-9]{12}$"
+            "pattern": Amount::pattern()
         })
     }
 }

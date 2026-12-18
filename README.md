@@ -6,8 +6,12 @@ tenant funds, and web and API read one price and one receipt.
 - `src/ledger.rs`: one SQLite file per account, opened by a single exclusive writer. Unique
   indexes in `src/schema.sql` turn replays and duplicate completions into the original receipt.
 - `src/catalog.rs`: price version `2026-12-18` and the one pricing formula.
-- `contract/v1/`: generated, committed receipt and catalog contract (JSON Schema draft 2020-12,
-  `catalog.json`, receipt fixtures, `SHA256SUMS`). Never edit it by hand.
+- `src/plan.rs`: the six tiers, their single-seat limits and ceilings, and `quote(tier, seats)`.
+- `contract/v1/`: generated, committed contract: JSON Schema draft 2020-12 for receipts, the
+  catalog, quotes and errors, `openapi.json`, `catalog.json`, receipt, receipt-list, quote, error
+  and damaged fixtures, `cases.json` and `SHA256SUMS`. Never edit it by hand.
+- `packages/contract/`: the generated `@gannet/contract` package (see below).
+- `contract/releases/1.0.0/`: the previous contract, frozen byte for byte.
 
 ## Money
 
@@ -17,16 +21,93 @@ with exactly 12 decimals, for example `"0.000760000000"`. Never as JSON numbers.
 Every receipt line is `floor(quantity * unit_price / per)`, where `per` is one million tokens or
 one hour. Token lines are exact. A machine-second line can round down by under one picodollar.
 
+## Integers
+
+Every integer on the wire (`sequence`, `recorded_at_ms`, `Line.quantity`, `Corrects.sequence`,
+tier counts) is a `SafeUint` or `SafeInt` in `src/int.rs`: at most 2^53 - 1 in magnitude, the
+largest integer a JavaScript number holds exactly. Past it `JSON.parse` reads 9007199254740993 as
+9007199254740992. The schemas carry `maximum: 9007199254740991`, deserializing a larger value
+fails, a settle with a larger usage quantity fails with `UnsafeInteger`, and a ledger whose next
+sequence or clock would pass the limit refuses the receipt and rolls back.
+
 ## Commands
 
 ```
 scripts/check.sh                              # fmt, clippy, tests, mutants: the CI entry point
 cargo test --locked                           # tests only
-cargo run --locked --bin gannet-contract      # regenerate contract/v1
-scripts/mutants.sh                            # prove the unique indexes, schema and exact sums matter
+cargo run --locked --bin gannet-contract      # regenerate contract/v1 and packages/contract
+scripts/mutants.sh                            # prove the indexes, schema, sums and client guards matter
+npm ci --prefix tests/node --ignore-scripts   # TypeScript 6.0.3 for the consumer type check
+node --test tests/node/client.test.js         # the client against current, previous and damaged fixtures
 GANNET_EVIDENCE_DIR=/some/dir cargo test      # keep each test's SQLite files for inspection
 ```
 
 GitHub Actions runs `scripts/check.sh` as the check `gannet-core-check` on every pull request,
 merge queue group and push to `main`. It has no path filter, so a change to issue forms alone
 still gets the check.
+
+## Contract package
+
+`@gannet/contract` is the OpenAPI document, TypeScript types, decoders and fetch client for the
+website. `gannet-contract` generates it from the same Rust types as `contract/v1`.
+
+| Version | File | SHA-256 | npm integrity |
+| --- | --- | --- | --- |
+| 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
+| 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
+
+1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
+
+The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
+`parseReceipt`, `parseReceipts`, `parseCatalog`, `parseQuote`, `parseError`, `createClient`,
+`ContractError`, `ApiError`, `openapi`, `version` and `fixtures`. Each decoder runs `JSON.parse` on
+the response text and checks the result against the embedded OpenAPI schemas. On any damage it
+throws `ContractError` with a JSONPath such as `$.lines[0].quantity`. Damage includes a missing
+field, an unknown enum value, money that is not a 12-decimal string of at most
+9223372.036854775807 and an integer that is not `Number.isSafeInteger`. The money pattern comes
+from `Amount::MAX` and accepts exactly what `Amount::parse` accepts, leading zeros included. Only
+fields the schema types as `Amount` are checked as money. Money stays the string that arrived. `createClient({ baseUrl, fetch })` has one method per
+operation and rejects with `ApiError` (status, code, message) or `ContractError`. `fixtures` holds
+the exact files of 1.1.1 and 1.0.0 by path. Nothing else imports it, so a bundler drops it from a
+production build.
+
+### Vendor and pin it in the website
+
+```
+gh run download <run-id> -R TogetherWeOwn/gannet-core -n gannet-contract-1.1.1 -D vendor
+echo "9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08  vendor/gannet-contract-1.1.1.tgz" | sha256sum -c
+npm install ./vendor/gannet-contract-1.1.1.tgz
+```
+
+Commit the tarball, `package.json` (`"@gannet/contract": "file:vendor/gannet-contract-1.1.1.tgz"`)
+and `package-lock.json`. The lock records `"integrity": "sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g=="`, so `npm ci` refuses
+a tarball with any other bytes. `tests/node` here consumes the package the same way.
+
+### Rebuild it from a commit
+
+```
+git checkout <commit>
+cargo run --locked --bin gannet-contract -- pack target/package
+(cd target/package && sha256sum -c ../../packages/gannet-contract-1.1.1.tgz.sha256)
+```
+
+`src/client.rs` writes the tarball itself, so the same commit gives the same bytes on any machine.
+Entries are in path order under `package/`, with mode 0644, uid and gid 0, mtime
+1985-10-26T08:15:00Z, ustar headers and a gzip header without a timestamp. `scripts/check.sh`
+rebuilds it, checks the committed hash and this table, and compares the unpacked files with
+`packages/contract`. CI then uploads it as the workflow artifact `gannet-contract-1.1.1`.
+
+### Read the previous version
+
+1.0.0 is `contract/v1` as committed at `b14ab82`, kept byte for byte in `contract/releases/1.0.0`.
+Its `SHA256SUMS` hashes to `9a1718fb7742c62edd00c2759f689a739a36a9c93bb1849e448467cdd1f9431c`.
+The package carries the same files as `fixtures['1.0.0']`, for example
+`fixtures['1.0.0']['fixtures/held.json']`. The 1.1.1 decoders read them, and a 1.0.0 catalog has
+no `plans` or `burst`.
+
+### Change the contract
+
+Edit the Rust types and run `cargo run --locked --bin gannet-contract`. Commit `contract/v1`,
+`packages/contract`, the `.sha256` file and the table above together. Add fields as optional, so
+1.0.0 documents stay valid, and migrate consumers before removing anything. Once a tarball has
+left CI, any change to the package needs a new version.

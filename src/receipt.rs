@@ -5,6 +5,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Item, Line};
+use crate::int::{SafeInt, SafeUint};
 use crate::money::{Amount, Overflow};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -73,6 +74,12 @@ branded_id!(AccountId, "^[a-z0-9_-]{1,64}$", |s| {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 });
 branded_id!(RequestKey, "^[!-~]{1,128}$", printable_key);
+branded_id!(ErrorCode, "^[a-z][a-z0-9_]{0,63}$", |s| {
+    s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+});
 branded_id!(EventKey, "^[!-~]{1,128}$", printable_key);
 
 impl From<&RequestKey> for EventKey {
@@ -98,8 +105,8 @@ pub struct Receipt {
     pub account: AccountId,
     pub request: RequestKey,
     pub event: EventKey,
-    pub sequence: u64,
-    pub recorded_at_ms: i64,
+    pub sequence: SafeUint,
+    pub recorded_at_ms: SafeInt,
     pub price_version: String,
     pub item: Item,
     #[serde(flatten)]
@@ -166,7 +173,7 @@ pub enum CorrectionReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Corrects {
     pub event: EventKey,
-    pub sequence: u64,
+    pub sequence: SafeUint,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,0 +1,25 @@
+{
+  "account": "acct_fixture",
+  "balance": {
+    "held": "0.010000000000",
+    "monthly": "0.990000000000",
+    "spendable": "5.990000000000",
+    "wallet": "5.000000000000"
+  },
+  "contract": "gannet.receipt.v1",
+  "event": "req-held",
+  "held": {
+    "monthly": "0.010000000000",
+    "total": "0.01000000000",
+    "wallet": "0.000000000000"
+  },
+  "item": {
+    "kind": "model",
+    "model": "deepseek-v4.1-flash-1214"
+  },
+  "price_version": "2026-12-18",
+  "recorded_at_ms": 1797573600000,
+  "request": "req-held",
+  "sequence": 3,
+  "status": "held"
+}
