@@ -47,6 +47,22 @@ mutate receipt-field src/receipt.rs \
   'pub price_version: String,' '#[serde(skip_serializing)] pub price_version: String,'
 mutate lossy-balance src/ledger.rs \
   'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
+mutate key-revoked src/access/account.rs \
+  '&& row.revoked_seq.is_none()' ''
+mutate key-generation src/access/account.rs \
+  '&& row.generation == holder.generation' ''
+mutate user-active src/access/account.rs \
+  'WHERE user = ?1 AND active = 1' 'WHERE user = ?1'
+mutate key-any-secret src/access/account.rs \
+  'key.matches(&row.secret_sha256)' 'true'
+mutate member-cap src/access/account.rs \
+  'if let Some(cap) = holder.cap' 'if let Some(cap) = None::<Amount>'
+mutate account-cap src/access/account.rs \
+  'if let Some(cap) = account_cap(&tx)?' 'if let Some(cap) = None::<Amount>'
+mutate request-conflict-user src/access/account.rs \
+  '"user": holder.user,' ''
+mutate reconcile-on-open src/access/account.rs \
+  'account.reconcile()?;' ''
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2
