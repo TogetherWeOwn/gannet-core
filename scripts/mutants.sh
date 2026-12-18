@@ -57,6 +57,8 @@ mutate lossy-balance src/ledger.rs \
   'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
+mutate catalog-null src/catalog.rs \
+  'T::deserialize(d).map(Some)' 'Option::<T>::deserialize(d)'
 mutate client-integer-guard packages/contract/index.js \
   'Number.isSafeInteger(v) &&' "typeof v === 'number' &&" node
 mutate client-money-string packages/contract/index.js \

@@ -90,7 +90,9 @@ committed instance, and the third at each instance's top level, in Rust and the 
 
 - Schema requirements. An integer field holds an integer of at most 2^53 - 1 in magnitude.
   `5.0000000000000001`, `4.99999999999999999` and `1e-400` are not integers, but a double rounds
-  them to 5, 5 and 0, so the client checks each number as written, not the double.
+  them to 5, 5 and 0, so the client checks each number as written, not the double. An optional
+  member, `plans` or `burst` in a catalog, is absent or a value, never `null`. Rust read `null` as
+  absent until 1.1.2-rc.1.
 - Compatibility choices that follow serde where JSON Schema is looser. An integer field takes plain
   digits only, so not `5.0`, `5e0` or `-0`, which JSON Schema counts as integers. No object names a
   member twice, no text holds a lone surrogate, no number exceeds the range of a double, and no

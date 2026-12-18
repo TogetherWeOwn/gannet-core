@@ -934,6 +934,65 @@ fn the_generated_client_reads_each_amount_text_as_amount_parse_does() {
     assert_none(&problems, probes.len());
 }
 
+/// An optional member is absent or holds a value of its type. `null` fails in Rust, the schema and
+/// the client alike, at the member's path.
+#[test]
+fn an_optional_member_is_absent_or_a_value_but_never_null() {
+    let validators = validators();
+    let openapi = json(&committed()["openapi.json"]);
+    let mut optional = Vec::new();
+    for (name, schema) in openapi["components"]["schemas"].as_object().unwrap() {
+        let required = schema["required"].as_array().cloned().unwrap_or_default();
+        for key in schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|p| p.keys())
+        {
+            if !required.contains(&json!(key)) {
+                optional.push(format!("{name}.{key}"));
+            }
+        }
+    }
+    assert_eq!(optional, ["Catalog.burst", "Catalog.plans"]);
+
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    let catalog = json(&committed()["catalog.json"]);
+    for key in ["burst", "plans"] {
+        let mut changed = catalog.clone();
+        changed[key] = Value::Null;
+        let pointer = format!("/{key}");
+        let schema = &validators["catalog"];
+        assert!(!rust_reads(
+            schema,
+            "catalog",
+            &changed,
+            &pointer,
+            &mut problems
+        ));
+        let text = serde_json::to_string_pretty(&changed).unwrap();
+        let path = Some(format!("$.{key}"));
+        probes.push(Probe::new(
+            format!("{key} null"),
+            "catalog",
+            &catalog,
+            text,
+            path,
+        ));
+        changed.as_object_mut().unwrap().remove(key);
+        assert!(rust_reads(schema, "catalog", &changed, "", &mut problems));
+        let text = serde_json::to_string_pretty(&changed).unwrap();
+        probes.push(Probe::new(
+            format!("{key} absent"),
+            "catalog",
+            &catalog,
+            text,
+            None,
+        ));
+    }
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
+}
+
 /// Every value in `value`, with its JSON pointer and JSONPath.
 fn nodes<'a>(
     value: &'a Value,
