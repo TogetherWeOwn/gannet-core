@@ -132,6 +132,30 @@ mutant "route claims name no service" src/supply.rs \
 mutant "pool route list needs no record" src/supply.rs \
 	'claims.push(Claim::PoolRoutes {' \
 	'drop(Claim::PoolRoutes {'
+mutant "a record placing a counted route elsewhere ignored" src/record.rs \
+	'.then_some(RecordProblem::Contradicted);' \
+	'.then_some(RecordProblem::Contradicted).filter(|_| false);'
+mutant "only a supporting record can misplace a route" src/record.rs \
+	'.filter(|r| self.speaks(r))' \
+	'.filter(|r| self.speaks(r) && r.verdict == Verdict::Supports)'
+mutant "untrusted or expired records misplace a route" src/record.rs \
+	'.filter(|r| self.speaks(r))' \
+	'.filter(|_| true)'
+mutant "route lists place no routes" src/record.rs \
+	'Claim::PoolRoutes { pool, routes } => routes
+                .iter()
+                .map(|(route, service)| (route, (pool, service)))
+                .collect(),' \
+	'Claim::PoolRoutes { .. } => Vec::new(),'
+mutant "a route moved to another service stays placed" src/record.rs \
+	'route == ours && at != here' \
+	'route == ours && at.0 != here.0'
+mutant "a route moved to another pool stays placed" src/record.rs \
+	'route == ours && at != here' \
+	'route == ours && at.1 != here.1'
+mutant "any record naming a counted route misplaces it" src/record.rs \
+	'route == ours && at != here' \
+	'route == ours'
 mutant "a research record authorizes" src/record.rs \
 	'} else if !record.basis.is_live_grade() {' \
 	'} else if false {'
