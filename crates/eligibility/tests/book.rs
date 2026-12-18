@@ -3,50 +3,14 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    MODEL_A, MODEL_B, ai, authority, codes, compute_pools, model, model_pool, pool, route, sale,
-    world,
+    MODEL_A, MODEL_B, ai, codes, compute_pools, model, model_pool, pool, route, sale, world,
 };
-use gannet_eligibility::book::{Decision, SalesBook, Snapshot};
+use gannet_eligibility::book::{SalesBook, Snapshot};
 use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::supply::{ModelId, Pool, RouteCheck};
 use gannet_eligibility::tier::Tier;
 
-const LIVE: Basis = Basis::Measured;
 const SYN: Basis = Basis::Synthetic;
-
-#[test]
-fn t10_the_second_of_two_previewed_buyers_is_held_at_commit() {
-    let mut pools = vec![
-        model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), LIVE),
-        model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, 3), LIVE),
-    ];
-    pools.extend(compute_pools(LIVE));
-    let snapshot = world(pools, LIVE);
-    let covers = authority(&[Tier::Usd20]);
-    let first = sale("syn-buyer-1", Tier::Usd20, 1);
-    let second = sale("syn-buyer-2", Tier::Usd20, 1);
-    let mut book = SalesBook::default();
-
-    assert_eq!(
-        book.preview(&first, &snapshot, Some(&covers)),
-        Decision::Authorized
-    );
-    assert_eq!(
-        book.preview(&second, &snapshot, Some(&covers)),
-        Decision::Authorized
-    );
-
-    assert_eq!(
-        book.commit(&first, &snapshot, Some(&covers)),
-        Decision::Authorized
-    );
-    let late = book.commit(&second, &snapshot, Some(&covers));
-    assert_eq!(codes(&late), BTreeSet::from(["CAPACITY_SHORTFALL"]));
-    assert_eq!(
-        book.contracts().keys().cloned().collect::<Vec<_>>(),
-        [first.contract]
-    );
-}
 
 fn noisy_world(reverse: bool) -> Snapshot {
     let mut refuted = route("syn-route-b2", model(MODEL_A), SYN);

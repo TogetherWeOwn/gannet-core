@@ -6,6 +6,7 @@ use gannet_eligibility::book::{ContractId, Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::{Overflow, Usd};
 use gannet_eligibility::reason::Reason;
+use gannet_eligibility::record::{DecisionId, SourceId};
 use gannet_eligibility::supply::UpstreamId;
 use gannet_eligibility::tier::Tier;
 
@@ -117,5 +118,7 @@ fn input_ids_parse_only_in_canonical_form() {
             }),
             "{text:?}"
         );
+        assert!(DecisionId::parse(text).is_err(), "{text:?}");
+        assert!(SourceId::parse(text).is_err(), "{text:?}");
     }
 }

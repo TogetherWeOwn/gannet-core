@@ -7,6 +7,7 @@ use crate::evidence::{self, Basis, Evidence};
 use crate::money::Overflow;
 use crate::quantity::{Quantities, Resource};
 use crate::reason::Reason;
+use crate::record::Claim;
 
 id!(ModelId);
 id!(UpstreamId);
@@ -138,6 +139,20 @@ impl Route {
             Err(gaps)
         }
     }
+
+    fn claims(&self) -> impl Iterator<Item = Claim> + '_ {
+        let checks = RouteCheck::required(&self.service)
+            .iter()
+            .map(|&check| Claim::Route {
+                route: self.id.clone(),
+                check,
+            });
+        let cost = self.cost_bp.map(|cost_bp| Claim::RouteCost {
+            route: self.id.clone(),
+            cost_bp,
+        });
+        checks.chain(cost)
+    }
 }
 
 /// One shared quota. Its capacity counts once however many routes reach it, and every
@@ -183,6 +198,8 @@ pub struct Assessment {
     pub reasons: Vec<Reason>,
     /// The basis of every check on every route counted in an eligible pool.
     pub consulted: Vec<Basis>,
+    /// Every fact that counting those pools relied on.
+    pub claims: Vec<Claim>,
     /// Capacity left after the worst group loss and the reserved base.
     pub burst_headroom: Quantities,
 }
@@ -218,6 +235,7 @@ impl Supply {
         let required = demand.required_with_reserve()?;
         let mut excluded = Vec::new();
         let mut consulted = Vec::new();
+        let mut claims = Vec::new();
         let mut eligible: Vec<(&UpstreamId, &Quantities)> = Vec::new();
 
         for pool in self.pools.values() {
@@ -232,11 +250,13 @@ impl Supply {
             let mut eligible_routes = 0;
             let mut refuted = false;
             let mut bases = Vec::new();
+            let mut pool_claims = Vec::new();
             for route in serving {
                 match route.verify() {
                     Ok(route_bases) => {
                         eligible_routes += 1;
                         bases.extend(route_bases);
+                        pool_claims.extend(route.claims());
                     }
                     Err(reasons) => {
                         refuted |= reasons
@@ -263,6 +283,15 @@ impl Supply {
                 Some(upstream) if capacity_known && eligible_routes > 0 && !refuted => {
                     eligible.push((upstream, &pool.capacity));
                     consulted.extend(bases);
+                    claims.extend(pool_claims);
+                    claims.push(Claim::PoolUpstream {
+                        pool: pool.id.clone(),
+                        upstream: upstream.clone(),
+                    });
+                    claims.push(Claim::PoolCapacity {
+                        pool: pool.id.clone(),
+                        capacity: pool.capacity,
+                    });
                 }
                 Some(_) => {}
             }
@@ -318,6 +347,7 @@ impl Supply {
         Ok(Assessment {
             reasons,
             consulted,
+            claims,
             burst_headroom,
         })
     }

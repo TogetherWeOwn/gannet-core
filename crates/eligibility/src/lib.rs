@@ -39,6 +39,7 @@ pub mod money;
 pub mod projection;
 pub mod quantity;
 pub mod reason;
+pub mod record;
 pub mod supply;
 pub mod tier;
 

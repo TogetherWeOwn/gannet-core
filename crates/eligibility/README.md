@@ -6,9 +6,13 @@
 
 - `HELD` lists every reason the sale fails. No gate short circuits.
 - `QUALIFIED` means every rule passes on the evidence given, but the sale is not permitted. The withheld reasons say what is still needed.
-- `AUTHORIZED` requires live-grade evidence (`SupplierWritten` or `Measured`) on every item consulted, plus a `LiveAuthority` that covers the tier.
+- `AUTHORIZED` also requires an `Authority`: a decision id and a trusted `Registry`. Every claim the sale consulted needs a record in that registry. The record must match the claim's exact values and come from a trusted source. It must be valid now, live-grade (`SupplierWritten` or `Measured`) and bound to that decision. No trusted record may refute the claim. Claims cover the tier, catalog, launch checks, features, route checks and costs, pool upstreams and capacities, cash and projection.
 
-`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply.
+`Registry` has no public constructor. Until M9 supplies a verified record source, code outside this crate's own unit tests can reach at most `QUALIFIED`. Every sale stays held.
+
+Every id parses only as lowercase ASCII words joined by single hyphens, with no placeholder word such as `tbd`. Case, spacing, punctuation and invisible variants of a name are rejected rather than counted as a second supplier, failure group, record or decision. A caller maps an upstream that does not parse to unknown, which holds its pool.
+
+`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection must cover every tier's seats in the book after the sale. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply.
 
 The crate has no dependencies, no I/O, no clocks and no randomness. The same inputs always give the same output.
 
@@ -18,10 +22,12 @@ Run these commands from `crates/eligibility`:
 
 ```sh
 cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
+cargo clippy --offline --locked --all-targets -- -D warnings
+cargo test --offline --locked
 ./mutants.sh
 ```
+
+`cargo test` runs the integration tests in `tests/` and the unit tests in `src/tests/`. Only the unit tests can build a `Registry`, so they hold every `AUTHORIZED` case. Root `scripts/check.sh` runs fmt, clippy and tests for this crate.
 
 `mutants.sh` breaks one rule at a time in a temp copy of the crate and requires `cargo test` to fail. It prints the tests that caught each mutant. It exits non-zero if a mutant survives, an anchor is missing, or a mutant does not build. Set `CARGO_TARGET_DIR` to reuse a build directory between runs.
 
@@ -37,7 +43,7 @@ cargo test --offline
 | `ROUTE_EVIDENCE_REFUTED` | A route check is refuted, so the route and its whole pool are excluded for that service. |
 | `ROUTE_COST_UNKNOWN` | A route has no cost, so the route is excluded. |
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
-| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, a blank one, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
+| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
 | `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
@@ -47,16 +53,22 @@ cargo test --offline
 | `NOT_AN_INCREASE` | A sale under an existing contract id does not raise the tier or the seats. |
 | `ARITHMETIC_OVERFLOW` | A sum or product overflowed. |
 | `EVIDENCE_NOT_LIVE_GRADE` | Withheld. The weakest consulted basis is synthetic, simulation or research. |
-| `LIVE_AUTHORITY_ABSENT` | Withheld. No live authority was given, or its decision is blank. |
-| `LIVE_AUTHORITY_EXCLUDES_TIER` | Withheld. The live authority does not cover the tier. |
+| `LIVE_AUTHORITY_ABSENT` | Withheld. No `Authority` was given. |
+| `RECORD_ABSENT` | Withheld. No record exists for the named claim. `RECORD_ABSENT tier=usd250` means the decision does not open that tier. |
+| `RECORD_WRONG_VALUE` | Withheld. A record names the claim's subject with other values, for example another upstream or capacity. |
+| `RECORD_UNVERIFIABLE` | Withheld. The only matching record comes from an untrusted source. |
+| `RECORD_EXPIRED` | Withheld. The matching record is outside its validity window. |
+| `RECORD_REFUTED` | Withheld. A trusted, current record refutes the claim, whatever else supports it. |
+| `RECORD_NOT_LIVE_GRADE` | Withheld. The matching record is synthetic, simulation or research. |
+| `RECORD_WRONG_DECISION` | Withheld. The matching record belongs to another decision. |
 
 Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL`.
 
 ## Left to integration
 
-- M1 owns the build and CI wiring. This crate is its own workspace and does not join the root manifest.
-- M5 and M7 own durable storage and concurrency. `commit` is a single-writer check-then-act. Plan downgrades belong to plan changes in M7.
-- M9 supplies real supplier evidence. Every fixture here is synthetic. A fixture with a `SupplierWritten` or `Measured` basis is shape-only: it tests how live-grade evidence flows through a decision and says nothing about any supplier.
-- A live authority comes from an explicit decision outside this crate. `PilotResults` stands for M12 live evidence, so expansion tiers stay held until that evidence exists.
-- This crate reads no citations, files or research results. Evidence arrives as typed values, so the boundary that builds them from M9 must label research and simulation rows with those bases and leave a check absent when its citation is blank or unverifiable.
-- That boundary must also canonicalize ids and check each authority's decision against its approval record. This crate treats only whitespace-blank text as absent. It compares ids exactly, so `syn-up-a` and `SYN-UP-A` count as two failure groups, and it accepts any other decision text.
+- This crate is its own workspace and does not join the root manifest. `scripts/check.sh` runs it alongside the root checks.
+- M5 and M7 own durable storage and concurrency. `commit` is a single-writer check-then-act. `SalesBook::new` must be built from the durable ledger, with its contracts already in the cash position's open credit. Plan downgrades belong to plan changes in M7.
+- M9, after M5, owns real source verification. A `Registry` constructor for a verified record source, with its trusted sources and current time, is that integration. It must not accept caller-supplied text or labels as proof.
+- Every fixture here is synthetic. A record or evidence with a `SupplierWritten` or `Measured` basis is shape-only: it tests how live-grade proof flows through a decision and says nothing about any supplier.
+- `PilotResults` stands for M12 live evidence, so expansion tiers stay held until that evidence exists.
+- This crate reads no citations, files or research results. The boundary that builds evidence from M9 must label research and simulation rows with those bases and leave a check absent when its citation is blank or unverifiable.

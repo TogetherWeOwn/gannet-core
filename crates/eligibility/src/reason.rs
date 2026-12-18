@@ -5,6 +5,7 @@ use crate::evidence::{Basis, Gap};
 use crate::launch::LaunchCheck;
 use crate::money::{Overflow, Usd};
 use crate::quantity::Resource;
+use crate::record::RecordProblem;
 use crate::supply::{PoolId, RouteCheck, RouteId, Service, UpstreamId};
 use crate::tier::{Feature, Tier};
 
@@ -74,13 +75,15 @@ pub enum Reason {
         weakest: Basis,
     },
     LiveAuthorityAbsent,
-    LiveAuthorityExcludesTier {
-        tier: Tier,
+    /// No trusted record proves `claim`, named by its subject.
+    Record {
+        claim: String,
+        problem: RecordProblem,
     },
 }
 
 impl Reason {
-    pub const CODES: [&'static str; 20] = [
+    pub const CODES: [&'static str; 26] = [
         "LAUNCH_CHECK_MISSING",
         "LAUNCH_CHECK_REFUTED",
         "FEATURE_EVIDENCE_MISSING",
@@ -100,7 +103,13 @@ impl Reason {
         "ARITHMETIC_OVERFLOW",
         "EVIDENCE_NOT_LIVE_GRADE",
         "LIVE_AUTHORITY_ABSENT",
-        "LIVE_AUTHORITY_EXCLUDES_TIER",
+        "RECORD_ABSENT",
+        "RECORD_WRONG_VALUE",
+        "RECORD_UNVERIFIABLE",
+        "RECORD_EXPIRED",
+        "RECORD_REFUTED",
+        "RECORD_NOT_LIVE_GRADE",
+        "RECORD_WRONG_DECISION",
     ];
 
     pub(crate) fn launch_gap(check: LaunchCheck, gap: Gap) -> Reason {
@@ -146,7 +155,7 @@ impl Reason {
             Reason::ArithmeticOverflow => 16,
             Reason::EvidenceNotLiveGrade { .. } => 17,
             Reason::LiveAuthorityAbsent => 18,
-            Reason::LiveAuthorityExcludesTier { .. } => 19,
+            Reason::Record { problem, .. } => 19 + *problem as usize,
         }]
     }
 }
@@ -201,7 +210,7 @@ impl fmt::Display for Reason {
                 booked,
                 projected,
             } => write!(f, " tier={tier} booked={booked} projected={projected}"),
-            Reason::LiveAuthorityExcludesTier { tier } => write!(f, " tier={tier}"),
+            Reason::Record { claim, .. } => write!(f, " {claim}"),
             Reason::NotAnIncrease { contract } => write!(f, " contract={contract}"),
             Reason::EvidenceNotLiveGrade { weakest } => write!(f, " weakest={}", weakest.name()),
             Reason::CatalogEmpty | Reason::ArithmeticOverflow | Reason::LiveAuthorityAbsent => {

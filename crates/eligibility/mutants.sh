@@ -38,8 +38,8 @@ mutant "reserve removed" src/lib.rs \
 	'pub const RESERVE_BP: u64 = 2_000;' \
 	'pub const RESERVE_BP: u64 = 0;'
 mutant "pending settlement counted as cash" src/cash.rs \
-	'.checked_add(position.eligible_supplier_balances)' \
-	'.checked_add(position.eligible_supplier_balances).and_then(|h| h.checked_add(position.pending_settlement))'
+	'.checked_sub(position.available)' \
+	'.checked_sub(position.available.checked_add(position.pending_settlement).ok_or(Overflow)?)'
 mutant "expansion tiers need only the initial checks" src/launch.rs \
 	'Phase::Expansion => &LaunchCheck::ALL,' \
 	'Phase::Expansion => &LaunchCheck::INITIAL,'
@@ -79,6 +79,45 @@ mutant "upstream identity needs no evidence" src/supply.rs \
 mutant "a refuted sibling route leaves its pool counted" src/supply.rs \
 	'Some(upstream) if capacity_known && eligible_routes > 0 && !refuted =>' \
 	'Some(upstream) if capacity_known && eligible_routes > 0 =>'
+mutant "a record for other values counts" src/record.rs \
+	'if record.claim != *claim {' \
+	'if false {'
+mutant "an untrusted source counts" src/record.rs \
+	'} else if !self.trusted.contains(&record.source) {' \
+	'} else if false {'
+mutant "an expired record counts" src/record.rs \
+	'} else if !(record.valid_from..record.valid_until).contains(&self.now) {' \
+	'} else if !(record.valid_from..=record.valid_until).contains(&self.now) {'
+mutant "a refuting record counts as support" src/record.rs \
+	'} else if record.verdict == Verdict::Refutes {' \
+	'} else if false {'
+mutant "a supporting record outweighs a refutation" src/record.rs \
+	'Err(RecordProblem::Refuted) => return Err(RecordProblem::Refuted),' \
+	'Err(RecordProblem::Refuted) => {}'
+mutant "a research record authorizes" src/record.rs \
+	'} else if !record.basis.is_live_grade() {' \
+	'} else if false {'
+mutant "a record for another decision counts" src/record.rs \
+	'} else if record.decision != *decision {' \
+	'} else if false {'
+mutant "the decision need not open the tier" src/book.rs \
+	'gate.claims.push(Claim::Tier(sale.tier));' \
+	''
+mutant "cash needs no record" src/book.rs \
+	'gate.claims.push(Claim::Cash(snapshot.cash.clone()));' \
+	''
+mutant "projection needs no record" src/book.rs \
+	'.push(Claim::Projection(snapshot.projection.clone()));' \
+	'.retain(|_| true);'
+mutant "upstream identity needs no record" src/supply.rs \
+	'claims.push(Claim::PoolUpstream {' \
+	'drop(Claim::PoolUpstream {'
+mutant "capacity needs no record" src/supply.rs \
+	'claims.push(Claim::PoolCapacity {' \
+	'drop(Claim::PoolCapacity {'
+mutant "route cost needs no record" src/supply.rs \
+	'let cost = self.cost_bp.map(|cost_bp| Claim::RouteCost {' \
+	'let cost = None::<u64>.map(|cost_bp| Claim::RouteCost {'
 mutant "only the first catalog model stressed" src/book.rs \
 	'.map(Service::Model)' \
 	'.take(1).map(Service::Model)'

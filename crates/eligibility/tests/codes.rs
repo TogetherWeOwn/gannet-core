@@ -6,6 +6,7 @@ use gannet_eligibility::launch::LaunchCheck;
 use gannet_eligibility::money::Usd;
 use gannet_eligibility::quantity::Resource;
 use gannet_eligibility::reason::Reason;
+use gannet_eligibility::record::RecordProblem;
 use gannet_eligibility::supply::{ModelId, PoolId, RouteCheck, RouteId, Service, UpstreamId};
 use gannet_eligibility::tier::{Feature, Tier};
 
@@ -30,7 +31,7 @@ fn exhaustive_index(reason: &Reason) -> usize {
         Reason::ArithmeticOverflow => 16,
         Reason::EvidenceNotLiveGrade { .. } => 17,
         Reason::LiveAuthorityAbsent => 18,
-        Reason::LiveAuthorityExcludesTier { .. } => 19,
+        Reason::Record { problem, .. } => 19 + *problem as usize,
     }
 }
 
@@ -145,10 +146,41 @@ fn samples() -> Vec<(Reason, &'static str)> {
         ),
         (Reason::LiveAuthorityAbsent, "LIVE_AUTHORITY_ABSENT"),
         (
-            Reason::LiveAuthorityExcludesTier { tier: Tier::Usd250 },
-            "LIVE_AUTHORITY_EXCLUDES_TIER tier=usd250",
+            record("tier=usd250", RecordProblem::Absent),
+            "RECORD_ABSENT tier=usd250",
+        ),
+        (
+            record("pool_upstream=syn-pool-b", RecordProblem::WrongValue),
+            "RECORD_WRONG_VALUE pool_upstream=syn-pool-b",
+        ),
+        (
+            record("cash", RecordProblem::Unverifiable),
+            "RECORD_UNVERIFIABLE cash",
+        ),
+        (
+            record("pool_capacity=syn-pool-a", RecordProblem::Expired),
+            "RECORD_EXPIRED pool_capacity=syn-pool-a",
+        ),
+        (
+            record("route=syn-route-b check=funding", RecordProblem::Refuted),
+            "RECORD_REFUTED route=syn-route-b check=funding",
+        ),
+        (
+            record("projection", RecordProblem::NotLiveGrade),
+            "RECORD_NOT_LIVE_GRADE projection",
+        ),
+        (
+            record("route_cost=syn-route-b", RecordProblem::WrongDecision),
+            "RECORD_WRONG_DECISION route_cost=syn-route-b",
         ),
     ]
+}
+
+fn record(claim: &str, problem: RecordProblem) -> Reason {
+    Reason::Record {
+        claim: claim.to_owned(),
+        problem,
+    }
 }
 
 #[test]

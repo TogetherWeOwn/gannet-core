@@ -3,8 +3,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    MODEL_A, MODEL_B, ai, authority, book, compute_pools, contract, held_reasons, model,
-    model_pool, pool, route, sale, singles, two_group_pools, world,
+    MODEL_A, MODEL_B, ai, book, compute_pools, contract, held_reasons, model, model_pool, pool,
+    route, sale, singles, two_group_pools, world,
 };
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
@@ -239,26 +239,6 @@ fn t10_burst_headroom_is_worst_remaining_minus_required() {
     assert_eq!(
         status.burst_headroom[&Service::Compute],
         Quantities([0, 0, 0, 9_972, 9_977, 9_922, 99_780, 9_995])
-    );
-}
-
-#[test]
-fn t10_accepting_a_base_sale_lowers_burst_headroom() {
-    let live = Basis::Measured;
-    let snapshot = world(two_group_pools(ai(150, 15_000_000, 60), live), live);
-    let mut accepted = t10_book();
-    let before = accepted.status(&snapshot).burst_headroom[&model(MODEL_A)];
-    assert_eq!(before, ai(12, 1_250_000, 10));
-
-    let decision = accepted.commit(
-        &sale("syn-buyer-1", Tier::Usd20, 1),
-        &snapshot,
-        Some(&authority(&[Tier::Usd20])),
-    );
-    assert_eq!(decision, Decision::Authorized);
-    assert_eq!(
-        accepted.status(&snapshot).burst_headroom[&model(MODEL_A)],
-        ai(6, 625_000, 7)
     );
 }
 

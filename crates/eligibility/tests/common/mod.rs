@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gannet_eligibility::book::{ContractId, Decision, LiveAuthority, Sale, SalesBook, Snapshot};
+use gannet_eligibility::book::{ContractId, Decision, Sale, SalesBook, Snapshot};
 use gannet_eligibility::cash::{CashPosition, CloseId};
 use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::launch::LaunchCheck;
@@ -173,13 +173,6 @@ pub fn singles(prefix: &str, tier: Tier, count: usize) -> Vec<(ContractId, Contr
 
 pub fn book(groups: Vec<Vec<(ContractId, Contract)>>) -> SalesBook {
     SalesBook::new(groups.into_iter().flatten().collect())
-}
-
-pub fn authority(tiers: &[Tier]) -> LiveAuthority {
-    LiveAuthority {
-        decision: "syn-decision-1".to_string(),
-        tiers: tiers.iter().copied().collect(),
-    }
 }
 
 pub fn held_reasons(decision: &Decision) -> &[Reason] {

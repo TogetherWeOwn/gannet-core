@@ -1,30 +1,39 @@
 use super::common::*;
+use super::{Live, proven};
 use crate::book::{Decision, Sale, SalesBook, Snapshot};
 use crate::cash::honor_cost;
 use crate::evidence::Basis;
 use crate::money::Usd;
 use crate::reason::Reason;
+use crate::record::DecisionId;
 use crate::supply::PoolId;
 use crate::tier::Tier;
 
 const LIVE: Basis = Basis::Measured;
 
+/// Gives every consulted claim a trusted live record, so only the rule under test can hold.
 fn attempt(book: &SalesBook, sale: &Sale, world: &Snapshot) -> Decision {
-    book.preview(sale, world, Some(&authority(&[Tier::Usd20])))
+    let live = Live::new(proven(book, sale, world));
+    book.preview(sale, world, Some(&live.authority()))
 }
 
 fn commit_attempt(book: &mut SalesBook, sale: &Sale, world: &Snapshot) -> Decision {
-    book.commit(sale, world, Some(&authority(&[Tier::Usd20])))
+    let live = Live::new(proven(book, sale, world));
+    book.commit(sale, world, Some(&live.authority()))
 }
 
+/// Records prove every claim for `approved()`. The caller then names a decision by text.
 fn attempt_with_decision_text(text: &str) -> Decision {
-    let mut covers = authority(&[Tier::Usd20]);
-    covers.decision = text.to_string();
-    SalesBook::default().preview(
-        &sale("syn-buyer-1", Tier::Usd20, 1),
-        &two_route_world(LIVE),
-        Some(&covers),
-    )
+    let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
+    let world = two_route_world(LIVE);
+    let book = SalesBook::default();
+    match DecisionId::parse(text) {
+        Err(_) => book.preview(&buyer, &world, None),
+        Ok(decision) => {
+            let live = Live::deciding(decision, proven(&book, &buyer, &world));
+            book.preview(&buyer, &world, Some(&live.authority()))
+        }
+    }
 }
 
 fn usd20_single() -> Sale {
