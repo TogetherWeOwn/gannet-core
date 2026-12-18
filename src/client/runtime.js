@@ -222,14 +222,24 @@ export const parseCatalog = (text) => decode(text, ref('Catalog'));
 export const parseQuote = (text) => decode(text, ref('Quote'));
 export const parseError = (text) => decode(text, ref('ErrorBody'));
 
+// `fatal` refuses bytes that are not UTF-8 instead of replacing them, and `ignoreBOM` keeps a byte
+// order mark in the text, where the parser refuses it.
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 export function createClient({ baseUrl, fetch = globalThis.fetch }) {
   const base = String(baseUrl).replace(/\/+$/, '');
   // `answers` checks that a decoded body is the answer to this request. The decoders cannot: they
   // read any valid document of their shape, whoever asked for it.
   async function get(path, schema, answers) {
     const response = await fetch(base + path, { headers: { accept: 'application/json' } });
-    const text = await response.text();
+    const bytes = await response.arrayBuffer();
     try {
+      let text;
+      try {
+        text = UTF8.decode(bytes);
+      } catch (cause) {
+        throw new ContractError('$', 'UTF-8 text', { cause });
+      }
       if (!response.ok) throw new ApiError(response.status, decode(text, ref('ErrorBody')));
       const value = decode(text, schema);
       answers?.(value);
@@ -256,9 +266,9 @@ export function createClient({ baseUrl, fetch = globalThis.fetch }) {
     },
     async listReceipts(request) {
       check(ref('RequestKey'), request, 'request');
-      // A URL resolves "." and ".." away, escaped or not, so no path can name these requests.
-      expect(request !== '.' && request !== '..', 'request', 'a request key other than "." or ".."');
-      return get(`/v1/receipts/${encodeURIComponent(request)}`, ref('Receipts'), (receipts) => {
+      // A URL drops the path segments "." and "..", so those two keys go in the query.
+      const path = request === '.' || request === '..' ? `?request=${request}` : `/${encodeURIComponent(request)}`;
+      return get(`/v1/receipts${path}`, ref('Receipts'), (receipts) => {
         expect(receipts.length > 0, '$', 'at least one receipt: a request without any is a 404');
         receipts.forEach((receipt, i) => {
           expect(receipt.request === request, `$[${i}].request`, `${show(request)}, the request asked for`);

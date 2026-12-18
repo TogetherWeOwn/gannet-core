@@ -75,6 +75,16 @@
     "error_path": null
   },
   {
+    "file": "receipts/dot.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/dot-dot.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
     "file": "quotes/usd20x1.json",
     "decoder": "quote",
     "error_path": null

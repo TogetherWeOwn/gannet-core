@@ -1,0 +1,53 @@
+[
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_fixture",
+    "request": "..",
+    "event": "..",
+    "sequence": 18,
+    "recorded_at_ms": 1797573600000,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "status": "held",
+    "held": {
+      "monthly": "0.000000000000",
+      "wallet": "0.200000000000",
+      "total": "0.200000000000"
+    },
+    "balance": {
+      "monthly": "0.000000000000",
+      "wallet": "4.729846860000",
+      "held": "0.260000000000",
+      "spendable": "4.729846860000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_fixture",
+    "request": "..",
+    "event": "evt-dot-dot-released",
+    "sequence": 19,
+    "recorded_at_ms": 1797573600000,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "status": "released",
+    "reason": "not_dispatched",
+    "released": {
+      "monthly": "0.000000000000",
+      "wallet": "0.200000000000",
+      "total": "0.200000000000"
+    },
+    "balance": {
+      "monthly": "0.000000000000",
+      "wallet": "4.929846860000",
+      "held": "0.060000000000",
+      "spendable": "4.929846860000"
+    }
+  }
+]

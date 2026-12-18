@@ -75,8 +75,18 @@ mutate client-receipt-order packages/contract/index.js \
   'expect(receipt.sequence > before,' 'expect(true,' node
 mutate client-receipt-empty packages/contract/index.js \
   'expect(receipts.length > 0,' 'expect(true,' node
-mutate client-dot-segments packages/contract/index.js \
-  "expect(request !== '.' && request !== '..'," 'expect(true,' node
+mutate client-dot-query packages/contract/index.js \
+  "request === '.' || request === '..' ?" 'false ?' node
+mutate client-utf8-fatal packages/contract/index.js \
+  'fatal: true, ignoreBOM: true' 'fatal: false, ignoreBOM: true' node
+mutate client-bom packages/contract/index.js \
+  'fatal: true, ignoreBOM: true' 'fatal: true, ignoreBOM: false' node
+mutate wire-duplicate-member src/api.rs \
+  'if !names.insert(name.clone())' 'if false && !names.insert(name.clone())'
+mutate lookup-dot-in-path src/api.rs \
+  "\".\" | \"..\" if !target.contains('?')" "\".\" | \"..\" if false"
+mutate target-dot-query src/api.rs \
+  'key @ ("." | "..") =>' 'key @ ("\0" | "\0\0") =>'
 mutate client-integer-token packages/contract/index.js \
   '(token === undefined || INTEGER.test(token))' 'true' node
 mutate client-duplicate-member packages/contract/index.js \

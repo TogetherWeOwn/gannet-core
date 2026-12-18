@@ -1,15 +1,21 @@
+mod common;
+
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use gannet_core::api::{ErrorBody, Receipts};
+use gannet_core::api::{ErrorBody, Receipts, from_wire, receipts_target};
 use gannet_core::catalog::Catalog;
 use gannet_core::client::TARBALL;
-use gannet_core::contract::{CONTRACT_DIR, PACKAGE_DIR, PREVIOUS_DIR, generate, read_tree, repo};
+use gannet_core::contract::{
+    CONTRACT_DIR, PACKAGE_DIR, PREVIOUS_DIR, REQUEST_NAMES, generate, read_tree, repo,
+};
 use gannet_core::int::MAX_SAFE;
 use gannet_core::money::Amount;
 use gannet_core::plan::Quote;
-use gannet_core::receipt::Receipt;
+use gannet_core::receipt::{Receipt, RequestKey};
 use serde_json::{Value, json};
+
+use common::untar;
 
 const REGENERATE: &str = "cargo run --locked --bin gannet-contract";
 
@@ -236,11 +242,11 @@ fn component(decoder: &str) -> jsonschema::Validator {
 
 fn rust_accepts(decoder: &str, bytes: &[u8]) -> bool {
     match decoder {
-        "receipt" => serde_json::from_slice::<Receipt>(bytes).is_ok(),
-        "receipts" => serde_json::from_slice::<Receipts>(bytes).is_ok(),
-        "catalog" => serde_json::from_slice::<Catalog>(bytes).is_ok(),
-        "quote" => serde_json::from_slice::<Quote>(bytes).is_ok(),
-        "error" => serde_json::from_slice::<ErrorBody>(bytes).is_ok(),
+        "receipt" => from_wire::<Receipt>(bytes).is_ok(),
+        "receipts" => from_wire::<Receipts>(bytes).is_ok(),
+        "catalog" => from_wire::<Catalog>(bytes).is_ok(),
+        "quote" => from_wire::<Quote>(bytes).is_ok(),
+        "error" => from_wire::<ErrorBody>(bytes).is_ok(),
         other => panic!("unknown decoder {other}"),
     }
 }
@@ -297,46 +303,35 @@ fn the_1_1_1_tarball_and_its_examples_are_frozen() {
         format!("{}  gannet-contract-1.1.1.tgz\n", hex(&tarball))
     );
 
+    // A file of 1.1.1, as its `fixtures` export embeds it.
     let index = untar(&tarball, "package/index.js");
-    let sums: String = index
-        .lines()
-        .skip_while(|line| *line != "  \"1.1.1\": {")
-        .find_map(|line| line.strip_prefix("    \"SHA256SUMS\": "))
-        .map(|text| serde_json::from_str(text.trim_end_matches(',')).unwrap())
-        .unwrap();
+    let file = |name: &str| -> String {
+        let key = format!("    {name:?}: ");
+        index
+            .lines()
+            .skip_while(|line| *line != "  \"1.1.1\": {")
+            .find_map(|line| line.strip_prefix(key.as_str()))
+            .map(|text| serde_json::from_str(text.trim_end_matches(',')).unwrap())
+            .unwrap()
+    };
     let current = committed();
     let mut kept = 0;
-    for line in sums.lines() {
+    for line in file("SHA256SUMS").lines() {
         let (sum, path) = line.split_once("  ").unwrap();
-        if path != "openapi.json" {
+        if !["openapi.json", "cases.json"].contains(&path) {
             assert_eq!(hex(&current[path]), sum, "{path} changed since 1.1.1");
             kept += 1;
         }
     }
-    assert_eq!(kept, 54);
+    assert_eq!(kept, 53);
+    // New examples add cases. Every case of 1.1.1 stays as it was.
+    let cases = json(&current["cases.json"]);
+    for case in json(file("cases.json").as_bytes()).as_array().unwrap() {
+        assert!(cases.as_array().unwrap().contains(case), "{case}");
+    }
 }
 
 /// The text of the file at `name` in a gzipped ustar archive.
-fn untar(tgz: &[u8], name: &str) -> String {
-    let mut tar = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(tgz), &mut tar).unwrap();
-    let mut at = 0;
-    while tar[at] != 0 {
-        let header = &tar[at..at + 512];
-        let path = std::str::from_utf8(&header[..100])
-            .unwrap()
-            .trim_end_matches('\0');
-        let size =
-            usize::from_str_radix(std::str::from_utf8(&header[124..135]).unwrap(), 8).unwrap();
-        let body = &tar[at + 512..at + 512 + size];
-        if path == name {
-            return String::from_utf8(body.to_vec()).unwrap();
-        }
-        at += 512 + size.next_multiple_of(512);
-    }
-    panic!("{name} is not in the archive");
-}
-
 #[test]
 fn previous_instances_deserialize_and_validate_against_the_current_schemas() {
     let previous = previous();
@@ -379,7 +374,7 @@ fn current_instances_validate_against_the_previous_schemas() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 1 + 7 + 7);
+    assert_eq!(checked, 1 + 7 + 9);
 }
 
 #[test]
@@ -433,10 +428,10 @@ fn openapi_component_schemas_are_the_published_schemas() {
 }
 
 #[test]
-fn openapi_describes_three_reads_with_resolvable_refs() {
+fn openapi_describes_four_reads_with_resolvable_refs() {
     let openapi = json(&committed()["openapi.json"]);
     assert_eq!(openapi["openapi"], "3.1.1");
-    assert_eq!(openapi["info"]["version"], "1.1.2-rc.1");
+    assert_eq!(openapi["info"]["version"], "1.1.2-rc.2");
     assert!(openapi.get("security").is_none());
     let mut operations = Vec::new();
     for (path, item) in openapi["paths"].as_object().unwrap() {
@@ -458,9 +453,24 @@ fn openapi_describes_three_reads_with_resolvable_refs() {
         [
             "get /v1/catalog getCatalog",
             "get /v1/plans/{tier}/quote getQuote",
+            "get /v1/receipts listDotReceipts",
             "get /v1/receipts/{request} listReceipts",
         ]
     );
+    // Each key's parameter schema is the one for the URL `receipts_target` builds.
+    let param = |path: &str| {
+        let schema = &openapi["paths"][path]["get"]["parameters"][0]["schema"];
+        jsonschema::validator_for(
+            &json!({ "$defs": {}, "components": openapi["components"], "allOf": [schema] }),
+        )
+        .unwrap()
+    };
+    let (in_path, in_query) = (param("/v1/receipts/{request}"), param("/v1/receipts"));
+    for key in REQUEST_NAMES {
+        let query = receipts_target(&RequestKey::parse(key).unwrap()).starts_with("/v1/receipts?");
+        assert_eq!(in_query.is_valid(&json!(key)), query, "{key}");
+        assert_eq!(in_path.is_valid(&json!(key)), !query, "{key}");
+    }
     fn refs(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Object(fields) => {
@@ -647,7 +657,7 @@ fn rust_reads(
 struct Probe {
     label: String,
     decoder: String,
-    text: String,
+    bytes: Vec<u8>,
     /// `[method, ...args]`, or `null` for a lone receipt, which no endpoint returns.
     call: Value,
     error_path: Option<String>,
@@ -662,9 +672,10 @@ impl Probe {
         label: String,
         decoder: &str,
         original: &Value,
-        text: String,
+        bytes: impl Into<Vec<u8>>,
         error_path: Option<String>,
     ) -> Probe {
+        let bytes = bytes.into();
         let call = match decoder {
             "quote" => json!(["getQuote", original["tier"], original["seats"]]),
             "receipts" => json!(["listReceipts", original[0]["request"]]),
@@ -674,12 +685,12 @@ impl Probe {
         };
         let fetch_path = match &error_path {
             Some(path) => Some(path.clone()),
-            None => unanswered(&serde_json::from_str(&text).unwrap(), &call),
+            None => unanswered(&serde_json::from_slice(&bytes).unwrap(), &call),
         };
         Probe {
             label,
             decoder: decoder.to_owned(),
-            text,
+            bytes,
             call,
             error_path,
             fetch_path,
@@ -718,12 +729,19 @@ fn unanswered(value: &Value, call: &Value) -> Option<String> {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Runs each probe through the generated decoder and, when it has a call, the fetch client, and
 /// records each verdict or path that differs from Rust's.
 fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
     let input: Vec<Value> = probes
         .iter()
-        .map(|p| json!({ "decoder": p.decoder, "text": p.text, "call": p.call }))
+        .map(|p| match std::str::from_utf8(&p.bytes) {
+            Ok(text) => json!({ "decoder": p.decoder, "text": text, "call": p.call }),
+            Err(_) => json!({ "decoder": p.decoder, "hex": hex(&p.bytes), "call": p.call }),
+        })
         .collect();
     // A file, not a pipe: Node 24.22.3 segfaults in `readFileSync(0)` while a pipe still fills.
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -874,8 +892,8 @@ fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
             "{position} is not free text"
         );
     }
-    // 248 in the current instances, 105 in the 1.0.0 ones and 62 + 62 in their receipts as lists.
-    assert_eq!(amounts.len(), 477);
+    // 283 in the current instances, 105 in the 1.0.0 ones and 62 + 62 in their receipts as lists.
+    assert_eq!(amounts.len(), 512);
     check_client(&probes, &mut problems);
     assert_none(&problems, probes.len());
 }
@@ -1131,20 +1149,21 @@ fn the_generated_client_reads_every_token_as_serde_does() {
         }
     }
     // Over the current and 1.0.0 instances, with each receipt also as a one-item list.
-    assert_eq!(counts, [339, 1043, 1542]);
+    assert_eq!(counts, [349, 1115, 1638]);
     check_client(&probes, &mut problems);
     assert_none(&problems, probes.len());
 }
 
-/// Unknown members of every JSON type decode, with any nesting up to the 127 arrays and objects
-/// serde_json reads into a value. The client refuses an unknown member named twice, holding a lone
-/// surrogate or a number past the range of a double, or nested past that limit. serde ignores all
-/// four, except that a receipt buffers its unknown members for `#[serde(flatten)]` and so refuses
-/// the last three as well.
+/// Rust's `from_wire` and the client read every body alike, down to members the types ignore and
+/// the bytes under the text. An unknown member of any JSON type decodes, nested up to 127 arrays and
+/// objects in all. A member named twice, a lone surrogate, a number past the range of a double,
+/// deeper nesting, a byte order mark or bytes that are not UTF-8 fail anywhere in the body.
 #[test]
-fn unknown_members_decode_unless_named_twice_or_malformed() {
+fn rust_and_the_client_refuse_the_same_bodies_down_to_the_bytes() {
     let (mut probes, mut problems) = (Vec::new(), Vec::new());
     let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let every_type =
+        r#"{"a":"é😀\u0000","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true,"g":1e-400}"#;
     for (label, decoder, doc) in documents() {
         let (root, at) = if doc.is_array() {
             ("/0", "$[0].x")
@@ -1153,60 +1172,73 @@ fn unknown_members_decode_unless_named_twice_or_malformed() {
         };
         // The arrays and objects around `x`: the document, and a receipt in a list.
         let outer = 1 + root.len() / 2;
-        let buffered = decoder.starts_with("receipt");
         let mut extra = doc.clone();
         let object = extra.pointer_mut(root).unwrap().as_object_mut().unwrap();
         object.insert("x".into(), json!(MARK));
         let x = format!("{root}/x");
-        let every_type = r#"{"a":"é😀\u0000","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true}"#;
-        for (what, text, error_path, rust) in [
+        let raw = |text: &str| with_raw(&extra, &x, text).into_bytes();
+        // `x` holding a string of these bytes, which need not be UTF-8.
+        let string = |bytes: &[u8]| {
+            let text = with_raw(&extra, &x, "\"\u{2}\"").into_bytes();
+            let at = text.iter().position(|&b| b == 2).unwrap();
+            [&text[..at], bytes, &text[at + 1..]].concat()
+        };
+        let deepest = format!("{at}{}", "[0]".repeat(127 - outer));
+        let x_at = Some(at.to_owned());
+        let body = Some("$".to_owned());
+        for (what, bytes, error_path) in [
             (
                 "x twice",
-                with_member_twice(&extra, root, "x", &json!(1)),
-                Some(at.to_owned()),
-                true,
+                with_member_twice(&extra, root, "x", &json!(1)).into_bytes(),
+                x_at.clone(),
+            ),
+            ("x = \"\\ud800\"", raw(r#""\ud800""#), x_at.clone()),
+            ("x = -1e400", raw("-1e400"), x_at.clone()),
+            (
+                "x = 1.7976931348623159e308",
+                raw("1.7976931348623159e308"),
+                x_at.clone(),
             ),
             (
-                "x = \"\\ud800\"",
-                with_raw(&extra, &x, r#""\ud800""#),
-                Some(at.to_owned()),
-                !buffered,
+                "x = 1 and 400 zeros",
+                raw(&format!("1{}", "0".repeat(400))),
+                x_at.clone(),
             ),
             (
-                "x 128 deep",
-                with_raw(&extra, &x, &nested(128 - outer)),
-                Some(format!("{at}{}", "[0]".repeat(127 - outer))),
-                !buffered,
-            ),
-            (
-                "x = -1e400",
-                with_raw(&extra, &x, "-1e400"),
-                Some(at.to_owned()),
-                !buffered,
-            ),
-            (
-                "x 127 deep",
-                with_raw(&extra, &x, &nested(127 - outer)),
+                "x = 17976931348623158079e289",
+                raw("17976931348623158079e289"),
                 None,
-                true,
             ),
             (
-                "x of every type",
-                with_raw(&extra, &x, every_type),
+                "x = 1.7976931348623157e308",
+                raw("1.7976931348623157e308"),
                 None,
-                true,
+            ),
+            ("x 128 deep", raw(&nested(128 - outer)), Some(deepest)),
+            ("x 127 deep", raw(&nested(127 - outer)), None),
+            ("x of every type", raw(every_type), None),
+            ("x = raw é😀", string("é😀".as_bytes()), None),
+            ("x = byte ff", string(&[0xff]), body.clone()),
+            ("x = overlong /", string(&[0xc0, 0xaf]), body.clone()),
+            (
+                "x = encoded surrogate",
+                string(&[0xed, 0xa0, 0x80]),
+                body.clone(),
+            ),
+            ("x = cut é", string(&[0xc3]), body.clone()),
+            (
+                "byte order mark",
+                [&[0xef, 0xbb, 0xbf][..], &raw("1")].concat(),
+                body.clone(),
             ),
         ] {
-            assert_eq!(
-                rust_accepts(&decoder, text.as_bytes()),
-                rust,
-                "{label} {what}"
-            );
+            let reads = rust_accepts(&decoder, &bytes);
+            assert_eq!(reads, error_path.is_none(), "{label} {what}");
             probes.push(Probe::new(
                 format!("{label} {what}"),
                 &decoder,
                 &doc,
-                text,
+                bytes,
                 error_path,
             ));
         }

@@ -40,6 +40,7 @@ cargo run --locked --bin gannet-contract      # regenerate contract/v1 and packa
 scripts/mutants.sh                            # prove the indexes, schema, sums and client guards matter
 npm ci --prefix tests/node --ignore-scripts   # TypeScript 6.0.3 for the consumer type check
 node --test tests/node/client.test.js         # the client against current, previous and damaged fixtures
+cargo test --locked --test transport          # stored receipts through the packaged client over HTTP
 GANNET_EVIDENCE_DIR=/some/dir cargo test      # keep each test's SQLite files for inspection
 ```
 
@@ -54,13 +55,15 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
-| 1.1.2-rc.1, unpublished candidate | `gannet-contract-1.1.2-rc.1.tgz` | `5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2` | `sha512-yFkWEj9xsk8RCO1XSqypRqrCbuXezaXwWLL97H4/v3L+kbfpatjwNQkonRhM5/lYBkGcYyNb83G51U5iJt+C9Q==` |
+| 1.1.2-rc.2, unpublished candidate | `gannet-contract-1.1.2-rc.2.tgz` | `34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6` | `sha512-s6E44pVHLwc9G/+5IE13UgpAp2RnU08FBf18E6p0jlJQf30cgXSb+9IIA1nT8bPChiLUtDvadMuyk9Nv56hUQw==` |
+| 1.1.2-rc.1, superseded | `gannet-contract-1.1.2-rc.1.tgz` | `5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2` | `sha512-yFkWEj9xsk8RCO1XSqypRqrCbuXezaXwWLL97H4/v3L+kbfpatjwNQkonRhM5/lYBkGcYyNb83G51U5iJt+C9Q==` |
 | 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
 1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
-1.1.2-rc.1 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
-review releases its successor.
+1.1.2-rc.2 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
+review releases its successor. 1.1.2-rc.1 was never released: it refused the request keys `.` and
+`..` instead of fetching them.
 
 The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
 `parseReceipt`, `parseReceipts`, `parseCatalog`, `parseQuote`, `parseError`, `createClient`,
@@ -78,32 +81,41 @@ checked as money. Money stays the string that arrived, and every value is what `
 The decoders read any valid document of their shape.
 
 `createClient({ baseUrl, fetch })` has one method per operation and rejects with `ApiError` (status,
-code, message) or `ContractError`. It also checks that the body answers its own request: `getQuote`
-resolves only to the quote for that tier and seat count, and `listReceipts` only to at least one
-receipt, each for that request, in ascending `sequence`. A request key of `.` or `..` is refused
-before fetching, because a URL resolves those segments away.
+code, message) or `ContractError`. It reads each body as bytes and refuses any that are not UTF-8 or
+start with a byte order mark, which `response.text()` would replace or drop. It also checks that the
+body answers its own request: `getQuote` resolves only to the quote for that tier and seat count,
+and `listReceipts` only to at least one receipt, each for that request, in ascending `sequence`.
+
+`listReceipts` fetches `/v1/receipts/{request}` with the key percent-encoded once, so `%2e` travels as
+`%252e` and `a/b` as `a%2Fb`. A URL drops the path segments `.` and `..`, so for exactly those two
+keys it fetches `/v1/receipts?request=.` and `?request=..`. `receipts_target` in `src/api.rs` builds
+these URLs and `receipts_request` reads one back to its key, refusing a duplicate or extra parameter,
+a second path segment and `.` or `..` in the path. `contract/v1/requests.json` lists the URL for keys
+that are easy to get wrong. `cargo test --test transport` stores distinct histories for those keys in
+two accounts, reopens SQLite, serves it on 127.0.0.1 and reads every history back through the
+packaged client and Node's `fetch`, byte for byte.
 
 ### What the decoders refuse beyond `JSON.parse`
 
-`tests/contract.rs` checks the first two groups at every integer, string and member of every
-committed instance, and the third at each instance's top level, in Rust and the generated client.
+Rust reads a body as the client does with `api::from_wire`: serde's typed reading after a pass over
+the whole body. `tests/contract.rs` checks both readers at every integer, string and member of every
+committed instance, and malformed bytes and unknown members at each instance's top level.
 
 - Schema requirements. An integer field holds an integer of at most 2^53 - 1 in magnitude.
   `5.0000000000000001`, `4.99999999999999999` and `1e-400` are not integers, but a double rounds
   them to 5, 5 and 0, so the client checks each number as written, not the double. An optional
-  member, `plans` or `burst` in a catalog, is absent or a value, never `null`. Rust read `null` as
-  absent until 1.1.2-rc.1.
-- Compatibility choices that follow serde where JSON Schema is looser. An integer field takes plain
-  digits only, so not `5.0`, `5e0` or `-0`, which JSON Schema counts as integers. No object names a
-  member twice, no text holds a lone surrogate, no number exceeds the range of a double, and no
-  document nests more than 127 arrays and objects, the limit of `serde_json::Value`.
-- Residual differences. Rust skips an unknown member without reading it, except in a receipt, which
-  buffers unknown members for `#[serde(flatten)]`. So a quote, catalog or error body whose unknown
-  member holds a lone surrogate, `1e400` or 128 levels of nesting reads in Rust and fails in the
-  client, while a receipt fails in both. An unknown member named twice reads in Rust and fails in
-  the client for every type. Unknown numbers become the nearest double, as with `JSON.parse`.
-  `fetch`'s `response.text()` drops a leading byte order mark and replaces invalid UTF-8 with U+FFFD
-  before the client sees the text. Rust refuses both.
+  member, `plans` or `burst` in a catalog, is absent or a value, never `null`. Rust 1.1.1 read
+  `null` as absent.
+- Compatibility choices, stricter than JSON Schema, that both readers enforce anywhere in the body,
+  members no type knows included. An integer field takes plain digits only, so not `5.0`, `5e0` or
+  `-0`, which JSON Schema counts as integers. The body is UTF-8 with no byte order mark. No object
+  names a member twice, no text holds a lone surrogate, no number exceeds the range of a double,
+  and no document nests more than 127 arrays and objects, the limit of `serde_json::Value`.
+- Residual differences. A decoder called directly takes text, so it cannot see bytes that
+  `response.text()` already replaced or dropped. Decode with `new TextDecoder('utf-8', { fatal: true,
+  ignoreBOM: true })` first, or use the fetch client. The client keeps an unknown number as the
+  nearest double, as `JSON.parse` does. Plain `serde_json::from_slice` still skips unknown members
+  unread, so Rust code reading a response must use `from_wire`.
 
 ### Vendor and pin it in the website
 

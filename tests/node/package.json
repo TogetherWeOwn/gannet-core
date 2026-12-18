@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "devDependencies": {
-    "@gannet/contract": "file:../../target/package/gannet-contract-1.1.2-rc.1.tgz",
+    "@gannet/contract": "file:../../target/package/gannet-contract-1.1.2-rc.2.tgz",
     "typescript": "6.0.3"
   }
 }
