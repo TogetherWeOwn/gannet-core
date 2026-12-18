@@ -8,7 +8,7 @@ use gannet_eligibility::book::{Decision, LiveAuthority, SalesBook, Snapshot};
 use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::launch::LaunchCheck;
 use gannet_eligibility::reason::Reason;
-use gannet_eligibility::supply::{RouteCheck, Supply};
+use gannet_eligibility::supply::{PoolId, RouteCheck, Supply, UpstreamId};
 use gannet_eligibility::tier::{Feature, Tier};
 
 const LIVE: Basis = Basis::Measured;
@@ -194,4 +194,32 @@ fn authorization_commit_records_only_authorized_sales() {
         authorized.contracts()[&buyer.contract],
         contract(Tier::Usd20, 1)
     );
+}
+
+#[test]
+fn authorization_blank_upstream_ids_never_count_as_independent_groups() {
+    let decide = |a: &str, b: &str| {
+        let mut pools = two_group_pools(ai(100, 10_000_000, 50), LIVE);
+        pools[0].upstream = Some(UpstreamId::new(a));
+        pools[1].upstream = Some(UpstreamId::new(b));
+        let mut world = two_route_world(LIVE);
+        world.supply = Supply::new(pools).unwrap();
+        SalesBook::default().preview(
+            &sale("syn-buyer-1", Tier::Usd20, 1),
+            &world,
+            Some(&authority(&[Tier::Usd20])),
+        )
+    };
+    assert_eq!(decide("syn-up-x", "syn-up-y"), Decision::Authorized);
+
+    let decision = decide("", " ");
+    let reasons = held_reasons(&decision);
+    for pool in ["syn-pool-a", "syn-pool-b"] {
+        assert!(
+            reasons.contains(&Reason::PoolUpstreamUnknown {
+                pool: PoolId::new(pool)
+            }),
+            "{decision}"
+        );
+    }
 }
