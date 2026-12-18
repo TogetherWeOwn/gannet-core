@@ -3,7 +3,7 @@
 
 use gannet_core::access::{AccessError, AccountKind, KeyId, Role, Scope, UserId};
 use gannet_core::int::SafeUint;
-use gannet_core::receipt::{AccountId, RequestKey};
+use gannet_core::receipt::{AccountId, Receipt, RequestKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use worker::{Response, SqlStorage};
@@ -100,7 +100,7 @@ pub fn receipts(
     if !access::may_read(sql, reader, request)? {
         return Err(LedgerError::UnknownRequest.into());
     }
-    let history = ledger.receipts(request)?;
+    let history = ledger.receipts_with(request, decode_receipt)?;
     if history.is_empty() {
         return Err(LedgerError::UnknownRequest.into());
     }
@@ -111,6 +111,10 @@ pub fn receipts(
         return Err(LedgerError::Invariant.into());
     }
     Ok(reply(200, &history)?)
+}
+
+fn decode_receipt(json: &str) -> Result<Receipt, LedgerError> {
+    serde_json::from_str(json).map_err(|_| LedgerError::Invariant)
 }
 
 #[derive(Serialize)]
@@ -200,3 +204,6 @@ fn dashboard(
         }),
     )?)
 }
+
+#[cfg(test)]
+mod tests;
