@@ -20,6 +20,7 @@ macro_rules! id {
     };
 }
 
+pub mod cash;
 pub mod evidence;
 pub mod money;
 pub mod quantity;
