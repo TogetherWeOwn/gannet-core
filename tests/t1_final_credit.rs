@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use common::*;
 use gannet_core::catalog::Usage;
-use gannet_core::ledger::{LedgerError, OpenError};
-use gannet_core::receipt::{Balance, DenyReason, ReleaseReason, RequestKey, Status};
+use gannet_core::ledger::{Correction, LedgerError, OpenError};
+use gannet_core::receipt::{
+    Balance, CorrectionReason, DenyReason, PendingReason, ReleaseReason, RequestKey, Status,
+};
 
 const FINAL_USAGE: Usage = Usage::Tokens {
     input: 8,
@@ -171,6 +173,13 @@ fn reused_keys_with_different_payloads_conflict_without_writing() {
     ledger
         .settle(&req("req-1"), &evt("done-1"), &FINAL_USAGE)
         .unwrap();
+    let denied = ledger
+        .hold(&req("req-2"), &model_hold("5.000000000000"))
+        .unwrap();
+    assert!(matches!(denied.status, Status::Denied { .. }));
+    ledger
+        .hold(&req("req-3"), &model_hold("0.001000000000"))
+        .unwrap();
     drop(ledger);
     let before = t.dump("acct_a");
 
@@ -190,8 +199,84 @@ fn reused_keys_with_different_payloads_conflict_without_writing() {
         matches!(other_settle, Err(LedgerError::Conflict)),
         "{other_settle:?}"
     );
+
+    let done = evt("done-1");
+    let refund = Correction {
+        refund: usd(CENT),
+        reason: CorrectionReason::BillingError,
+    };
+    let reused = [
+        ledger.settle(&req("req-2"), &done, &FINAL_USAGE),
+        ledger.release(&req("req-2"), &done, ReleaseReason::NotDispatched),
+        ledger.mark_pending(&req("req-2"), &done, PendingReason::UsageUnknown),
+        ledger.correct(&req("req-2"), &done, &refund),
+        ledger.settle(&req("req-3"), &done, &FINAL_USAGE),
+    ];
+    for answer in reused {
+        assert!(matches!(answer, Err(LedgerError::Conflict)), "{answer:?}");
+    }
     drop(ledger);
     assert_eq!(t.dump("acct_a"), before);
+}
+
+#[test]
+fn a_pending_report_racing_its_settlement_keeps_its_answer() {
+    let mut pending_first = 0;
+    for round in 0..24 {
+        let t = TestStore::new(&format!("pending_race_{round}"));
+        let mut ledger = t.open("acct_a");
+        ledger.credit(&evt("grant"), &monthly(CENT)).unwrap();
+        ledger.hold(&req("req-1"), &model_hold(CENT)).unwrap();
+        drop(ledger);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let open = |dir: std::path::PathBuf, barrier: Arc<Barrier>| {
+            barrier.wait();
+            at(&dir, Duration::from_secs(5))
+                .open(&acct("acct_a"))
+                .unwrap()
+        };
+        let (dir, gate) = (t.dir().to_path_buf(), barrier.clone());
+        let reporter = std::thread::spawn(move || {
+            open(dir, gate)
+                .mark_pending(&req("req-1"), &evt("lost-1"), PendingReason::UsageUnknown)
+                .unwrap()
+        });
+        let (dir, gate) = (t.dir().to_path_buf(), barrier);
+        let settler = std::thread::spawn(move || {
+            open(dir, gate)
+                .settle(&req("req-1"), &evt("done-1"), &FINAL_USAGE)
+                .unwrap()
+        });
+        let (reported, settled) = (reporter.join().unwrap(), settler.join().unwrap());
+        if matches!(reported.status, Status::Pending { .. }) {
+            pending_first += 1;
+        } else {
+            assert_eq!(json(&reported), json(&settled), "round {round}");
+        }
+
+        let mut ledger = t.open("acct_a");
+        let replayed = ledger
+            .mark_pending(&req("req-1"), &evt("lost-1"), PendingReason::UsageUnknown)
+            .unwrap();
+        assert_eq!(json(&replayed), json(&reported), "round {round}");
+        let resettled = ledger
+            .settle(&req("req-1"), &evt("done-1"), &FINAL_USAGE)
+            .unwrap();
+        assert_eq!(json(&resettled), json(&settled), "round {round}");
+        assert_eq!(ledger.balance().unwrap(), balance(ZERO, ZERO, ZERO, ZERO));
+        drop(ledger);
+        assert_eq!(count_kind(&t, "acct_a", "settle"), 1, "round {round}");
+        assert_eq!(
+            count_kind(&t, "acct_a", "pending"),
+            usize::from(matches!(reported.status, Status::Pending { .. })),
+            "round {round}"
+        );
+    }
+    assert!(
+        pending_first > 0,
+        "no round recorded the pending report first"
+    );
 }
 
 #[test]
