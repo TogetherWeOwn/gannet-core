@@ -182,7 +182,7 @@ fn other_value(claim: &Claim) -> Option<Claim> {
             models.insert(ModelId::parse(MODEL_B).unwrap());
         }
         Claim::Route { pool, .. } => *pool = PoolId::parse("syn-pool-other").unwrap(),
-        Claim::RouteCost { service, .. } => *service = model(MODEL_B),
+        Claim::RouteCost { cost_bp, .. } => *cost_bp -= 1,
         Claim::PoolRoutes { routes, .. } => {
             routes.pop_last();
         }
@@ -197,6 +197,30 @@ fn other_value(claim: &Claim) -> Option<Claim> {
     Some(other)
 }
 
+/// Held with `claim` contradicted. A record that moves a route contradicts every consulted claim
+/// that places that route: its checks, its cost and its pool's route list.
+#[track_caller]
+fn assert_contradicted(decision: &Decision, claim: &Claim, consulted: &[Record]) {
+    let moved = match claim {
+        Claim::Route { route, .. } => Some(route),
+        _ => None,
+    };
+    let places_moved = |c: &Claim| match (c, moved) {
+        (Claim::Route { route, .. } | Claim::RouteCost { route, .. }, Some(moved)) => {
+            route == moved
+        }
+        (Claim::PoolRoutes { routes, .. }, Some(moved)) => routes.contains_key(moved),
+        (c, _) => c == claim,
+    };
+    let mut expected: Vec<Reason> = consulted
+        .iter()
+        .filter(|r| places_moved(&r.claim))
+        .map(|r| record_reason(&r.claim, RecordProblem::Contradicted))
+        .collect();
+    expected.sort();
+    assert_eq!(held_reasons(decision), expected, "{claim}");
+}
+
 #[test]
 fn authorization_a_trusted_record_of_different_values_contradicts_the_claim() {
     let world = two_route_world(LIVE);
@@ -209,17 +233,16 @@ fn authorization_a_trusted_record_of_different_values_contradicts_the_claim() {
         let mut instead = records.clone();
         instead[i].claim = other.clone();
         let decision = preview_with(instead.clone(), &usd100(), &world);
-        assert_record_problem(&decision, &record.claim, RecordProblem::Contradicted);
+        assert_contradicted(&decision, &record.claim, &records);
 
         let mut alongside = records.clone();
         alongside.push(instead[i].clone());
         let decision = preview_with(alongside, &usd100(), &world);
-        assert_record_problem(&decision, &record.claim, RecordProblem::Contradicted);
+        assert_contradicted(&decision, &record.claim, &records);
 
         for silent in [
             |r: &mut Record| r.source = SourceId::parse("syn-source-research").unwrap(),
             |r: &mut Record| r.valid_until = NOW,
-            |r: &mut Record| r.verdict = Verdict::Refutes,
         ] {
             let mut unheard = instead.clone();
             silent(&mut unheard[i]);
@@ -231,6 +254,18 @@ fn authorization_a_trusted_record_of_different_values_contradicts_the_claim() {
                 preview_with(unheard, &usd100(), &world),
                 Decision::Authorized
             );
+        }
+
+        // Refuting another value says nothing of this one, unless it puts the route elsewhere.
+        let moves_the_route = matches!(record.claim, Claim::Route { .. });
+        let mut refuting = instead.clone();
+        refuting[i].verdict = Verdict::Refutes;
+        refuting.push(records[i].clone());
+        let decision = preview_with(refuting, &usd100(), &world);
+        if moves_the_route {
+            assert_contradicted(&decision, &record.claim, &records);
+        } else {
+            assert_eq!(decision, Decision::Authorized, "{}", record.claim);
         }
         checked.insert(std::mem::discriminant(&record.claim));
     }

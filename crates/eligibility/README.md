@@ -11,10 +11,11 @@
 The caller proposes the supply, and the registry decides it. Each route check and cost names the route's pool and service, so a record for a route never vouches for it in another pool or for another model. Each counted pool's claim lists every route the caller gives it. Records speak for the world, so trusted, current records hold the sale whatever their decision or basis when they:
 
 - refute a consulted claim,
-- support another value for its subject, such as a second upstream or a longer route list, or
+- support another value for its subject, such as a second upstream or a longer route list,
+- place a route that a counted pool lists in any other pool or service, under either verdict. Route ids are unique across pools, so this holds whatever pool the record names, even one the caller leaves out or presents with no capacity, or
 - refute a check on any route they place in a counted pool for that service, or any route's `upstream` check there, even a route the caller left out.
 
-Records about pools the sale does not count, models it does not sell, or other subjects do not affect it.
+Records about other route ids in pools the sale does not count or for models it does not sell, and untrusted or expired records, do not affect it.
 
 `Registry` has no public constructor. Until M9 supplies a verified record source, code outside this crate's own unit tests can reach at most `QUALIFIED`. Every sale stays held.
 
@@ -63,13 +64,13 @@ cargo test --offline --locked
 | `EVIDENCE_NOT_LIVE_GRADE` | Withheld. The weakest consulted basis is synthetic, simulation or research. |
 | `LIVE_AUTHORITY_ABSENT` | Withheld. No `Authority` was given. |
 | `RECORD_ABSENT` | Withheld. No record exists for the named claim. `RECORD_ABSENT tier=usd250` means the decision does not open that tier. |
-| `RECORD_WRONG_VALUE` | Withheld. The only records for the claim's subject carry other values and are untrusted, expired or refuting. |
+| `RECORD_WRONG_VALUE` | Withheld. The only records for the claim's subject carry other values and are untrusted or expired, or refute a value that keeps the route where the claim puts it. |
 | `RECORD_UNVERIFIABLE` | Withheld. The only matching record comes from an untrusted source. |
 | `RECORD_EXPIRED` | Withheld. The matching record is outside its validity window. |
 | `RECORD_REFUTED` | Held. A trusted, current record refutes the claim, or a check on a route in a counted pool, whatever else supports it. |
 | `RECORD_NOT_LIVE_GRADE` | Withheld. The matching record is synthetic, simulation or research. |
 | `RECORD_WRONG_DECISION` | Withheld. The matching record belongs to another decision. |
-| `RECORD_CONTRADICTED` | Held. A trusted, current record supports other values for the claim's subject, for example another upstream, pool, service or route list. |
+| `RECORD_CONTRADICTED` | Held. A trusted, current record supports other values for the claim's subject, such as another upstream or route list, or places one of the claim's routes in another pool or service under either verdict. |
 
 Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL`.
 

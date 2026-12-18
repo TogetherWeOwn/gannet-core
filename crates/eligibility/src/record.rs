@@ -53,6 +53,31 @@ pub enum Claim {
     Projection(Projection),
 }
 
+impl Claim {
+    /// The pool and service the claim puts each route it names in.
+    fn placements(&self) -> Vec<(&RouteId, (&PoolId, &Service))> {
+        match self {
+            Claim::Route {
+                pool,
+                route,
+                service,
+                ..
+            }
+            | Claim::RouteCost {
+                pool,
+                route,
+                service,
+                ..
+            } => vec![(route, (pool, service))],
+            Claim::PoolRoutes { pool, routes } => routes
+                .iter()
+                .map(|(route, service)| (route, (pool, service)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// The subject of the claim, without its values.
 impl fmt::Display for Claim {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -150,12 +175,13 @@ impl Registry {
     }
 
     /// A claim passes when a trusted, current, live-grade record for `decision` supports its
-    /// exact values, and no trusted, current record refutes them or supports other values for the
-    /// same subject. Records speak for the world, so those two count whatever their decision or basis.
+    /// exact values, and no trusted, current record refutes them, supports other values for the
+    /// same subject or places one of its routes elsewhere. Records speak for the world, so those
+    /// count whatever their decision or basis.
     pub(crate) fn check(&self, claim: &Claim, decision: &DecisionId) -> Result<(), RecordProblem> {
         let subject = claim.to_string();
         let mut supported = false;
-        let mut against = None;
+        let mut against = self.misplaces(claim).then_some(RecordProblem::Contradicted);
         let mut closest = RecordProblem::Absent;
         for record in self
             .records
@@ -189,6 +215,22 @@ impl Registry {
             .filter(move |claim| {
                 matches!(claim, Claim::Route { pool: p, service: s, check, .. }
                     if p == pool && (s == service || *check == RouteCheck::Upstream))
+            })
+    }
+
+    /// Whether a trusted, current record of either verdict puts a route the claim places in
+    /// another pool or service. Route ids are unique across pools, so such a record contradicts
+    /// the claim whatever pool it names, counted or not.
+    fn misplaces(&self, claim: &Claim) -> bool {
+        let placed = claim.placements();
+        self.records
+            .iter()
+            .filter(|r| self.speaks(r))
+            .flat_map(|r| r.claim.placements())
+            .any(|(route, at)| {
+                placed
+                    .iter()
+                    .any(|&(ours, here)| route == ours && at != here)
             })
     }
 
