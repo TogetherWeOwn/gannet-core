@@ -19,4 +19,4 @@ body:
     id: evidence
     attributes:
       label: Evidence of done
-      description: Optional. The check that would show this outcome is met.
+      description: Optional. The check that shows this outcome is met.
