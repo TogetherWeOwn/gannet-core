@@ -7,7 +7,28 @@ step() {
   "$@"
 }
 
+# Rebuild the package tarball from the committed sources and prove it is the committed one.
+pack() {
+  local out=target/package tarball=gannet-contract-1.1.0.tgz
+  rm -rf "$out"
+  cargo run --locked --quiet --bin gannet-contract -- pack "$out"
+  (cd "$out" && sha256sum -c "../../packages/$tarball.sha256")
+  mkdir "$out/unpacked"
+  tar -xzf "$out/$tarball" -C "$out/unpacked"
+  diff -r packages/contract "$out/unpacked/package"
+  local sum integrity
+  sum=$(cut -d' ' -f1 "packages/$tarball.sha256")
+  integrity="sha512-$(openssl dgst -sha512 -binary "$out/$tarball" | base64 -w0)"
+  grep -qF "| \`$sum\` | \`$integrity\` |" README.md ||
+    { echo "README.md must list SHA-256 $sum and integrity $integrity" >&2; return 1; }
+  tar -tvzf "$out/$tarball"
+}
+
 step cargo fmt --all --check
 step cargo clippy --locked --all-targets -- -D warnings
 step cargo test --locked
+step npm ci --prefix tests/node --ignore-scripts --no-audit --no-fund
+step node --test tests/node/client.test.js
+step tests/node/node_modules/.bin/tsc -p tests/node
+step pack
 step scripts/mutants.sh

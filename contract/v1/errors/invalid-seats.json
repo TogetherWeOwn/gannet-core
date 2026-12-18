@@ -1,0 +1,4 @@
+{
+  "code": "invalid_seats",
+  "message": "seats must be between 1 and 2^53 - 1"
+}

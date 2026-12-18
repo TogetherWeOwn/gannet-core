@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Quote",
+  "description": "`seats` seats of one tier. Price, credit and saved slots are per seat. Below $2,000 every\nother limit is floor(single seat * (1 + 0.20 * (seats - 1))), capped at the next tier's\nsingle seat. On $2,000 every limit is per seat.",
+  "type": "object",
+  "properties": {
+    "contract": {
+      "$ref": "#/$defs/QuoteContract"
+    },
+    "limits": {
+      "$ref": "#/$defs/Limits"
+    },
+    "monthly_credit": {
+      "$ref": "#/$defs/Amount"
+    },
+    "price": {
+      "$ref": "#/$defs/Amount"
+    },
+    "price_version": {
+      "type": "string"
+    },
+    "seats": {
+      "$ref": "#/$defs/Seats"
+    },
+    "tier": {
+      "$ref": "#/$defs/TierId"
+    }
+  },
+  "required": [
+    "contract",
+    "price_version",
+    "tier",
+    "seats",
+    "price",
+    "monthly_credit",
+    "limits"
+  ],
+  "$defs": {
+    "Amount": {
+      "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807. A string, never a JSON number.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]{12}$"
+    },
+    "Limits": {
+      "description": "Rate and concurrency limits. `computers` counts running machines.",
+      "type": "object",
+      "properties": {
+        "calls_per_minute": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "computers": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "saved_slots": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "starts": {
+          "$ref": "#/$defs/Starts"
+        },
+        "streams": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "tokens_per_minute": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "calls_per_minute",
+        "tokens_per_minute",
+        "streams",
+        "computers",
+        "saved_slots",
+        "starts"
+      ]
+    },
+    "QuoteContract": {
+      "type": "string",
+      "enum": [
+        "gannet.quote.v1"
+      ]
+    },
+    "Seats": {
+      "type": "integer",
+      "format": "uint64",
+      "maximum": 9007199254740991,
+      "minimum": 1
+    },
+    "Starts": {
+      "description": "Machine starts allowed in each rolling window.",
+      "type": "object",
+      "properties": {
+        "per_day": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "per_hour": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        },
+        "per_minute": {
+          "type": "integer",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "per_minute",
+        "per_hour",
+        "per_day"
+      ]
+    },
+    "TierId": {
+      "type": "string",
+      "enum": [
+        "usd20",
+        "usd100",
+        "usd250",
+        "usd500",
+        "usd1000",
+        "usd2000"
+      ]
+    }
+  }
+}

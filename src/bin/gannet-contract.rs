@@ -1,24 +1,39 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use gannet_core::contract::{generate, read_tree};
+use gannet_core::client::{TARBALL, tarball};
+use gannet_core::contract::{CONTRACT_DIR, PACKAGE_DIR, generate, package_tree, read_tree, repo};
 
+/// `gannet-contract` rewrites the generated contract and package in the repository.
+/// `gannet-contract pack <dir>` writes the package tarball into `<dir>`.
 fn main() -> std::io::Result<()> {
-    let dir = std::env::args_os()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("contract/v1"));
     let files = generate();
-    for stale in read_tree(&dir)?
-        .keys()
-        .filter(|p| !files.iter().any(|(f, _)| f == *p))
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, dir] = args.as_slice()
+        && command == "pack"
     {
-        std::fs::remove_file(dir.join(stale))?;
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)?;
+        let target = dir.join(TARBALL);
+        std::fs::write(&target, tarball(&package_tree(&files)))?;
+        println!("wrote {}", target.display());
+        return Ok(());
+    }
+    assert!(args.is_empty(), "usage: gannet-contract [pack <dir>]");
+
+    for dir in [CONTRACT_DIR, PACKAGE_DIR] {
+        for stale in read_tree(&repo().join(dir))?
+            .keys()
+            .map(|p| format!("{dir}/{p}"))
+            .filter(|p| !files.contains_key(p))
+        {
+            std::fs::remove_file(repo().join(stale))?;
+        }
     }
     for (path, bytes) in &files {
-        let target = dir.join(path);
-        std::fs::create_dir_all(target.parent().expect("files live under the contract dir"))?;
+        let target = repo().join(path);
+        std::fs::create_dir_all(target.parent().expect("files live under the repository"))?;
         std::fs::write(target, bytes)?;
     }
-    println!("wrote {} files to {}", files.len(), dir.display());
+    println!("wrote {} files", files.len());
     Ok(())
 }

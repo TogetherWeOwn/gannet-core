@@ -7,8 +7,9 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 survivors=0
 
+# mutate <name> <file> <from> <to> [cargo|node]: the mutant must fail that runner's tests.
 mutate() {
-  local name=$1 file=$2 from=$3 to=$4
+  local name=$1 file=$2 from=$3 to=$4 runner=${5:-cargo}
   local copy="$work/$name" log="$work/$name.log"
   mkdir -p "$copy"
   (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 cp --parents -t "$copy")
@@ -25,13 +26,17 @@ mutate() {
   printf '%s' "${text/"$from"/"$to"}" >"$copy/$file"
 
   echo "== mutant $name: $file"
-  if (cd "$copy" && cargo test --locked --no-fail-fast) >"$log" 2>&1; then
+  local run=(cargo test --locked --no-fail-fast) failed='^test result: FAILED'
+  if [[ $runner == node ]]; then
+    run=(node --test --test-reporter=tap tests/node/client.test.js) failed='^not ok '
+  fi
+  if (cd "$copy" && "${run[@]}") >"$log" 2>&1; then
     echo "SURVIVED: $name"
     survivors=$((survivors + 1))
-  elif grep -q '^test result: FAILED' "$log"; then
+  elif grep -q "$failed" "$log"; then
     echo "killed by:"
-    grep -E '^test .* \.\.\. FAILED$' "$log" | sed 's/^/  /'
-    grep -A1 -E '^thread .* panicked at' "$log" | grep -v '^--$' | sed 's/^/  /'
+    grep -E '^test .* \.\.\. FAILED$|^not ok ' "$log" | sed 's/^/  /'
+    grep -A1 -E '^thread .* panicked at' "$log" | grep -v '^--$' | sed 's/^/  /' || true
   else
     tail -n 30 "$log" >&2
     echo "mutant $name failed without a failing test (does it compile?)" >&2
@@ -49,6 +54,10 @@ mutate lossy-balance src/ledger.rs \
   'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
+mutate client-integer-guard packages/contract/index.js \
+  'integer: Number.isSafeInteger,' "integer: (v) => typeof v === 'number'," node
+mutate client-money-string packages/contract/index.js \
+  "string: (v) => typeof v === 'string'," "string: (v) => ['string', 'number'].includes(typeof v)," node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

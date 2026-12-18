@@ -1,0 +1,54 @@
+/** The OpenAPI 3.1 document every decoder checks against. */
+export declare const openapi: {
+  readonly openapi: string;
+  readonly info: { readonly title: string; readonly version: string };
+  readonly paths: Readonly<Record<string, unknown>>;
+  readonly components: { readonly schemas: Readonly<Record<string, unknown>> };
+};
+
+/** A response that does not match the contract. `path` is a JSONPath such as `$.lines[0].quantity`. */
+export declare class ContractError extends Error {
+  readonly name: 'ContractError';
+  readonly path: string;
+  readonly expected: string;
+  /** The HTTP status, when the damaged text came from `createClient`. */
+  status?: number;
+}
+
+/** A non-2xx response whose body matches `ErrorBody`. */
+export declare class ApiError extends Error {
+  readonly name: 'ApiError';
+  readonly status: number;
+  readonly code: string;
+  readonly body: ErrorBody;
+}
+
+/** Each decoder runs `JSON.parse` on the response text and throws `ContractError` on any damage. */
+export declare function parseReceipt(text: string): Receipt;
+export declare function parseReceipts(text: string): Receipts;
+export declare function parseCatalog(text: string): Catalog;
+export declare function parseQuote(text: string): Quote;
+export declare function parseError(text: string): ErrorBody;
+
+/** The part of `fetch` the client uses. The global `fetch` and SvelteKit's `fetch` both fit. */
+export type Fetch = (
+  url: string,
+  init: { readonly headers: Readonly<Record<string, string>> },
+) => Promise<{ readonly ok: boolean; readonly status: number; text(): Promise<string> }>;
+
+export type ClientOptions = {
+  /** For example `https://api.example.test`. A trailing slash is ignored. */
+  readonly baseUrl: string;
+  /** Defaults to `globalThis.fetch`. */
+  readonly fetch?: Fetch;
+};
+
+/** One method per OpenAPI operation. Each resolves to the decoded body or rejects with `ApiError` or `ContractError`. */
+export type Client = {
+  getCatalog(): Promise<Catalog>;
+  getQuote(tier: TierId, seats: number): Promise<Quote>;
+  listReceipts(request: RequestKey): Promise<Receipts>;
+};
+
+export declare function createClient(options: ClientOptions): Client;
+

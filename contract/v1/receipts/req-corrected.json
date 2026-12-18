@@ -1,0 +1,103 @@
+[
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_fixture",
+    "request": "req-corrected",
+    "event": "req-corrected",
+    "sequence": 11,
+    "recorded_at_ms": 1797573600000,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "model",
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    "status": "held",
+    "held": {
+      "monthly": "0.010000000000",
+      "wallet": "0.000000000000",
+      "total": "0.010000000000"
+    },
+    "balance": {
+      "monthly": "0.920000000000",
+      "wallet": "5.000000000000",
+      "held": "0.070000000000",
+      "spendable": "5.920000000000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_fixture",
+    "request": "req-corrected",
+    "event": "evt-corrected-settle",
+    "sequence": 12,
+    "recorded_at_ms": 1797573600000,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "model",
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    "status": "settled",
+    "lines": [
+      {
+        "meter": "input_tokens",
+        "quantity": 4000,
+        "unit_price": "0.095000000000",
+        "per": "million_tokens",
+        "amount": "0.000380000000"
+      },
+      {
+        "meter": "output_tokens",
+        "quantity": 1000,
+        "unit_price": "0.380000000000",
+        "per": "million_tokens",
+        "amount": "0.000380000000"
+      }
+    ],
+    "charged": {
+      "monthly": "0.000760000000",
+      "wallet": "0.000000000000",
+      "total": "0.000760000000"
+    },
+    "released": {
+      "monthly": "0.009240000000",
+      "wallet": "0.000000000000",
+      "total": "0.009240000000"
+    },
+    "balance": {
+      "monthly": "0.929240000000",
+      "wallet": "5.000000000000",
+      "held": "0.060000000000",
+      "spendable": "5.929240000000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_fixture",
+    "request": "req-corrected",
+    "event": "evt-corrected",
+    "sequence": 13,
+    "recorded_at_ms": 1797573600000,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "model",
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    "status": "corrected",
+    "reason": "billing_error",
+    "corrects": {
+      "event": "evt-corrected-settle",
+      "sequence": 12
+    },
+    "refunded": {
+      "monthly": "0.000760000000",
+      "wallet": "0.000000000000",
+      "total": "0.000760000000"
+    },
+    "balance": {
+      "monthly": "0.930000000000",
+      "wallet": "5.000000000000",
+      "held": "0.060000000000",
+      "spendable": "5.930000000000"
+    }
+  }
+]

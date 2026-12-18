@@ -1,0 +1,180 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+
+import {
+  ApiError,
+  ContractError,
+  createClient,
+  fixtures,
+  openapi,
+  parseCatalog,
+  parseError,
+  parseQuote,
+  parseReceipt,
+  parseReceipts,
+  version,
+} from '../../packages/contract/index.js';
+
+const current = fixtures['1.1.0'];
+const previous = fixtures['1.0.0'];
+const cases = JSON.parse(current['cases.json']);
+const decoders = {
+  receipt: parseReceipt,
+  receipts: parseReceipts,
+  catalog: parseCatalog,
+  quote: parseQuote,
+  error: parseError,
+};
+const decoderOf = new Map(cases.map((c) => [c.file, decoders[c.decoder]]));
+const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
+const RECEIPTS = ['held', 'settled', 'settled-split', 'released', 'denied', 'pending', 'corrected'];
+
+test('the package is version 1.1.0 and the previous contract is 1.0.0', () => {
+  assert.equal(version, '1.1.0');
+  assert.equal(openapi.info.version, '1.1.0');
+  assert.deepEqual(Object.keys(fixtures), ['1.1.0', '1.0.0']);
+});
+
+for (const [name, files] of [['1.1.0', current], ['1.0.0', previous]]) {
+  test(`${name}: every embedded file matches its SHA256SUMS`, () => {
+    const sums = files.SHA256SUMS.trim().split('\n').map((line) => line.split('  '));
+    assert.deepEqual(sums.map(([, path]) => path), Object.keys(files).filter((p) => p !== 'SHA256SUMS'));
+    for (const [sum, path] of sums) assert.equal(sha256(files[path]), sum, path);
+  });
+
+  test(`${name}: successful, denied, pending and corrected receipts and the catalog decode exactly`, () => {
+    const instances = Object.keys(files).filter((path) => decoderOf.has(path) && !path.startsWith('damaged/'));
+    for (const r of RECEIPTS) assert.ok(instances.includes(`fixtures/${r}.json`), r);
+    assert.ok(instances.includes('catalog.json'));
+    for (const path of instances) {
+      const decoded = decoderOf.get(path)(files[path]);
+      assert.deepEqual(decoded, JSON.parse(files[path]), path);
+    }
+    assert.equal(parseReceipt(files['fixtures/denied.json']).status, 'denied');
+    assert.equal(parseReceipt(files['fixtures/corrected.json']).corrects.event, 'evt-corrected-settle');
+  });
+}
+
+test('the 1.0.0 files are the frozen bytes', () => {
+  assert.equal(sha256(previous.SHA256SUMS), '9a1718fb7742c62edd00c2759f689a739a36a9c93bb1849e448467cdd1f9431c');
+  assert.equal(parseCatalog(previous['catalog.json']).plans, undefined);
+});
+
+test('quotes, receipt lists and error bodies decode', () => {
+  const quotes = cases.filter((c) => c.decoder === 'quote' && c.error_path === null);
+  assert.deepEqual(quotes.map((c) => c.file).sort(), [
+    'quotes/usd1000x1.json', 'quotes/usd100x1.json', 'quotes/usd100x6.json', 'quotes/usd2000x1.json',
+    'quotes/usd2000x3.json', 'quotes/usd20x1.json', 'quotes/usd20x20.json', 'quotes/usd20x5.json',
+    'quotes/usd250x1.json', 'quotes/usd500x1.json',
+  ]);
+  const five = parseQuote(current['quotes/usd20x5.json']);
+  assert.deepEqual(five.limits, {
+    calls_per_minute: 9, tokens_per_minute: 900000, streams: 3, computers: 1, saved_slots: 0,
+    starts: { per_minute: 1, per_hour: 5, per_day: 14 },
+  });
+  assert.equal(five.price, '100.000000000000');
+  const list = parseReceipts(current['receipts/req-settled.json']);
+  assert.deepEqual(list.map((r) => r.status), ['held', 'settled']);
+  assert.equal(parseError(current['errors/unknown-request.json']).code, 'unknown_request');
+});
+
+test('damaged responses are rejected with the JSONPath of the damage', () => {
+  const damaged = cases.filter((c) => c.error_path !== null);
+  assert.deepEqual(damaged.map((c) => c.file.slice('damaged/'.length, -'.json'.length)).sort(), [
+    'catalog-money-as-number', 'error-missing-code', 'fractional-quantity', 'malformed-json', 'missing-field',
+    'money-11-decimals', 'money-as-number', 'quote-unknown-tier', 'quote-unsafe-tokens', 'receipts-unsafe-sequence',
+    'truncated', 'unknown-status', 'unsafe-corrects-sequence', 'unsafe-quantity', 'unsafe-recorded-at',
+    'unsafe-sequence', 'wrong-contract',
+  ]);
+  for (const c of damaged) {
+    assert.throws(
+      () => decoders[c.decoder](current[c.file]),
+      (error) => error instanceof ContractError && error.path === c.error_path,
+      `${c.file} should fail at ${c.error_path}`,
+    );
+  }
+});
+
+test('JSON.parse already lost the unsafe sequence; the decoder refuses what is left', () => {
+  const text = current['damaged/unsafe-sequence.json'];
+  assert.match(text, /"sequence": 9007199254740993,/);
+  assert.equal(JSON.parse(text).sequence, 9007199254740992);
+  assert.throws(() => parseReceipt(text), { name: 'ContractError', path: '$.sequence' });
+});
+
+test('9007.199254740995 round-trips unchanged', () => {
+  const text = current['fixtures/held.json'].replace('"monthly": "0.990000000000"', '"monthly": "9007.199254740995"');
+  assert.notEqual(text, current['fixtures/held.json']);
+  const receipt = parseReceipt(text);
+  assert.equal(receipt.balance.monthly, '9007.199254740995');
+  assert.equal(JSON.stringify(receipt).includes('"9007.199254740995"'), true);
+  // As a count of picodollars the same value no longer fits a double.
+  assert.equal(Number('9007199254740995'), 9007199254740996);
+});
+
+function stub(responses) {
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ url, init });
+    const [status, body] = responses.shift();
+    return { ok: status >= 200 && status < 300, status, text: async () => body };
+  };
+  return { calls, client: createClient({ baseUrl: 'https://api.example.test/', fetch }) };
+}
+
+test('fetch client: 200 receipts', async () => {
+  const { calls, client } = stub([[200, current['receipts/req-settled.json']]]);
+  const receipts = await client.listReceipts('req-settled');
+  assert.deepEqual(receipts, JSON.parse(current['receipts/req-settled.json']));
+  assert.equal(calls[0].url, 'https://api.example.test/v1/receipts/req-settled');
+  assert.equal(calls[0].init.headers.accept, 'application/json');
+});
+
+test('fetch client: 200 denied', async () => {
+  const { client } = stub([[200, current['receipts/req-denied.json']]]);
+  const [denied, ...rest] = await client.listReceipts('req-denied');
+  assert.equal(rest.length, 0);
+  assert.equal(denied.status, 'denied');
+  assert.equal(denied.required, '100.000000000000');
+});
+
+test('fetch client: 404 error body', async () => {
+  const { client } = stub([[404, current['errors/unknown-request.json']]]);
+  await assert.rejects(client.listReceipts('req-missing'), (error) => {
+    assert.ok(error instanceof ApiError);
+    assert.equal(error.status, 404);
+    assert.equal(error.code, 'unknown_request');
+    assert.equal(error.body.message, 'unknown request');
+    return true;
+  });
+});
+
+test('fetch client: 500 damaged body', async () => {
+  const { client } = stub([[500, '<html>upstream failed</html>']]);
+  await assert.rejects(client.getCatalog(), { name: 'ContractError', path: '$', status: 500 });
+});
+
+test('fetch client: catalog, quote and argument checks', async () => {
+  const { calls, client } = stub([
+    [200, current['catalog.json']],
+    [200, current['quotes/usd20x5.json']],
+    [200, current['quotes/usd20x5.json'].replace('"seats": 5', '"seats": 9007199254740993')],
+    [200, current['receipts/req-held.json']],
+  ]);
+  assert.equal((await client.getCatalog()).plans.length, 6);
+  assert.equal((await client.getQuote('usd20', 5)).limits.calls_per_minute, 9);
+  await assert.rejects(client.getQuote('usd20', 5), { name: 'ContractError', path: '$.seats', status: 200 });
+  await client.listReceipts('req/held?#');
+  assert.deepEqual(calls.map((c) => c.url), [
+    'https://api.example.test/v1/catalog',
+    'https://api.example.test/v1/plans/usd20/quote?seats=5',
+    'https://api.example.test/v1/plans/usd20/quote?seats=5',
+    'https://api.example.test/v1/receipts/req%2Fheld%3F%23',
+  ]);
+  await assert.rejects(client.getQuote('usd30', 1), { name: 'ContractError', path: 'tier' });
+  await assert.rejects(client.getQuote('usd20', 0), { name: 'ContractError', path: 'seats' });
+  await assert.rejects(client.getQuote('usd20', 1.5), { name: 'ContractError', path: 'seats' });
+  await assert.rejects(client.listReceipts(''), { name: 'ContractError', path: 'request' });
+  assert.equal(calls.length, 4);
+});

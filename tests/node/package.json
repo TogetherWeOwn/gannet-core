@@ -1,0 +1,9 @@
+{
+  "name": "gannet-contract-consumer-check",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@gannet/contract": "file:../../packages/contract",
+    "typescript": "6.0.3"
+  }
+}

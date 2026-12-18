@@ -1,4 +1,6 @@
+pub mod api;
 pub mod catalog;
+pub mod client;
 pub mod contract;
 pub mod int;
 pub mod ledger;

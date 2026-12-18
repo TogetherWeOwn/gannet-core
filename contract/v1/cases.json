@@ -1,0 +1,222 @@
+[
+  {
+    "file": "catalog.json",
+    "decoder": "catalog",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/held.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/settled.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/settled-split.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/released.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/pending.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/denied.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "fixtures/corrected.json",
+    "decoder": "receipt",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-held.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-settled.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-split.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-released.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-pending.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-denied.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "receipts/req-corrected.json",
+    "decoder": "receipts",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd20x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd100x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd250x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd500x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd1000x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd2000x1.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd20x5.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd20x20.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd100x6.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "quotes/usd2000x3.json",
+    "decoder": "quote",
+    "error_path": null
+  },
+  {
+    "file": "errors/unknown-request.json",
+    "decoder": "error",
+    "error_path": null
+  },
+  {
+    "file": "errors/invalid-seats.json",
+    "decoder": "error",
+    "error_path": null
+  },
+  {
+    "file": "damaged/missing-field.json",
+    "decoder": "receipt",
+    "error_path": "$.balance"
+  },
+  {
+    "file": "damaged/unknown-status.json",
+    "decoder": "receipt",
+    "error_path": "$.status"
+  },
+  {
+    "file": "damaged/wrong-contract.json",
+    "decoder": "receipt",
+    "error_path": "$.contract"
+  },
+  {
+    "file": "damaged/money-as-number.json",
+    "decoder": "receipt",
+    "error_path": "$.held.total"
+  },
+  {
+    "file": "damaged/money-11-decimals.json",
+    "decoder": "receipt",
+    "error_path": "$.held.total"
+  },
+  {
+    "file": "damaged/unsafe-sequence.json",
+    "decoder": "receipt",
+    "error_path": "$.sequence"
+  },
+  {
+    "file": "damaged/unsafe-recorded-at.json",
+    "decoder": "receipt",
+    "error_path": "$.recorded_at_ms"
+  },
+  {
+    "file": "damaged/unsafe-quantity.json",
+    "decoder": "receipt",
+    "error_path": "$.lines[1].quantity"
+  },
+  {
+    "file": "damaged/fractional-quantity.json",
+    "decoder": "receipt",
+    "error_path": "$.lines[0].quantity"
+  },
+  {
+    "file": "damaged/unsafe-corrects-sequence.json",
+    "decoder": "receipt",
+    "error_path": "$.corrects.sequence"
+  },
+  {
+    "file": "damaged/malformed-json.json",
+    "decoder": "receipt",
+    "error_path": "$"
+  },
+  {
+    "file": "damaged/truncated.json",
+    "decoder": "receipt",
+    "error_path": "$"
+  },
+  {
+    "file": "damaged/receipts-unsafe-sequence.json",
+    "decoder": "receipts",
+    "error_path": "$[1].sequence"
+  },
+  {
+    "file": "damaged/catalog-money-as-number.json",
+    "decoder": "catalog",
+    "error_path": "$.plans[0].seat_price"
+  },
+  {
+    "file": "damaged/quote-unsafe-tokens.json",
+    "decoder": "quote",
+    "error_path": "$.limits.tokens_per_minute"
+  },
+  {
+    "file": "damaged/quote-unknown-tier.json",
+    "decoder": "quote",
+    "error_path": "$.tier"
+  },
+  {
+    "file": "damaged/error-missing-code.json",
+    "decoder": "error",
+    "error_path": "$.code"
+  }
+]

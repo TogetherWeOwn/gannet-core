@@ -1,0 +1,20 @@
+{
+  "contract": "gannet.quote.v1",
+  "price_version": "2026-12-18",
+  "tier": "usd20",
+  "seats": 5,
+  "price": "100.000000000000",
+  "monthly_credit": "100.000000000000",
+  "limits": {
+    "calls_per_minute": 9,
+    "tokens_per_minute": 900000,
+    "streams": 3,
+    "computers": 1,
+    "saved_slots": 0,
+    "starts": {
+      "per_minute": 1,
+      "per_hour": 5,
+      "per_day": 14
+    }
+  }
+}
