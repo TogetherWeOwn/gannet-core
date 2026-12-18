@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Breaks one rule at a time in a scratch copy of this crate and requires the test suite
+# to catch every break. Exits non-zero if a mutant survives, an anchor is not found
+# exactly once, or a mutant does not build.
+set -euo pipefail
+
+crate="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$work/target}"
+
+copy="$work/crate"
+mkdir -p "$copy"
+cp -R "$crate/Cargo.toml" "$crate/Cargo.lock" "$crate/src" "$crate/tests" "$copy/"
+cd "$copy"
+
+names=()
+files=()
+olds=()
+news=()
+mutant() {
+	names+=("$1")
+	files+=("$2")
+	olds+=("$3")
+	news+=("$4")
+}
+
+mutant "refuted evidence counts as verified" src/evidence.rs \
+	'Some(Evidence::Refuted) => Err(Gap::Refuted),' \
+	'Some(Evidence::Refuted) => Ok(Basis::Measured),'
+mutant "missing evidence counts as verified" src/evidence.rs \
+	'None => Err(Gap::Missing),' \
+	'None => Ok(Basis::Measured),'
+mutant "group loss ignored" src/supply.rs \
+	'if upstream != lost {' \
+	'if true {'
+mutant "shared quota counted per route" src/supply.rs \
+	'eligible.push((upstream, &pool.capacity));' \
+	'for _ in 0..eligible_routes { eligible.push((upstream, &pool.capacity)); }'
+mutant "reserve removed" src/lib.rs \
+	'pub const RESERVE_BP: u64 = 2_000;' \
+	'pub const RESERVE_BP: u64 = 0;'
+mutant "pending settlement counted as cash" src/cash.rs \
+	'.checked_add(position.eligible_supplier_balances)' \
+	'.checked_add(position.eligible_supplier_balances).and_then(|h| h.checked_add(position.pending_settlement))'
+mutant "expansion tiers need only the initial checks" src/launch.rs \
+	'Phase::Expansion => &LaunchCheck::ALL,' \
+	'Phase::Expansion => &LaunchCheck::INITIAL,'
+mutant "price shock removed" src/lib.rs \
+	'pub const PRICE_SHOCK_BP: u64 = 1_000;' \
+	'pub const PRICE_SHOCK_BP: u64 = 0;'
+mutant "non-live-grade basis can authorize" src/evidence.rs \
+	'matches!(self, Basis::SupplierWritten | Basis::Measured)' \
+	'true'
+mutant "overflow saturates instead of holding" src/money.rs \
+	'Usd::from_pico(self.0.checked_mul(factor)?).ok()' \
+	'Some(Usd(self.0.saturating_mul(factor).min(Usd::MAX.0)))'
+mutant "burst headroom ignores base" src/supply.rs \
+	'burst_headroom[resource] = worst[resource].saturating_sub(required[resource]);' \
+	'burst_headroom[resource] = worst[resource];'
+mutant "seat cap at next tier removed" src/tier.rs \
+	'pooled.min(next.single_seat()[r])' \
+	'pooled'
+mutant "cost screen admits one basis point over" src/supply.rs \
+	'Some(cost_bp) if cost_bp > MAX_COST_SHARE_BP =>' \
+	'Some(cost_bp) if cost_bp > MAX_COST_SHARE_BP + 1 =>'
+mutant "pool with unknown capacity counted" src/supply.rs \
+	'Some(upstream) if capacity_known && eligible_routes > 0 =>' \
+	'Some(upstream) if eligible_routes > 0 =>'
+mutant "only the first catalog model stressed" src/book.rs \
+	'.map(Service::Model)' \
+	'.take(1).map(Service::Model)'
+mutant "burst headroom kept while paused" src/book.rs \
+	'let burst_headroom = if gate.reasons.is_empty() {' \
+	'let burst_headroom = if true {'
+mutant "commit records a qualified sale" src/book.rs \
+	'if decision == Decision::Authorized {' \
+	'if !matches!(decision, Decision::Held { .. }) {'
+mutant "a decrease accepted as an increase" src/book.rs \
+	'new.tier >= old.tier && new.seats >= old.seats && new != old' \
+	'new != old'
+mutant "cash ignores the new credit" src/cash.rs \
+	'.checked_add(added_credit)' \
+	'.checked_add(Usd::ZERO)'
+mutant "projection may exclude the sold tier" src/book.rs \
+	'if !snapshot.projection.includes(sale.tier) {' \
+	'if false {'
+mutant "zero stressed net passes" src/projection.rs \
+	'if self.stressed_net > 0 {' \
+	'if self.stressed_net >= 0 {'
+
+replace() {
+	python3 - "$1" "$2" "$3" <<'PY'
+import pathlib
+import sys
+
+path, old, new = sys.argv[1:4]
+file = pathlib.Path(path)
+text = file.read_text()
+count = text.count(old)
+if count != 1:
+    sys.exit(f"anchor found {count} times in {path}: {old}")
+file.write_text(text.replace(old, new))
+PY
+}
+
+echo "baseline: cargo test --offline --quiet"
+if ! cargo test --offline --quiet >"$work/baseline.log" 2>&1; then
+	cat "$work/baseline.log"
+	echo "baseline fails; mutants prove nothing" >&2
+	exit 1
+fi
+
+failures=0
+printf '%-3s %-46s %-9s %s\n' "#" "mutant" "result" "caught by"
+for i in "${!names[@]}"; do
+	file="${files[$i]}"
+	detail=""
+	if ! replace "$file" "${olds[$i]}" "${news[$i]}" 2>"$work/anchor.log"; then
+		result="NO-ANCHOR"
+		detail="$(tail -n 1 "$work/anchor.log")"
+	elif ! cargo test --offline --quiet --no-run >"$work/build.log" 2>&1; then
+		result="NO-BUILD"
+		detail="$(grep -m 1 '^error' "$work/build.log" || true)"
+	elif cargo test --offline --quiet --no-fail-fast >"$work/run.log" 2>&1; then
+		result="SURVIVED"
+	else
+		detail="$(sed -n 's/^---- \(.*\) stdout ----$/\1/p' "$work/run.log" | sort -u | paste -sd ' ' -)"
+		result="CAUGHT"
+		if [ -z "$detail" ]; then
+			result="NO-TEST"
+			detail="the run failed without a failing test"
+		fi
+	fi
+	cp "$crate/$file" "$copy/$file"
+	[ "$result" = "CAUGHT" ] || failures=$((failures + 1))
+	printf '%-3s %-46s %-9s %s\n' "$((i + 1))" "${names[$i]}" "$result" "$detail"
+done
+
+echo "${#names[@]} mutants, $((${#names[@]} - failures)) caught, $failures not caught"
+[ "$failures" -eq 0 ]
