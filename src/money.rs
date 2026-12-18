@@ -44,6 +44,10 @@ impl Amount {
         Amount::from_pico(self.0.checked_add(other.0).ok_or(Overflow)?)
     }
 
+    pub fn checked_mul(self, n: u64) -> Result<Amount, Overflow> {
+        Amount::from_pico(self.0.checked_mul(n).ok_or(Overflow)?)
+    }
+
     pub fn checked_sub(self, other: Amount) -> Option<Amount> {
         self.0.checked_sub(other.0).map(Amount)
     }
