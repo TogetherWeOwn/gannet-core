@@ -139,7 +139,8 @@ impl Route {
 }
 
 /// One shared quota. Its capacity counts once however many routes reach it, and every
-/// pool behind the same upstream is lost together.
+/// pool behind the same upstream is lost together. A refuted check on any route to it
+/// excludes it for that service, because contradictory evidence about one quota fails closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool {
     pub id: PoolId,
@@ -219,6 +220,7 @@ impl Supply {
                 continue;
             }
             let mut eligible_routes = 0;
+            let mut refuted = false;
             let mut bases = Vec::new();
             for route in serving {
                 match route.verify() {
@@ -226,7 +228,12 @@ impl Supply {
                         eligible_routes += 1;
                         bases.extend(route_bases);
                     }
-                    Err(reasons) => excluded.extend(reasons),
+                    Err(reasons) => {
+                        refuted |= reasons
+                            .iter()
+                            .any(|r| matches!(r, Reason::RouteEvidenceRefuted { .. }));
+                        excluded.extend(reasons);
+                    }
                 }
             }
             let mut capacity_known = true;
@@ -243,7 +250,7 @@ impl Supply {
                 None => excluded.push(Reason::PoolUpstreamUnknown {
                     pool: pool.id.clone(),
                 }),
-                Some(upstream) if capacity_known && eligible_routes > 0 => {
+                Some(upstream) if capacity_known && eligible_routes > 0 && !refuted => {
                     eligible.push((upstream, &pool.capacity));
                     consulted.extend(bases);
                 }

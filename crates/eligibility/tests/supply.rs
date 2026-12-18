@@ -1,10 +1,12 @@
 mod common;
 
 use common::{MODEL_A, ai, model, model_pool, pool, route, upstream};
-use gannet_eligibility::evidence::Basis;
+use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::quantity::{Quantities, Resource};
 use gannet_eligibility::reason::Reason;
-use gannet_eligibility::supply::{InputError, Pool, PoolId, RouteId, Supply, UpstreamId};
+use gannet_eligibility::supply::{
+    InputError, Pool, PoolId, RouteCheck, RouteId, Supply, UpstreamId,
+};
 
 const SYN: Basis = Basis::Synthetic;
 
@@ -31,7 +33,7 @@ fn reasons(pools: Vec<Pool>, demand: Quantities) -> Vec<Reason> {
 }
 
 #[test]
-fn t16_duplicate_pool_ids_are_rejected() {
+fn input_duplicate_pool_ids_are_rejected() {
     let pools = vec![
         model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1), SYN),
         pool("syn-pool-a", "syn-up-b", ai(1, 1, 1), vec![]),
@@ -43,7 +45,7 @@ fn t16_duplicate_pool_ids_are_rejected() {
 }
 
 #[test]
-fn t16_duplicate_route_ids_are_rejected_across_pools() {
+fn input_duplicate_route_ids_are_rejected_across_pools() {
     let pools = vec![
         model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1), SYN),
         pool(
@@ -60,7 +62,7 @@ fn t16_duplicate_route_ids_are_rejected_across_pools() {
 }
 
 #[test]
-fn t07_exactly_the_reserved_requirement_passes_and_one_less_fails() {
+fn d5_exactly_the_reserved_requirement_passes_and_one_less_fails() {
     // T10: demand 110 / 11_000_000 / 40 requires 138 / 13_750_000 / 50.
     let demand = ai(110, 11_000_000, 40);
     let exact = ai(138, 13_750_000, 50);
@@ -94,7 +96,7 @@ fn t07_exactly_the_reserved_requirement_passes_and_one_less_fails() {
 }
 
 #[test]
-fn t05_two_routes_in_one_pool_count_its_capacity_once() {
+fn t10_two_routes_in_one_pool_count_its_capacity_once() {
     let shared = |capacity| {
         pool(
             "syn-pool-a",
@@ -132,7 +134,40 @@ fn t05_two_routes_in_one_pool_count_its_capacity_once() {
 }
 
 #[test]
-fn t05_two_pools_behind_one_upstream_fail_together() {
+fn t10_a_refuted_route_excludes_its_whole_pool_but_a_missing_one_does_not() {
+    let shared = |second: Option<Evidence>| {
+        let mut sibling = route("syn-route-a2", model(MODEL_A), SYN);
+        match second {
+            Some(evidence) => sibling.evidence.insert(RouteCheck::Funding, evidence),
+            None => sibling.evidence.remove(&RouteCheck::Funding),
+        };
+        vec![
+            pool(
+                "syn-pool-a",
+                "syn-up-a",
+                ai(100, 10_000_000, 50),
+                vec![route("syn-route-a1", model(MODEL_A), SYN), sibling],
+            ),
+            model_pool("syn-pool-b", "syn-up-b", ai(100, 10_000_000, 50), SYN),
+        ]
+    };
+    assert_eq!(reasons(shared(None), usd20_single_seat()), []);
+
+    let refuted = reasons(shared(Some(Evidence::Refuted)), usd20_single_seat());
+    assert!(refuted.contains(&shortfall(
+        Some("syn-up-b"),
+        Resource::AiRequestsPerMinute,
+        7,
+        0
+    )));
+    assert!(refuted.contains(&Reason::RouteEvidenceRefuted {
+        route: RouteId::new("syn-route-a2"),
+        check: RouteCheck::Funding,
+    }));
+}
+
+#[test]
+fn t10_two_pools_behind_one_upstream_fail_together() {
     let pools = |second_upstream| {
         vec![
             model_pool("syn-pool-a1", "syn-up-a", ai(7, 625_000, 3), SYN),
@@ -165,7 +200,7 @@ fn lone_group_shortfalls() -> Vec<Reason> {
 }
 
 #[test]
-fn t05_an_unknown_upstream_excludes_the_pool() {
+fn t10_an_unknown_upstream_excludes_the_pool() {
     let pools = |up| {
         vec![
             model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
@@ -188,7 +223,7 @@ fn t05_an_unknown_upstream_excludes_the_pool() {
 }
 
 #[test]
-fn t05_zero_streams_capacity_excludes_the_pool() {
+fn t10_zero_streams_capacity_excludes_the_pool() {
     let pools = |streams| {
         vec![
             model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
@@ -231,7 +266,7 @@ fn t10_cost_screen_admits_60_percent_and_rejects_more_or_unknown() {
 }
 
 #[test]
-fn t05_no_eligible_pool_reports_every_resource_with_nothing_lost() {
+fn t10_no_eligible_pool_reports_every_resource_with_nothing_lost() {
     let got = reasons(vec![], usd20_single_seat());
     assert_eq!(
         got,

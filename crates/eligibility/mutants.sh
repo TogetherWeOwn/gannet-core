@@ -65,8 +65,11 @@ mutant "cost screen admits one basis point over" src/supply.rs \
 	'Some(cost_bp) if cost_bp > MAX_COST_SHARE_BP =>' \
 	'Some(cost_bp) if cost_bp > MAX_COST_SHARE_BP + 1 =>'
 mutant "pool with unknown capacity counted" src/supply.rs \
-	'Some(upstream) if capacity_known && eligible_routes > 0 =>' \
-	'Some(upstream) if eligible_routes > 0 =>'
+	'Some(upstream) if capacity_known && eligible_routes > 0 && !refuted =>' \
+	'Some(upstream) if eligible_routes > 0 && !refuted =>'
+mutant "a refuted sibling route leaves its pool counted" src/supply.rs \
+	'Some(upstream) if capacity_known && eligible_routes > 0 && !refuted =>' \
+	'Some(upstream) if capacity_known && eligible_routes > 0 =>'
 mutant "only the first catalog model stressed" src/book.rs \
 	'.map(Service::Model)' \
 	'.take(1).map(Service::Model)'

@@ -34,7 +34,7 @@ cargo test --offline
 | `FEATURE_EVIDENCE_MISSING` | A feature that the tier includes has no evidence. |
 | `FEATURE_EVIDENCE_REFUTED` | A feature that the tier includes is refuted. |
 | `ROUTE_EVIDENCE_MISSING` | A route check has no evidence, so the route is excluded. |
-| `ROUTE_EVIDENCE_REFUTED` | A route check is refuted, so the route is excluded. |
+| `ROUTE_EVIDENCE_REFUTED` | A route check is refuted, so the route and its whole pool are excluded for that service. |
 | `ROUTE_COST_UNKNOWN` | A route has no cost, so the route is excluded. |
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
 | `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, so the pool is excluded. |
