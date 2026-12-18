@@ -171,7 +171,7 @@ fn t05_an_unknown_upstream_excludes_the_pool() {
             model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
             Pool {
                 upstream: up,
-                ..model_pool("syn-pool-b", "unused", ai(7, 625_000, 3), SYN)
+                ..model_pool("syn-pool-b", "syn-unused", ai(7, 625_000, 3), SYN)
             },
         ]
     };

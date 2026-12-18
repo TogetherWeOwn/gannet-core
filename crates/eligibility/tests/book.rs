@@ -71,7 +71,7 @@ fn noisy_world(reverse: bool) -> Snapshot {
             upstream: None,
             ..pool(
                 "syn-pool-x",
-                "unused",
+                "syn-unused",
                 ai(100, 10_000_000, 0),
                 vec![route("syn-route-x", model(MODEL_B), SYN)],
             )
