@@ -478,6 +478,82 @@ fn pending_keeps_the_hold_until_reconciled() {
 }
 
 #[test]
+fn a_pending_event_replays_its_own_receipt_after_resolution() {
+    let t = TestStore::new("a_pending_event_replays_its_own_receipt_after_resolution");
+    let pending = |ledger: &mut Ledger, request: &str, event: &str| {
+        ledger.mark_pending(&req(request), &evt(event), PendingReason::UsageUnknown)
+    };
+    let mut ledger = t.open("acct_a");
+    ledger
+        .credit(&evt("grant"), &monthly("1.000000000000"))
+        .unwrap();
+    ledger
+        .hold(&req("req-1"), &model_hold("0.010000000000"))
+        .unwrap();
+    let lost_1 = pending(&mut ledger, "req-1", "lost-1").unwrap();
+    let settled = ledger
+        .settle(&req("req-1"), &evt("reconciled"), &tokens(4_000, 1_000, 0))
+        .unwrap();
+    ledger
+        .hold(&req("req-2"), &model_hold("0.010000000000"))
+        .unwrap();
+    let lost_3 = pending(&mut ledger, "req-2", "lost-3").unwrap();
+    let released = ledger
+        .release(
+            &req("req-2"),
+            &evt("no-charge"),
+            ReleaseReason::ReconciledNoCharge,
+        )
+        .unwrap();
+    let resolved = [
+        ("req-1", "lost-1", &lost_1, &settled),
+        ("req-2", "lost-3", &lost_3, &released),
+    ];
+    for (request, event, original, outcome) in resolved {
+        assert_eq!(
+            json(&pending(&mut ledger, request, event).unwrap()),
+            json(original),
+            "{event} replays its own receipt"
+        );
+        assert_eq!(
+            json(&pending(&mut ledger, request, &format!("{event}-new")).unwrap()),
+            json(outcome),
+            "a new event for {request} sees the final outcome"
+        );
+    }
+    drop(ledger);
+    let before = t.dump("acct_a");
+
+    let mut ledger = t.open("acct_a");
+    for (request, event, original, outcome) in resolved {
+        for _ in 0..2 {
+            assert_eq!(
+                json(&pending(&mut ledger, request, event).unwrap()),
+                json(original),
+                "{event} replays its own receipt after reopen"
+            );
+            assert_eq!(
+                json(&pending(&mut ledger, request, &format!("{event}-new")).unwrap()),
+                json(outcome),
+                "a new event for {request} sees the final outcome after reopen"
+            );
+        }
+    }
+    let conflict = pending(&mut ledger, "req-2", "lost-1");
+    assert!(
+        matches!(conflict, Err(LedgerError::Conflict)),
+        "{conflict:?}"
+    );
+    let conflict = pending(&mut ledger, "req-1", "lost-3");
+    assert!(
+        matches!(conflict, Err(LedgerError::Conflict)),
+        "{conflict:?}"
+    );
+    drop(ledger);
+    assert_eq!(t.dump("acct_a"), before, "replays write nothing");
+}
+
+#[test]
 fn denial_is_persisted_and_replayed() {
     let t = TestStore::new("denial_is_persisted_and_replayed");
     let mut ledger = t.open("acct_a");
