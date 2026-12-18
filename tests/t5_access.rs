@@ -10,10 +10,10 @@ use gannet_core::access::{
     AccessError, Account, AccountKind, Accounts, Actor, ApiKey, DisplayName, Role, Scope, UserId,
 };
 use gannet_core::catalog::{Item, MachineSize, PRICE_VERSION, Usage};
-use gannet_core::ledger::{Correction, Credit, Hold, LedgerError};
+use gannet_core::ledger::{Correction, Credit, Hold, LedgerError, OpenError};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
-    Balance, CorrectionReason, PendingReason, Receipt, ReleaseReason, Status,
+    AccountId, Balance, CorrectionReason, PendingReason, Receipt, ReleaseReason, Status,
 };
 
 const CENT: &str = "0.010000000000";
@@ -877,22 +877,37 @@ fn access_rollback_fails_closed_and_never_touches_the_ledger() {
     ledger_reads();
 
     let access = t.dir().join("team-roll.access.sqlite");
+    let restore_point = std::fs::read(&access).unwrap();
     std::fs::remove_file(&access).unwrap();
     not_found(accounts.open(&acct("team-roll")).map(|a| a.id().clone()));
     assert!(!access.exists());
     ledger_reads();
 
-    let mut recreated = accounts
-        .create(
+    for claimant in [&owner, &user("eve")] {
+        let recreated = accounts.create(
             &acct("team-roll"),
             AccountKind::Team,
-            &owner,
+            claimant,
             &DisplayName::parse("Acme Robotics").unwrap(),
-        )
-        .unwrap();
-    unauthenticated(recreated.hold(&k, &req("req-3"), &model_hold(CENT)));
-    assert_eq!(recreated.balance(Actor::User(&owner)).unwrap(), balance);
-    drop(recreated);
+        );
+        assert!(
+            matches!(recreated, Err(AccessError::Conflict)),
+            "{claimant}: {:?}",
+            recreated.map(|a| a.id().clone())
+        );
+        not_found(accounts.open(&acct("team-roll")).map(|a| a.id().clone()));
+    }
+    ledger_reads();
+
+    std::fs::write(&access, &restore_point).unwrap();
+    let restored = accounts.open(&acct("team-roll")).unwrap();
+    assert_eq!(restored.balance(Actor::User(&owner)).unwrap(), balance);
+    assert_eq!(
+        restored.receipts(Actor::Key(&k), &req("req-2")).unwrap(),
+        receipts[1]
+    );
+    not_found(restored.balance(Actor::User(&user("eve"))));
+    drop(restored);
     ledger_reads();
 
     rusqlite::Connection::open(&access)
@@ -963,4 +978,440 @@ fn no_secret_at_rest_or_in_debug_output() {
         }
         assert_eq!(format!("{:?}", key.token), "Token(<redacted>)");
     }
+}
+
+fn quick(t: &TestStore) -> Accounts {
+    Accounts {
+        dir: t.dir().to_path_buf(),
+        wait: Duration::from_millis(100),
+        clock,
+    }
+}
+
+fn create(accounts: &Accounts, id: &str, owner: &str) -> Result<Account, AccessError> {
+    accounts.create(
+        &acct(id),
+        AccountKind::Team,
+        &user(owner),
+        &DisplayName::parse("Acme Robotics").unwrap(),
+    )
+}
+
+fn id(result: Result<Account, AccessError>) -> Result<AccountId, AccessError> {
+    result.map(|a| a.id().clone())
+}
+
+fn conflict<T: std::fmt::Debug>(result: Result<T, AccessError>) {
+    assert!(matches!(result, Err(AccessError::Conflict)), "{result:?}");
+}
+
+fn unreconciled<T: std::fmt::Debug>(result: Result<T, AccessError>) {
+    assert!(
+        matches!(result, Err(AccessError::Unreconciled)),
+        "{result:?}"
+    );
+}
+
+fn access_file(t: &TestStore, account: &str) -> std::path::PathBuf {
+    t.dir().join(format!("{account}.access.sqlite"))
+}
+
+/// Both files' bytes; `None` for a missing one.
+fn files(t: &TestStore, account: &str) -> [Option<Vec<u8>>; 2] {
+    [access_file(t, account), t.file(account)].map(|path| std::fs::read(path).ok())
+}
+
+fn journaled(t: &TestStore, account: &str, action: &str) -> i64 {
+    rusqlite::Connection::open(access_file(t, account))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM journal WHERE action = ?1",
+            [action],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn charged(receipt: &Receipt) -> Amount {
+    match &receipt.status {
+        Status::Settled { charged, .. } => charged.total,
+        status => panic!("{status:?}"),
+    }
+}
+
+#[test]
+fn a_hold_the_previous_release_wrote_counts_against_the_cap_and_the_system_resolves_it_once() {
+    let t = TestStore::new(
+        "a_hold_the_previous_release_wrote_counts_against_the_cap_and_the_system_resolves_it_once",
+    );
+    let accounts = accounts(&t);
+    let owner = user("own");
+    let mut a = team(
+        &accounts,
+        "team-roll",
+        "own",
+        &["mia", "max"],
+        monthly("1.000000000000"),
+    );
+    let k_mia = key(&mut a, "mia", Scope::All);
+    let k_max = key(&mut a, "max", Scope::All);
+    a.set_account_cap(&owner, Some(cents(1))).unwrap();
+    drop(a);
+
+    let mut ledger = t.open("team-roll");
+    let held = ledger.hold(&req("old"), &model_hold(CENT)).unwrap();
+    let lost = ledger
+        .mark_pending(&req("old"), &evt("old-lost"), PendingReason::UsageUnknown)
+        .unwrap();
+    drop(ledger);
+
+    for _reopen in 0..2 {
+        let mut a = accounts.open(&acct("team-roll")).unwrap();
+        let report = a.spend(&owner).unwrap();
+        assert_eq!(report.account_spent, cents(1));
+        assert!(report.members.iter().all(|m| m.spent == Amount::ZERO));
+        assert!(matches!(
+            a.hold(&k_mia, &req("new"), &model_hold(CENT)),
+            Err(AccessError::AccountCapReached)
+        ));
+        for k in [&k_mia, &k_max] {
+            conflict(a.hold(k, &req("old"), &model_hold(CENT)));
+            not_found(a.receipts(Actor::Key(k), &req("old")));
+        }
+        assert_eq!(
+            a.receipts(Actor::User(&owner), &req("old")).unwrap(),
+            [held.clone(), lost.clone()]
+        );
+        assert!(
+            a.receipts(Actor::User(&owner), &req("new"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(journaled(&t, "team-roll", "adopt"), 1);
+
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    let settled = a
+        .settle(&req("old"), &evt("old-done"), &FINAL_USAGE)
+        .unwrap();
+    assert_eq!(
+        a.settle(&req("old"), &evt("old-done"), &FINAL_USAGE)
+            .unwrap(),
+        settled
+    );
+    let again = a.settle(&req("old"), &evt("old-again"), &FINAL_USAGE);
+    assert!(again.as_ref().is_ok_and(|r| *r == settled), "{again:?}");
+    let release = a.release(
+        &req("old"),
+        &evt("old-free"),
+        ReleaseReason::ReconciledNoCharge,
+    );
+    assert!(
+        release.as_ref().map_or(true, |r| *r == settled),
+        "{release:?}"
+    );
+    conflict(a.hold(&k_mia, &req("old"), &model_hold(CENT)));
+    assert_eq!(a.spend(&owner).unwrap().account_spent, charged(&settled));
+
+    a.set_account_cap(
+        &owner,
+        Some(charged(&settled).checked_add(cents(1)).unwrap()),
+    )
+    .unwrap();
+    assert!(is_held(&a.hold(&k_mia, &req("new"), &model_hold(CENT))));
+    assert!(matches!(
+        a.hold(&k_max, &req("newer"), &model_hold(CENT)),
+        Err(AccessError::AccountCapReached)
+    ));
+    assert_eq!(spent_by(&a, "own", "mia"), cents(1));
+    assert_eq!(a.balance(Actor::User(&owner)).unwrap().held, cents(1));
+    drop(a);
+    assert_eq!(
+        ["hold", "pending", "settle", "release"].map(|kind| count_kind(&t, "team-roll", kind)),
+        [2, 1, 1, 0]
+    );
+}
+
+#[test]
+fn no_member_claims_or_reads_a_request_the_ledger_holds_without_the_access_file_in_any_state() {
+    let t = TestStore::new(
+        "no_member_claims_or_reads_a_request_the_ledger_holds_without_the_access_file_in_any_state",
+    );
+    let accounts = accounts(&t);
+    let owner = user("own");
+    let mut a = team(
+        &accounts,
+        "team-roll",
+        "own",
+        &["mia", "max"],
+        monthly("1.000000000000"),
+    );
+    let k_mia = key(&mut a, "mia", Scope::All);
+    let gone = a.issue_key(&user("max"), Scope::All).unwrap();
+    a.revoke_key(&owner, &gone.id).unwrap();
+    let k_gone = gone.token.key();
+    assert!(is_held(&a.hold(&k_mia, &req("mine"), &model_hold(CENT))));
+    let mut b = team(
+        &accounts,
+        "team-other",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k_other = key(&mut b, "mia", Scope::All);
+    drop((a, b));
+
+    let mut ledger = t.open("team-roll");
+    for r in ["held", "pending", "settled", "released", "corrected"] {
+        ledger.hold(&req(r), &model_hold(CENT)).unwrap();
+    }
+    ledger
+        .mark_pending(
+            &req("pending"),
+            &evt("pending-lost"),
+            PendingReason::UsageUnknown,
+        )
+        .unwrap();
+    ledger
+        .settle(&req("settled"), &evt("settled-done"), &FINAL_USAGE)
+        .unwrap();
+    ledger
+        .release(
+            &req("released"),
+            &evt("released-done"),
+            ReleaseReason::NotDispatched,
+        )
+        .unwrap();
+    ledger
+        .settle(&req("corrected"), &evt("corrected-done"), &FINAL_USAGE)
+        .unwrap();
+    let refund = Correction {
+        refund: usd("0.004000000000"),
+        reason: CorrectionReason::BillingError,
+    };
+    ledger
+        .correct(&req("corrected"), &evt("corrected-fix"), &refund)
+        .unwrap();
+    let denied = ledger
+        .hold(&req("denied"), &model_hold("5.000000000000"))
+        .unwrap();
+    assert!(matches!(denied.status, Status::Denied { .. }));
+    let requests = [
+        "held",
+        "pending",
+        "settled",
+        "released",
+        "corrected",
+        "denied",
+    ];
+    let receipts = requests.map(|r| ledger.receipts(&req(r)).unwrap());
+    drop(ledger);
+
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    for (r, expected) in requests.iter().zip(&receipts) {
+        conflict(a.hold(&k_mia, &req(r), &model_hold(CENT)));
+        not_found(a.receipts(Actor::Key(&k_mia), &req(r)));
+        unauthenticated(a.hold(&k_gone, &req(r), &model_hold(CENT)));
+        assert_eq!(&a.receipts(Actor::User(&owner), &req(r)).unwrap(), expected);
+    }
+    let exposed = |a: &Account| {
+        usd("1.000000000000")
+            .checked_sub(a.balance(Actor::User(&owner)).unwrap().spendable)
+            .unwrap()
+    };
+    assert_eq!(a.spend(&owner).unwrap().account_spent, exposed(&a));
+    assert_eq!(spent_by(&a, "own", "mia"), cents(1));
+    assert_eq!(spent_by(&a, "own", "max"), Amount::ZERO);
+    assert_eq!(a.balance(Actor::User(&owner)).unwrap().held, cents(3));
+
+    a.settle(&req("held"), &evt("held-done"), &FINAL_USAGE)
+        .unwrap();
+    a.release(
+        &req("pending"),
+        &evt("pending-done"),
+        ReleaseReason::ReconciledNoCharge,
+    )
+    .unwrap();
+    for r in requests {
+        let history = a.receipts(Actor::User(&owner), &req(r)).unwrap();
+        let late = a.settle(&req(r), &evt(&format!("{r}-late")), &FINAL_USAGE);
+        assert!(
+            late.as_ref()
+                .map_or(true, |receipt| history.contains(receipt)),
+            "{r}: {late:?}"
+        );
+        assert_eq!(a.receipts(Actor::User(&owner), &req(r)).unwrap(), history);
+        conflict(a.hold(&k_mia, &req(r), &model_hold(CENT)));
+    }
+    assert_eq!(a.balance(Actor::User(&owner)).unwrap().held, cents(1));
+    assert_eq!(a.spend(&owner).unwrap().account_spent, exposed(&a));
+    drop(a);
+
+    let mut b = accounts.open(&acct("team-other")).unwrap();
+    for r in requests {
+        assert!(is_held(&b.hold(&k_other, &req(r), &model_hold(CENT))));
+    }
+    unauthenticated(b.hold(&k_mia, &req("mine"), &model_hold(CENT)));
+    assert_eq!(spent_by(&b, "own", "mia"), cents(6));
+    drop(b);
+    assert_eq!(count_kind(&t, "team-other", "hold"), 6);
+}
+
+#[test]
+fn a_restored_access_file_gives_no_member_a_later_request() {
+    let t = TestStore::new("a_restored_access_file_gives_no_member_a_later_request");
+    let accounts = accounts(&t);
+    let owner = user("own");
+    let mut a = team(
+        &accounts,
+        "team-roll",
+        "own",
+        &["mia", "max"],
+        monthly("1.000000000000"),
+    );
+    let k_mia = key(&mut a, "mia", Scope::All);
+    let k_max = key(&mut a, "max", Scope::All);
+    drop(a);
+    let restore_point = std::fs::read(access_file(&t, "team-roll")).unwrap();
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    let late = a.hold(&k_mia, &req("late"), &model_hold(CENT)).unwrap();
+    drop(a);
+
+    std::fs::write(access_file(&t, "team-roll"), &restore_point).unwrap();
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    for k in [&k_mia, &k_max] {
+        conflict(a.hold(k, &req("late"), &model_hold(CENT)));
+        not_found(a.receipts(Actor::Key(k), &req("late")));
+    }
+    assert_eq!(spent_by(&a, "own", "mia"), Amount::ZERO);
+    assert_eq!(a.spend(&owner).unwrap().account_spent, cents(1));
+    assert_eq!(
+        a.receipts(Actor::User(&owner), &req("late")).unwrap(),
+        [late]
+    );
+    a.settle(&req("late"), &evt("late-done"), &FINAL_USAGE)
+        .unwrap();
+    assert!(is_held(&a.hold(&k_max, &req("next"), &model_hold(CENT))));
+    drop(a);
+    assert_eq!(count_kind(&t, "team-roll", "hold"), 2);
+}
+
+#[test]
+fn open_and_create_never_make_or_take_over_a_ledger_without_its_access_file() {
+    let t =
+        TestStore::new("open_and_create_never_make_or_take_over_a_ledger_without_its_access_file");
+    let accounts = accounts(&t);
+    drop(team(
+        &accounts,
+        "team-gone",
+        "own",
+        &[],
+        monthly("1.000000000000"),
+    ));
+    let ledger = t.file("team-gone");
+    let backup = t.dir().join("backup");
+    std::fs::rename(&ledger, &backup).unwrap();
+    let access = std::fs::read(access_file(&t, "team-gone")).unwrap();
+    not_found(id(accounts.open(&acct("team-gone"))));
+    not_found(id(create(&accounts, "team-gone", "own")));
+    assert!(!ledger.exists());
+    std::fs::File::create(&ledger).unwrap();
+    not_found(id(accounts.open(&acct("team-gone"))));
+    assert_eq!(std::fs::metadata(&ledger).unwrap().len(), 0);
+    assert_eq!(std::fs::read(access_file(&t, "team-gone")).unwrap(), access);
+    std::fs::rename(&backup, &ledger).unwrap();
+    let a = accounts.open(&acct("team-gone")).unwrap();
+    assert_eq!(
+        a.balance(Actor::User(&user("own"))).unwrap().monthly,
+        usd("1.000000000000")
+    );
+    drop(a);
+
+    std::fs::remove_file(access_file(&t, "team-gone")).unwrap();
+    let funded = std::fs::read(&ledger).unwrap();
+    for claimant in ["own", "eve"] {
+        conflict(id(create(&accounts, "team-gone", claimant)));
+        not_found(id(accounts.open(&acct("team-gone"))));
+    }
+    assert_eq!(std::fs::read(&ledger).unwrap(), funded);
+
+    let first = id(create(&accounts, "team-new", "own")).unwrap();
+    assert_eq!(id(create(&accounts, "team-new", "own")).unwrap(), first);
+    conflict(id(create(&accounts, "team-new", "eve")));
+    drop(t.open("team-crashed"));
+    std::fs::File::create(access_file(&t, "team-crashed")).unwrap();
+    let mut crashed = create(&accounts, "team-crashed", "own").unwrap();
+    crashed
+        .credit(&evt("grant"), &monthly("1.000000000000"))
+        .unwrap();
+    drop(crashed);
+    conflict(id(create(&accounts, "team-crashed", "eve")));
+    assert_eq!(
+        id(create(&accounts, "team-crashed", "own")).unwrap(),
+        acct("team-crashed")
+    );
+}
+
+#[test]
+fn a_ledger_older_than_its_access_file_fails_closed_and_changes_nothing() {
+    let t = TestStore::new("a_ledger_older_than_its_access_file_fails_closed_and_changes_nothing");
+    let accounts = accounts(&t);
+    let mut a = team(
+        &accounts,
+        "team-roll",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k = key(&mut a, "mia", Scope::All);
+    let before_hold = std::fs::read(t.file("team-roll")).unwrap();
+    assert!(is_held(&a.hold(&k, &req("req-1"), &model_hold(CENT))));
+    let before_settle = std::fs::read(t.file("team-roll")).unwrap();
+    a.settle(&req("req-1"), &evt("done-1"), &FINAL_USAGE)
+        .unwrap();
+    drop(a);
+    let current = std::fs::read(t.file("team-roll")).unwrap();
+
+    for stale in [before_hold, before_settle] {
+        std::fs::write(t.file("team-roll"), &stale).unwrap();
+        let before = files(&t, "team-roll");
+        for _retry in 0..2 {
+            unreconciled(id(accounts.open(&acct("team-roll"))));
+            assert_eq!(files(&t, "team-roll"), before);
+        }
+    }
+    std::fs::write(t.file("team-roll"), &current).unwrap();
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    assert!(is_held(&a.hold(&k, &req("req-2"), &model_hold(CENT))));
+}
+
+#[test]
+fn recovery_waits_for_any_other_ledger_writer() {
+    let t = TestStore::new("recovery_waits_for_any_other_ledger_writer");
+    let accounts = accounts(&t);
+    let mut a = team(
+        &accounts,
+        "team-lock",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k = key(&mut a, "mia", Scope::All);
+    drop(a);
+    let access = std::fs::read(access_file(&t, "team-lock")).unwrap();
+
+    let mut previous = t.open("team-lock");
+    let busy = id(quick(&t).open(&acct("team-lock")));
+    assert!(matches!(busy, Err(AccessError::Busy)), "{busy:?}");
+    assert_eq!(std::fs::read(access_file(&t, "team-lock")).unwrap(), access);
+    previous.hold(&req("late"), &model_hold(CENT)).unwrap();
+    drop(previous);
+
+    let mut a = accounts.open(&acct("team-lock")).unwrap();
+    let second = at(t.dir(), Duration::from_millis(100)).open(&acct("team-lock"));
+    assert!(matches!(second, Err(OpenError::WriterBusy)));
+    let overlap = id(quick(&t).open(&acct("team-lock")));
+    assert!(matches!(overlap, Err(AccessError::Busy)), "{overlap:?}");
+    conflict(a.hold(&k, &req("late"), &model_hold(CENT)));
+    assert!(is_held(&a.hold(&k, &req("next"), &model_hold(CENT))));
 }

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,7 +32,9 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    /// Idempotent for an identical kind, owner and name; anything else is `Conflict`. Creates both files.
+    /// Idempotent for an identical kind, owner and name; anything else is `Conflict`. Creates both files, the
+    /// ledger first, so a create that crashed in between is retried safely. A ledger with entries but no access
+    /// file is `Conflict` for every owner: nobody may claim its funds or requests by creating the account again.
     pub fn create(
         &self,
         account: &AccountId,
@@ -43,6 +46,10 @@ impl Accounts {
         let tx = lock(&mut conn)?;
         match user_version(&tx)? {
             0 => {
+                if self.find_ledger(account)?.is_some_and(|l| l.entries > 0) {
+                    return Err(AccessError::Conflict);
+                }
+                drop(self.store().open(account)?);
                 tx.execute_batch(SCHEMA)?;
                 tx.execute(
                     "INSERT INTO account (id, account, kind, name) VALUES (1, ?1, ?2, ?3)",
@@ -78,7 +85,7 @@ impl Accounts {
         self.attach(conn, account)
     }
 
-    /// Never creates a file: a missing account is `NotFound`. Reconciles unsettled spend first.
+    /// Never creates a file: a missing access file or ledger is `NotFound`. Reconciles both files first.
     pub fn open(&self, account: &AccountId) -> Result<Account, AccessError> {
         let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
         let mut conn = match self.connect(account, flags) {
@@ -107,20 +114,83 @@ impl Accounts {
 
     fn attach(&self, conn: Connection, account: &AccountId) -> Result<Account, AccessError> {
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let store = Store {
-            dir: self.dir.clone(),
-            wait: self.wait,
-            clock: self.clock,
-        };
+        let found = self.find_ledger(account)?.ok_or(AccessError::NotFound)?;
         let mut account = Account {
-            ledger: store.open(account)?,
+            ledger: self.store().open(account)?,
             conn,
             id: account.clone(),
             clock: self.clock,
         };
-        account.reconcile()?;
+        account.reconcile(found.requests)?;
         Ok(account)
     }
+
+    fn store(&self) -> Store {
+        Store {
+            dir: self.dir.clone(),
+            wait: self.wait,
+            clock: self.clock,
+        }
+    }
+
+    /// Reads the ledger before `Store::open` takes it for good; that call would also create a missing file.
+    /// `None`: no ledger, or one never initialized. Reads M1's `entry` table with `Ledger::receipts`' predicate.
+    fn find_ledger(&self, account: &AccountId) -> Result<Option<FoundLedger>, AccessError> {
+        let path = self.dir.join(format!("{account}.sqlite"));
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let mut conn = match Connection::open_with_flags(path, flags) {
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::CannotOpen => {
+                return Ok(None);
+            }
+            conn => conn?,
+        };
+        conn.busy_timeout(self.wait)?;
+        let (version, entries, requests) = match read_ledger(&mut conn) {
+            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {
+                return Err(AccessError::Busy);
+            }
+            read => read?,
+        };
+        match version {
+            0 => Ok(None),
+            LEDGER_VERSION => Ok(Some(FoundLedger {
+                entries,
+                requests: requests
+                    .into_iter()
+                    .map(|r| RequestKey::parse(r).map_err(conversion))
+                    .collect::<Result<_, _>>()?,
+            })),
+            _ => Err(AccessError::SchemaTooNew),
+        }
+    }
+}
+
+/// The M1 ledger schema `find_ledger` reads; a newer ledger fails closed as `SchemaTooNew`.
+const LEDGER_VERSION: i64 = 1;
+
+struct FoundLedger {
+    entries: i64,
+    /// Every request the ledger ever held or denied, oldest first.
+    requests: Vec<RequestKey>,
+}
+
+/// (user_version, entries, request keys) in one read transaction; only the version for any other schema.
+fn read_ledger(conn: &mut Connection) -> rusqlite::Result<(i64, i64, Vec<String>)> {
+    let tx = conn.transaction()?;
+    let version = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != LEDGER_VERSION {
+        return Ok((version, 0, Vec::new()));
+    }
+    let entries = tx.query_row("SELECT COUNT(*) FROM entry", [], |r| r.get(0))?;
+    let requests = tx
+        .prepare("SELECT event_key FROM entry WHERE kind IN ('hold', 'deny') ORDER BY seq")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok((version, entries, requests))
+}
+
+fn conversion(e: impl std::error::Error + Send + Sync + 'static) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
 }
 
 /// The single writer of one account's access file and ledger, both locked for its whole life.
@@ -376,7 +446,7 @@ impl Account {
         Ok(self.ledger.balance()?)
     }
 
-    /// An owner reads any request; a member only its own; anything else is `NotFound`.
+    /// An owner reads any request; a member only its own, never a system-owned one; anything else is `NotFound`.
     pub fn receipts(
         &self,
         actor: Actor<'_>,
@@ -391,7 +461,8 @@ impl Account {
                     [request.as_str()],
                     |r| r.get(0),
                 )
-                .optional()?;
+                .optional()?
+                .flatten();
             if holder.as_ref() != Some(&reader.user) {
                 return Err(AccessError::NotFound);
             }
@@ -482,6 +553,9 @@ impl Account {
                 Err(AccessError::Conflict)
             };
         }
+        if !self.ledger.receipts(request)?.is_empty() {
+            return Err(AccessError::Conflict);
+        }
         let now = (self.clock)();
         let period = spend::period(now);
         let spent: Pico = tx.query_row(
@@ -571,21 +645,63 @@ impl Account {
         Ok(tx.commit()?)
     }
 
-    fn reconcile(&mut self) -> Result<(), AccessError> {
+    /// Before any work: syncs every unsettled row with the ledger, then records each ledger request the access
+    /// file never saw (a hold the previous release wrote, or one after an access restore point) as system-owned,
+    /// so its exposure counts against the account cap, only the system resolves it and no member can claim it.
+    /// Fails closed with `Unreconciled`, recording none of them, when the ledger lacks a recorded request or holds
+    /// more than the open rows: only restoring both files from one point resolves that.
+    fn reconcile(&mut self, ledger_requests: Vec<RequestKey>) -> Result<(), AccessError> {
         let unsettled: Vec<String> = self
             .conn
             .prepare("SELECT request FROM spend WHERE state != 'closed'")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for request in unsettled {
-            let request = RequestKey::parse(request).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
-            })?;
-            self.sync(&request)?;
+            self.sync(&RequestKey::parse(request).map_err(conversion)?)?;
         }
-        Ok(())
+        let tx = begin(&mut self.conn)?;
+        let mut recorded: HashSet<String> = tx
+            .prepare("SELECT request FROM spend")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for request in &ledger_requests {
+            if recorded.remove(request.as_str()) {
+                continue;
+            }
+            let receipts = self.ledger.receipts(request)?;
+            let (state, exposure) = match spend::exposure(&receipts)? {
+                Some(Exposure::Open(amount)) => (SpendState::Open, amount),
+                Some(Exposure::Closed(amount)) => (SpendState::Closed, amount),
+                None => return Err(LedgerError::Invariant.into()),
+            };
+            let seq = journal(&tx, (self.clock)(), Who::System, "adopt", request.as_str())?;
+            tx.execute(
+                "INSERT INTO spend (request, period, fingerprint, exposure, state, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    request.as_str(),
+                    spend::period(receipts[0].recorded_at_ms.get()),
+                    ADOPTED,
+                    Pico(exposure),
+                    state,
+                    seq,
+                ],
+            )?;
+        }
+        let open: Pico = tx.query_row(
+            "SELECT COALESCE(SUM(exposure), 0) FROM spend WHERE state = 'open'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {
+            return Err(AccessError::Unreconciled);
+        }
+        Ok(tx.commit()?)
     }
 }
+
+/// The fingerprint of a system-owned request: no member's request payload hashes to it, so every claim conflicts.
+const ADOPTED: &str = "adopted from the ledger";
 
 struct Member {
     user: UserId,
@@ -807,4 +923,59 @@ fn fingerprint(payload: serde_json::Value) -> String {
     key::hex(&Sha256::digest(
         serde_json::to_vec(&payload).expect("a JSON value always serializes"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{Item, PRICE_VERSION};
+    use crate::ledger::Source;
+
+    /// Only a ledger writer that ignores the access file could add this between `find_ledger` and the lock, so the
+    /// test writes through the account's own ledger handle.
+    #[test]
+    fn a_request_the_ledger_already_holds_is_nobodys_to_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let accounts = Accounts {
+            dir: dir.path().to_path_buf(),
+            wait: Duration::from_secs(5),
+            clock: || 1_797_573_600_000,
+        };
+        let (own, mia) = (UserId::parse("own").unwrap(), UserId::parse("mia").unwrap());
+        let mut a = accounts
+            .create(
+                &AccountId::parse("team-guard").unwrap(),
+                AccountKind::Team,
+                &own,
+                &DisplayName::parse("Guard").unwrap(),
+            )
+            .unwrap();
+        a.add_member(&own, &mia, Role::Member).unwrap();
+        let credit = Credit {
+            source: Source::Monthly,
+            amount: Amount::parse("1.000000000000").unwrap(),
+        };
+        a.credit(&EventKey::parse("grant").unwrap(), &credit)
+            .unwrap();
+        let key = a.issue_key(&mia, Scope::All).unwrap().token.key();
+        let hold = Hold {
+            price_version: PRICE_VERSION.into(),
+            item: Item::Model {
+                model: "deepseek-v4.1-flash-1214".into(),
+            },
+            max: Amount::parse("0.010000000000").unwrap(),
+        };
+        let request = RequestKey::parse("slipped").unwrap();
+        let slipped = a.ledger.hold(&request, &hold).unwrap();
+
+        assert!(matches!(
+            a.hold(&key, &request, &hold),
+            Err(AccessError::Conflict)
+        ));
+        assert!(matches!(
+            a.receipts(Actor::Key(&key), &request),
+            Err(AccessError::NotFound)
+        ));
+        assert_eq!(a.receipts(Actor::User(&own), &request).unwrap(), [slipped]);
+    }
 }

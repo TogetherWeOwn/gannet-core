@@ -70,7 +70,25 @@ mutate account-cap src/access/account.rs \
 mutate request-conflict-user src/access/account.rs \
   '"user": holder.user,' ''
 mutate reconcile-on-open src/access/account.rs \
-  'account.reconcile()?;' ''
+  'account.reconcile(found.requests)?;' ''
+mutate create-takes-over-a-ledger src/access/account.rs \
+  'if self.find_ledger(account)?.is_some_and(|l| l.entries > 0) {' 'if false {'
+mutate open-creates-a-ledger src/access/account.rs \
+  'self.find_ledger(account)?.ok_or(AccessError::NotFound)?;' \
+  'self.find_ledger(account)?.unwrap_or(FoundLedger { entries: 0, requests: Vec::new() });'
+mutate ledger-writer-busy src/access/account.rs \
+  $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Err(AccessError::Busy);' \
+  $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Ok(None);'
+mutate adopt-ledger-requests src/access/account.rs \
+  'if recorded.remove(request.as_str()) {' 'if recorded.remove(request.as_str()) || true {'
+mutate claim-a-ledger-request src/access/account.rs \
+  'if !self.ledger.receipts(request)?.is_empty() {' 'if false {'
+mutate ledger-lacks-a-request src/access/account.rs \
+  'if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {' \
+  'if open.0 != self.ledger.balance()?.held {'
+mutate ledger-holds-more src/access/account.rs \
+  'if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {' \
+  'if !recorded.is_empty() {'
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
 mutate client-integer-guard packages/contract/index.js \

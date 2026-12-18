@@ -178,6 +178,10 @@ pub enum AccessError {
     WrongAccount,
     #[error("the file was written by a newer schema")]
     SchemaTooNew,
+    /// The ledger lacks requests the access file recorded, or holds more than it accounts for: one file was
+    /// restored without the other. Nothing was admitted or changed; restore both from one restore point.
+    #[error("the ledger and the access file disagree")]
+    Unreconciled,
     #[error(transparent)]
     Ledger(#[from] LedgerError),
     #[error(transparent)]
@@ -206,6 +210,7 @@ impl From<Overflow> for AccessError {
 pub struct SpendReport {
     pub period: String,
     pub account_cap: Option<Amount>,
+    /// Every request in the period, including system-owned ones the ledger held without the access file.
     pub account_spent: Amount,
     /// Every active member, and every removed member who spent in the period.
     pub members: Vec<MemberSpend>,
