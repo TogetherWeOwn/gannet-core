@@ -139,6 +139,11 @@ struct Retention {
     fee: Amount,
 }
 
+enum Purchase {
+    Runtime { base: Amount, fee: Amount },
+    SnapshotDay,
+}
+
 // Prefixes in the existing account-local key/value table keep old readers
 // compatible. Store separate immutable commands, effects and supplier records.
 #[derive(Deserialize)]
@@ -414,19 +419,22 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    fn authorize(
+    fn reserve(
         &self,
         key: &ApiKey,
         fingerprint: &str,
         request: &RequestKey,
         item: Item,
-        base: Amount,
-        fee: Amount,
-    ) -> Result<bool, Fail> {
+        purchase: Purchase,
+    ) -> Result<(), Fail> {
         let (holder, prior) = access::admit(self.sql, self.account, key, request, &item)?;
         if prior.is_some() {
             return Err(AccessError::Conflict.into());
         }
+        let (base, fee) = match purchase {
+            Purchase::Runtime { base, fee } => (base, fee),
+            Purchase::SnapshotDay => (Amount::ZERO, daily()),
+        };
         let max = base.checked_add(fee).map_err(LedgerError::from)?;
         access::caps(self.sql, self.now_ms, &holder, max)?;
         let receipt = self.ledger.hold(
@@ -439,7 +447,18 @@ impl<'a> Book<'a> {
             },
         )?;
         if matches!(receipt.status, Status::Denied { .. }) {
-            return Ok(false);
+            return Err(Fail::Http(402, "insufficient_funds"));
+        }
+        // A prepaid day closes in this transaction. Give M4 its full history
+        // so the spend counts against caps without taking another job slot.
+        if matches!(purchase, Purchase::SnapshotDay) {
+            self.ledger.settle_with_fee(
+                request,
+                &event("vm-day", request),
+                &Usage::MachineSeconds(0),
+                Band::Base,
+                Some(ComputerFee::SnapshotDay(fee)),
+            )?;
         }
         access::reserved(
             self.sql,
@@ -448,9 +467,8 @@ impl<'a> Book<'a> {
             key.id(),
             request,
             fingerprint,
-            &[receipt],
-        )?;
-        Ok(true)
+            &self.ledger.receipts(request)?,
+        )
     }
 
     fn price(&self, member: &access::Member) -> Result<Price, Fail> {
@@ -610,9 +628,13 @@ impl<'a> Book<'a> {
                     .price(&item, &Usage::MachineSeconds(u64::from(*seconds)))
                     .map_err(LedgerError::from)?;
                 let base = limits::total(&lines).map_err(LedgerError::from)?;
-                if !self.authorize(key, &fingerprint, &id, item, base, fee)? {
-                    return Err(Fail::Http(402, "insufficient_funds"));
-                }
+                self.reserve(
+                    key,
+                    &fingerprint,
+                    &id,
+                    item,
+                    Purchase::Runtime { base, fee },
+                )?;
                 let expires = now + i64::from(*seconds);
                 let fault = std::mem::take(&mut self.sim.fault);
                 let attempt = Attempt::allocate(
@@ -765,17 +787,7 @@ impl<'a> Book<'a> {
         let item = Item::Machine {
             size: snapshot.size,
         };
-        if !self.authorize(key, fingerprint, id, item, Amount::ZERO, daily())? {
-            return Err(Fail::Http(402, "insufficient_funds"));
-        }
-        self.ledger.settle_with_fee(
-            id,
-            &event("vm-day", id),
-            &Usage::MachineSeconds(0),
-            Band::Base,
-            Some(ComputerFee::SnapshotDay(daily())),
-        )?;
-        spend_sync(self.sql, self.ledger, id, self.now_ms)?;
+        self.reserve(key, fingerprint, id, item, Purchase::SnapshotDay)?;
         save(
             self.sql,
             "day",
@@ -953,7 +965,7 @@ pub(super) fn premium(sql: &SqlStorage, account: &AccountId) -> Result<Amount, F
             return Err(INCONSISTENT);
         }
         match &last.status {
-            Status::Held { held } | Status::Pending { disputed: held }
+            Status::Held { held } | Status::Pending { disputed: held, .. }
                 if run.active() && held.wallet >= run.fee => {}
             Status::Settled { lines, charged, .. } if !run.active() => {
                 let base = limits::total(lines).map_err(LedgerError::from)?;

@@ -259,6 +259,44 @@ export async function t9_storage(t) {
   await clean();
 }
 
+export async function t9_member_storage(t) {
+  const account = t.acct('vm_slot');
+  await provision(t.base(),account,{kind:'team',owner:'ana'});
+  const { control, submit, clean } = await fixture(t, account, {seat_price:'100.000000000000'});
+  const manage = async (op,fields={}) => {
+    const r = await system(t.base(),op,account,{by:'ana',...fields});
+    assert.equal(r.status,200,op);
+    return r.json;
+  };
+  await manage('members/add',{user:'ben',role:'member'});
+  await manage('members/jobs',{user:'ben',jobs:1});
+  const { token } = await manage('keys/issue',{by:'ben',scope:'machines'});
+  const act = async (request,action,status=200) => {
+    const r = await user(t.base(),path,token,{request,action});
+    assert.equal(r.status,status,request);
+    return r.json;
+  };
+  await control({at:0});
+  await act('a',create());
+  assert.equal((await act('over',create(),429)).error,'jobs');
+  await act('saved',use('snapshot','a',{name:'saved',max_fee:ZERO}));
+  const extra = use('snapshot','a',{name:'extra',max_fee:day});
+  await manage('caps/member',{user:'ben',cap:'0.179999999999'});
+  await act('paid',extra,403);
+  assert.equal((await submit()).balance.wallet,one);
+  await manage('caps/member',{user:'ben',cap:'0.180000000000'});
+  await act('paid',extra);
+  const row = (await manage('spend')).members.find(m => m.user === 'ben');
+  assert.deepEqual([row.jobs,row.running,row.spent],[1,1,'0.180000000000']);
+  await control({at:36});
+  await submit('end',use('stop','a'));
+  await submit('remove',use('remove','a'));
+  for (const id of ['saved','paid']) await submit('delete-'+id,use('delete_snapshot',id));
+  const stopped = (await manage('spend')).members.find(m => m.user === 'ben');
+  assert.deepEqual([stopped.running,stopped.spent],[0,'0.081000000000']);
+  await clean();
+}
+
 export async function t9_isolation_loss(t) {
   const { control, submit, clean } = await fixture(t, t.acct('cutoff'), {seat_price:'100.000000000000'});
   await control({at:1});
