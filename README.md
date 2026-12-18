@@ -17,6 +17,15 @@ with exactly 12 decimals, for example `"0.000760000000"`. Never as JSON numbers.
 Every receipt line is `floor(quantity * unit_price / per)`, where `per` is one million tokens or
 one hour. Token lines are exact. A machine-second line can round down by under one picodollar.
 
+## Integers
+
+Every integer on the wire (`sequence`, `recorded_at_ms`, `Line.quantity`, `Corrects.sequence`,
+tier counts) is a `SafeUint` or `SafeInt` in `src/int.rs`: at most 2^53 - 1 in magnitude, the
+largest integer a JavaScript number holds exactly. Past it `JSON.parse` reads 9007199254740993 as
+9007199254740992. The schemas carry `maximum: 9007199254740991`, deserializing a larger value
+fails, a settle with a larger usage quantity fails with `UnsafeInteger`, and a ledger whose next
+sequence or clock would pass the limit refuses the receipt and rolls back.
+
 ## Commands
 
 ```

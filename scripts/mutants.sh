@@ -47,6 +47,8 @@ mutate receipt-field src/receipt.rs \
   'pub price_version: String,' '#[serde(skip_serializing)] pub price_version: String,'
 mutate lossy-balance src/ledger.rs \
   'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
+mutate unsafe-integer src/int.rs \
+  'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2
