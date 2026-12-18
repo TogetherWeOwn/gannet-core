@@ -57,12 +57,46 @@ mutate lossy-balance src/ledger.rs \
   'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
+mutate catalog-null src/catalog.rs \
+  'T::deserialize(d).map(Some)' 'Option::<T>::deserialize(d)'
 mutate client-integer-guard packages/contract/index.js \
-  'integer: Number.isSafeInteger,' "integer: (v) => typeof v === 'number'," node
+  'Number.isSafeInteger(v) &&' "typeof v === 'number' &&" node
 mutate client-money-string packages/contract/index.js \
   "string: (v) => typeof v === 'string'," "string: (v) => ['string', 'number'].includes(typeof v)," node
 mutate client-amount-range packages/contract/index.js \
   '"pattern":"^0*(?:[0-9]{1,6}' '"pattern":"^0*(?:[0-9]+\\.[0-9]{12}|[0-9]{1,6}' node
+mutate client-quote-tier packages/contract/index.js \
+  'expect(quote.tier === tier,' 'expect(true,' node
+mutate client-quote-seats packages/contract/index.js \
+  'expect(quote.seats === seats,' 'expect(true,' node
+mutate client-receipt-request packages/contract/index.js \
+  'expect(receipt.request === request,' 'expect(true,' node
+mutate client-receipt-order packages/contract/index.js \
+  'expect(receipt.sequence > before,' 'expect(true,' node
+mutate client-receipt-empty packages/contract/index.js \
+  'expect(receipts.length > 0,' 'expect(true,' node
+mutate client-dot-query packages/contract/index.js \
+  "request === '.' || request === '..' ?" 'false ?' node
+mutate client-utf8-fatal packages/contract/index.js \
+  'fatal: true, ignoreBOM: true' 'fatal: false, ignoreBOM: true' node
+mutate client-bom packages/contract/index.js \
+  'fatal: true, ignoreBOM: true' 'fatal: true, ignoreBOM: false' node
+mutate wire-duplicate-member src/api.rs \
+  'if !names.insert(name.clone())' 'if false && !names.insert(name.clone())'
+mutate lookup-dot-in-path src/api.rs \
+  "\".\" | \"..\" if !target.contains('?')" "\".\" | \"..\" if false"
+mutate target-dot-query src/api.rs \
+  'key @ ("." | "..") =>' 'key @ ("\0" | "\0\0") =>'
+mutate client-integer-token packages/contract/index.js \
+  '(token === undefined || INTEGER.test(token))' 'true' node
+mutate client-duplicate-member packages/contract/index.js \
+  'if (tokens.has(key))' 'if (false)' node
+mutate client-lone-surrogate packages/contract/index.js \
+  'if (!out.isWellFormed())' 'if (false)' node
+mutate client-depth packages/contract/index.js \
+  'if (depth === DEPTH)' 'if (false)' node
+mutate client-finite packages/contract/index.js \
+  'if (!Number.isFinite(number))' 'if (false)' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

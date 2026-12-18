@@ -132,3 +132,24 @@ pub fn count_kind(t: &TestStore, account: &str, kind: &str) -> usize {
     })
     .unwrap() as usize
 }
+
+/// The file `name` in a gzipped ustar archive, as text.
+pub fn untar(tgz: &[u8], name: &str) -> String {
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(tgz), &mut tar).unwrap();
+    let mut at = 0;
+    while tar[at] != 0 {
+        let header = &tar[at..at + 512];
+        let path = std::str::from_utf8(&header[..100])
+            .unwrap()
+            .trim_end_matches('\0');
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&header[124..135]).unwrap(), 8).unwrap();
+        let body = &tar[at + 512..at + 512 + size];
+        if path == name {
+            return String::from_utf8(body.to_vec()).unwrap();
+        }
+        at += 512 + size.next_multiple_of(512);
+    }
+    panic!("{name} is not in the archive");
+}

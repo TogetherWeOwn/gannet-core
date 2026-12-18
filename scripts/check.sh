@@ -9,7 +9,7 @@ step() {
 
 # Rebuild the package tarball from the committed sources and prove it is the committed one.
 pack() {
-  local out=target/package tarball=gannet-contract-1.1.1.tgz
+  local out=target/package tarball=gannet-contract-1.1.2-rc.2.tgz
   rm -rf "$out"
   cargo run --locked --quiet --bin gannet-contract -- pack "$out"
   (cd "$out" && sha256sum -c "../../packages/$tarball.sha256")

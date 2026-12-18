@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::api::{ErrorBody, Receipts, openapi};
+use crate::api::{ErrorBody, Receipts, openapi, receipts_target};
 use crate::catalog::{Catalog, Item, MachineSize, PRICE_VERSION, Usage};
 use crate::client;
 use crate::int::MAX_SAFE;
@@ -17,6 +17,33 @@ use crate::receipt::{
     AccountId, CorrectionReason, ErrorCode, EventKey, PendingReason, Receipt, ReleaseReason,
     RequestKey,
 };
+
+/// Request keys whose URLs are easy to get wrong: the dot segments, their escapes taken literally,
+/// and characters a URL treats as delimiters.
+pub const REQUEST_NAMES: [&str; 22] = [
+    ".",
+    "..",
+    "...",
+    ".%2e",
+    "%2e",
+    "%2E",
+    "%2e%2e",
+    "%2E%2E",
+    "%252e",
+    "a/b",
+    "a/../b",
+    "./a",
+    "a+b",
+    "a&b",
+    "a=b",
+    "a?b#c",
+    "a%b",
+    "%",
+    "\\",
+    "~!*'()",
+    "req-held",
+    "req-settled",
+];
 
 pub const FIXTURE_CLOCK_MS: i64 = 1_797_573_600_000;
 pub const FIXTURE_ACCOUNT: &str = "acct_fixture";
@@ -120,13 +147,24 @@ fn contract(openapi: &Value) -> BTreeMap<String, Vec<u8>> {
         );
     }
     for (request, list) in &lists {
+        let name = match *request {
+            "." => "dot",
+            ".." => "dot-dot",
+            other => other,
+        };
         add(
             &mut files,
-            format!("receipts/{request}.json"),
+            format!("receipts/{name}.json"),
             "receipts",
             pretty(list),
         );
     }
+    // The URL `listReceipts` fetches for each key, from `receipts_target`.
+    let targets: Vec<Value> = REQUEST_NAMES
+        .iter()
+        .map(|key| json!({ "request": key, "target": receipts_target(&req(key)) }))
+        .collect();
+    files.insert("requests.json".to_owned(), pretty(&targets));
     for (tier, seats) in TierId::ALL.map(|t| (t, 1)).into_iter().chain([
         (TierId::Usd20, 5),
         (TierId::Usd20, 20),
@@ -510,6 +548,30 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         )
         .unwrap();
 
+    // "." and ".." come last, so every receipt above keeps its sequence and balance.
+    hold(&mut l, ".", deepseek(), "0.010000000000");
+    let usage = Usage::Tokens {
+        input: 12,
+        output: 400,
+        cached: 0,
+    };
+    l.settle(&req("."), &evt("evt-dot-settled"), &usage)
+        .unwrap();
+    hold(
+        &mut l,
+        "..",
+        Item::Machine {
+            size: MachineSize::Default,
+        },
+        "0.200000000000",
+    );
+    l.release(
+        &req(".."),
+        &evt("evt-dot-dot-released"),
+        ReleaseReason::NotDispatched,
+    )
+    .unwrap();
+
     let lists = [
         "req-held",
         "req-settled",
@@ -518,6 +580,8 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         "req-pending",
         "req-denied",
         "req-corrected",
+        ".",
+        "..",
     ]
     .map(|request| (request, Receipts(l.receipts(&req(request)).unwrap())))
     .into();
