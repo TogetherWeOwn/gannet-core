@@ -7,7 +7,7 @@ use crate::catalog::Catalog;
 use crate::plan::{Quote, Seats, TierId};
 use crate::receipt::{Receipt, RequestKey};
 
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "1.1.1";
 
 /// Every receipt for one request, in sequence order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

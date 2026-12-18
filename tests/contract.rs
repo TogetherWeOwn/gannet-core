@@ -374,7 +374,7 @@ fn openapi_component_schemas_are_the_published_schemas() {
 fn openapi_describes_three_reads_with_resolvable_refs() {
     let openapi = json(&committed()["openapi.json"]);
     assert_eq!(openapi["openapi"], "3.1.1");
-    assert_eq!(openapi["info"]["version"], "1.1.0");
+    assert_eq!(openapi["info"]["version"], "1.1.1");
     assert!(openapi.get("security").is_none());
     let mut operations = Vec::new();
     for (path, item) in openapi["paths"].as_object().unwrap() {
@@ -584,7 +584,8 @@ fn documents() -> Vec<(String, String, Value)> {
 }
 
 /// Whether serde reads `value` as `decoder`'s type. Records a problem unless the committed
-/// schema agrees and reports a rejection at `pointer` or the objects around it.
+/// schema agrees and, on a rejection, reports an error at `pointer` itself. Branches of a
+/// `oneOf` that do not apply add errors of their own elsewhere.
 fn rust_reads(
     schema: &jsonschema::Validator,
     decoder: &str,
@@ -598,12 +599,11 @@ fn rust_reads(
         .iter_errors()
         .map(|e| e.instance_location.as_str().to_owned())
         .collect();
-    let around = |loc: &String| pointer == loc || pointer.starts_with(&format!("{loc}/"));
     if evaluation.flag().valid != reads {
         problems.push(format!(
             "{decoder} {pointer}: serde reads {reads}, schema errors {at:?}"
         ));
-    } else if !reads && !(at.iter().all(around) && at.iter().any(|loc| loc == pointer)) {
+    } else if !reads && !at.iter().any(|loc| loc == pointer) {
         problems.push(format!("{decoder} {pointer}: schema errors at {at:?}"));
     }
     reads

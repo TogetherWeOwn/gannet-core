@@ -16,7 +16,7 @@ import {
   version,
 } from '../../packages/contract/index.js';
 
-const current = fixtures['1.1.0'];
+const current = fixtures['1.1.1'];
 const previous = fixtures['1.0.0'];
 const cases = JSON.parse(current['cases.json']);
 const decoders = {
@@ -30,13 +30,13 @@ const decoderOf = new Map(cases.map((c) => [c.file, decoders[c.decoder]]));
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const RECEIPTS = ['held', 'settled', 'settled-split', 'released', 'denied', 'pending', 'corrected'];
 
-test('the package is version 1.1.0 and the previous contract is 1.0.0', () => {
-  assert.equal(version, '1.1.0');
-  assert.equal(openapi.info.version, '1.1.0');
-  assert.deepEqual(Object.keys(fixtures), ['1.1.0', '1.0.0']);
+test('the package is version 1.1.1 and the previous contract is 1.0.0', () => {
+  assert.equal(version, '1.1.1');
+  assert.equal(openapi.info.version, '1.1.1');
+  assert.deepEqual(Object.keys(fixtures), ['1.1.1', '1.0.0']);
 });
 
-for (const [name, files] of [['1.1.0', current], ['1.0.0', previous]]) {
+for (const [name, files] of [['1.1.1', current], ['1.0.0', previous]]) {
   test(`${name}: every embedded file matches its SHA256SUMS`, () => {
     const sums = files.SHA256SUMS.trim().split('\n').map((line) => line.split('  '));
     assert.deepEqual(sums.map(([, path]) => path), Object.keys(files).filter((p) => p !== 'SHA256SUMS'));

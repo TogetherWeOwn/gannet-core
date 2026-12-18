@@ -36,7 +36,7 @@ function total(receipt: Receipt): Amount {
   }
 }
 
-const settled = parseReceipt(fixtures['1.1.0']['fixtures/settled.json']);
+const settled = parseReceipt(fixtures['1.1.1']['fixtures/settled.json']);
 const amount: string = total(settled);
 const sequence: number = settled.sequence;
 if (settled.status === 'settled') {
@@ -50,7 +50,7 @@ void fixtures['1.0.0']['quotes/usd20x5.json'];
 
 const plans: ReadonlyArray<Plan> = parseCatalog(fixtures['1.0.0']['catalog.json']).plans ?? [];
 const tier: TierId = plans[0]?.id ?? 'usd20';
-const quote: Quote = parseQuote(fixtures['1.1.0']['quotes/usd20x5.json']);
+const quote: Quote = parseQuote(fixtures['1.1.1']['quotes/usd20x5.json']);
 const day: number = quote.limits.starts.per_day;
 
 declare const fetch: Fetch;
