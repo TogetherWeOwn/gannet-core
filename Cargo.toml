@@ -6,6 +6,7 @@ rust-version = "1.98"
 publish = false
 
 [dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

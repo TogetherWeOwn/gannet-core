@@ -1,0 +1,80 @@
+[
+  {
+    "account": "acct_fixture",
+    "balance": {
+      "held": "0.020000000000",
+      "monthly": "0.980000000000",
+      "spendable": "5.980000000000",
+      "wallet": "5.000000000000"
+    },
+    "contract": "gannet.receipt.v1",
+    "event": "req-settled",
+    "held": {
+      "monthly": "9223372.036854775808",
+      "total": "0.010000000000",
+      "wallet": "0.000000000000"
+    },
+    "item": {
+      "kind": "model",
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    "price_version": "2026-12-18",
+    "recorded_at_ms": 1797573600000,
+    "request": "req-settled",
+    "sequence": 4,
+    "status": "held"
+  },
+  {
+    "account": "acct_fixture",
+    "balance": {
+      "held": "0.010000000000",
+      "monthly": "0.980000000000",
+      "spendable": "5.980000000000",
+      "wallet": "5.000000000000"
+    },
+    "charged": {
+      "monthly": "0.010000000000",
+      "total": "0.010000000000",
+      "wallet": "0.000000000000"
+    },
+    "contract": "gannet.receipt.v1",
+    "event": "evt-settled",
+    "item": {
+      "kind": "model",
+      "model": "deepseek-v4.1-flash-1214"
+    },
+    "lines": [
+      {
+        "amount": "0.000000760000",
+        "meter": "input_tokens",
+        "per": "million_tokens",
+        "quantity": 8,
+        "unit_price": "0.095000000000"
+      },
+      {
+        "amount": "0.009997800000",
+        "meter": "output_tokens",
+        "per": "million_tokens",
+        "quantity": 26310,
+        "unit_price": "0.380000000000"
+      },
+      {
+        "amount": "0.000001440000",
+        "meter": "cached_tokens",
+        "per": "million_tokens",
+        "quantity": 300,
+        "unit_price": "0.004800000000"
+      }
+    ],
+    "price_version": "2026-12-18",
+    "recorded_at_ms": 1797573600000,
+    "released": {
+      "monthly": "0.000000000000",
+      "total": "0.000000000000",
+      "wallet": "0.000000000000"
+    },
+    "request": "req-settled",
+    "sequence": 5,
+    "status": "settled"
+  }
+]

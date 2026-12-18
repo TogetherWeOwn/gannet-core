@@ -3,20 +3,90 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::api::{ErrorBody, Receipts, openapi};
 use crate::catalog::{Catalog, Item, MachineSize, PRICE_VERSION, Usage};
-use crate::ledger::{Correction, Credit, Hold, Ledger, Source, Store};
+use crate::client;
+use crate::int::MAX_SAFE;
+use crate::ledger::{Correction, Credit, Hold, Ledger, LedgerError, Source, Store};
 use crate::money::Amount;
+use crate::plan::{InvalidSeats, Quote, Seats, TierId, quote};
 use crate::receipt::{
-    AccountId, CorrectionReason, EventKey, PendingReason, Receipt, ReleaseReason, RequestKey,
+    AccountId, CorrectionReason, ErrorCode, EventKey, PendingReason, Receipt, ReleaseReason,
+    RequestKey,
 };
 
 pub const FIXTURE_CLOCK_MS: i64 = 1_797_573_600_000;
 pub const FIXTURE_ACCOUNT: &str = "acct_fixture";
 
-pub fn generate() -> Vec<(String, Vec<u8>)> {
+/// Generated directories, replaced whole by `gannet-contract`.
+pub const CONTRACT_DIR: &str = "contract/v1";
+pub const PACKAGE_DIR: &str = "packages/contract";
+/// The contract as committed at b14ab82, frozen byte for byte.
+pub const PREVIOUS_DIR: &str = "contract/releases/1.0.0";
+
+/// Every generated file, keyed by its path from the repository root.
+pub fn generate() -> BTreeMap<String, Vec<u8>> {
+    let openapi = openapi();
+    let current = contract(&openapi);
+    let previous = read_tree(&repo().join(PREVIOUS_DIR)).expect("read the previous release");
+    let package = client::package(&openapi, &current, &previous);
+    let sum = format!(
+        "{}  {}\n",
+        hex(&Sha256::digest(client::tarball(&package))),
+        client::TARBALL
+    );
     let mut files = BTreeMap::new();
+    for (dir, tree) in [(CONTRACT_DIR, current), (PACKAGE_DIR, package)] {
+        files.extend(
+            tree.into_iter()
+                .map(|(path, bytes)| (format!("{dir}/{path}"), bytes)),
+        );
+    }
+    files.insert(
+        format!("packages/{}.sha256", client::TARBALL),
+        sum.into_bytes(),
+    );
+    files
+}
+
+/// The package directory as `client::tarball` packs it.
+pub fn package_tree(files: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let prefix = format!("{PACKAGE_DIR}/");
+    files
+        .iter()
+        .filter_map(|(path, bytes)| Some((path.strip_prefix(&prefix)?.to_owned(), bytes.clone())))
+        .collect()
+}
+
+pub fn repo() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// One instance in `cases.json`: the decoder that reads `file`, and the JSONPath of the first
+/// damage, or `null` for a valid response.
+#[derive(Serialize)]
+struct Case {
+    file: String,
+    decoder: &'static str,
+    error_path: Option<&'static str>,
+}
+
+fn contract(openapi: &Value) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut cases = Vec::new();
+    let mut add = |files: &mut BTreeMap<String, Vec<u8>>, file: String, decoder, bytes| {
+        cases.push(Case {
+            file: file.clone(),
+            decoder,
+            error_path: None,
+        });
+        files.insert(file, bytes);
+    };
+
+    files.insert("openapi.json".to_owned(), pretty(openapi));
     files.insert(
         "receipt.schema.json".to_owned(),
         pretty(&schemars::schema_for!(Receipt)),
@@ -25,17 +95,285 @@ pub fn generate() -> Vec<(String, Vec<u8>)> {
         "catalog.schema.json".to_owned(),
         pretty(&schemars::schema_for!(Catalog)),
     );
-    files.insert("catalog.json".to_owned(), pretty(Catalog::current()));
-    for (name, receipt) in fixtures() {
-        files.insert(format!("fixtures/{name}.json"), pretty(&receipt));
+    files.insert(
+        "quote.schema.json".to_owned(),
+        pretty(&schemars::schema_for!(Quote)),
+    );
+    files.insert(
+        "error.schema.json".to_owned(),
+        pretty(&schemars::schema_for!(ErrorBody)),
+    );
+    add(
+        &mut files,
+        "catalog.json".into(),
+        "catalog",
+        pretty(Catalog::current()),
+    );
+
+    let (receipts, lists) = fixtures();
+    for (name, receipt) in &receipts {
+        add(
+            &mut files,
+            format!("fixtures/{name}.json"),
+            "receipt",
+            pretty(receipt),
+        );
     }
+    for (request, list) in &lists {
+        add(
+            &mut files,
+            format!("receipts/{request}.json"),
+            "receipts",
+            pretty(list),
+        );
+    }
+    for (tier, seats) in TierId::ALL.map(|t| (t, 1)).into_iter().chain([
+        (TierId::Usd20, 5),
+        (TierId::Usd20, 20),
+        (TierId::Usd100, 6),
+        (TierId::Usd2000, 3),
+    ]) {
+        let q = quote(tier, Seats::new(seats).expect("fixture seats")).expect("fixture quote");
+        let name = serde_json::to_value(tier).expect("tier id");
+        let name = name.as_str().expect("tier ids are strings");
+        add(
+            &mut files,
+            format!("quotes/{name}x{seats}.json"),
+            "quote",
+            pretty(&q),
+        );
+    }
+    for (name, code, message) in [
+        (
+            "unknown-request",
+            "unknown_request",
+            LedgerError::UnknownRequest.to_string(),
+        ),
+        ("invalid-seats", "invalid_seats", InvalidSeats.to_string()),
+    ] {
+        let body = ErrorBody {
+            code: ErrorCode::parse(code).expect("snake_case code"),
+            message,
+        };
+        add(
+            &mut files,
+            format!("errors/{name}.json"),
+            "error",
+            pretty(&body),
+        );
+    }
+
+    for (name, decoder, base, error_path, damage) in damages() {
+        let file = format!("damaged/{name}.json");
+        let base = String::from_utf8(files[base].clone()).expect("fixtures are UTF-8");
+        let bytes = match damage {
+            Damage::Set(pointer, value) => {
+                let mut json: Value = serde_json::from_str(&base).expect("fixture is JSON");
+                *json.pointer_mut(pointer).expect("damaged field exists") = value;
+                pretty(&json)
+            }
+            Damage::Remove(key) => {
+                let mut json: Value = serde_json::from_str(&base).expect("fixture is JSON");
+                json.as_object_mut()
+                    .expect("object")
+                    .remove(key)
+                    .expect("removed field exists");
+                pretty(&json)
+            }
+            Damage::Text(from, to) => {
+                assert_eq!(base.matches(from).count(), 1, "{name}");
+                base.replacen(from, to, 1).into_bytes()
+            }
+            Damage::Truncate => base.as_bytes()[..base.len() / 2].to_vec(),
+        };
+        files.insert(file.clone(), bytes);
+        cases.push(Case {
+            file,
+            decoder,
+            error_path: Some(error_path),
+        });
+    }
+    files.insert("cases.json".to_owned(), pretty(&cases));
+
     let sums: String = files
         .iter()
         .map(|(path, bytes)| format!("{}  {path}\n", hex(&Sha256::digest(bytes))))
         .collect();
     files.insert("SHA256SUMS".to_owned(), sums.into_bytes());
-    files.into_iter().collect()
+    files
 }
+
+enum Damage {
+    Set(&'static str, Value),
+    Remove(&'static str),
+    Text(&'static str, &'static str),
+    Truncate,
+}
+
+fn damages() -> Vec<(
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Damage,
+)> {
+    let unsafe_int = json!(MAX_SAFE + 2);
+    let held = "fixtures/held.json";
+    let settled = "fixtures/settled.json";
+    vec![
+        (
+            "missing-field",
+            "receipt",
+            held,
+            "$.balance",
+            Damage::Remove("balance"),
+        ),
+        (
+            "unknown-status",
+            "receipt",
+            held,
+            "$.status",
+            Damage::Set("/status", json!("refunded")),
+        ),
+        (
+            "wrong-contract",
+            "receipt",
+            held,
+            "$.contract",
+            Damage::Set("/contract", json!("gannet.receipt.v2")),
+        ),
+        (
+            "money-as-number",
+            "receipt",
+            held,
+            "$.held.total",
+            Damage::Set("/held/total", json!(0.01)),
+        ),
+        (
+            "money-11-decimals",
+            "receipt",
+            held,
+            "$.held.total",
+            Damage::Set("/held/total", json!("0.01000000000")),
+        ),
+        (
+            "unsafe-sequence",
+            "receipt",
+            held,
+            "$.sequence",
+            Damage::Set("/sequence", unsafe_int.clone()),
+        ),
+        (
+            "unsafe-recorded-at",
+            "receipt",
+            held,
+            "$.recorded_at_ms",
+            Damage::Set("/recorded_at_ms", unsafe_int.clone()),
+        ),
+        (
+            "unsafe-quantity",
+            "receipt",
+            settled,
+            "$.lines[1].quantity",
+            Damage::Set("/lines/1/quantity", unsafe_int.clone()),
+        ),
+        (
+            "fractional-quantity",
+            "receipt",
+            settled,
+            "$.lines[0].quantity",
+            Damage::Set("/lines/0/quantity", json!(8.5)),
+        ),
+        (
+            "unsafe-corrects-sequence",
+            "receipt",
+            "fixtures/corrected.json",
+            "$.corrects.sequence",
+            Damage::Set("/corrects/sequence", unsafe_int.clone()),
+        ),
+        (
+            "malformed-json",
+            "receipt",
+            held,
+            "$",
+            Damage::Text("\"sequence\": 3,", "\"sequence\": 3,,"),
+        ),
+        ("truncated", "receipt", held, "$", Damage::Truncate),
+        (
+            "receipts-unsafe-sequence",
+            "receipts",
+            "receipts/req-settled.json",
+            "$[1].sequence",
+            Damage::Set("/1/sequence", unsafe_int.clone()),
+        ),
+        (
+            "catalog-money-as-number",
+            "catalog",
+            "catalog.json",
+            "$.plans[0].seat_price",
+            Damage::Set("/plans/0/seat_price", json!(20)),
+        ),
+        (
+            "quote-unsafe-tokens",
+            "quote",
+            "quotes/usd20x5.json",
+            "$.limits.tokens_per_minute",
+            Damage::Set("/limits/tokens_per_minute", unsafe_int),
+        ),
+        (
+            "quote-unknown-tier",
+            "quote",
+            "quotes/usd20x5.json",
+            "$.tier",
+            Damage::Set("/tier", json!("usd30")),
+        ),
+        (
+            "error-missing-code",
+            "error",
+            "errors/unknown-request.json",
+            "$.code",
+            Damage::Remove("code"),
+        ),
+        (
+            "amount-over-max",
+            "receipt",
+            settled,
+            "$.balance.wallet",
+            Damage::Set("/balance/wallet", json!(OVER_MAX)),
+        ),
+        (
+            "amount-over-max-leading-zeros",
+            "receipt",
+            settled,
+            "$.lines[0].unit_price",
+            Damage::Set("/lines/0/unit_price", json!(format!("000{OVER_MAX}"))),
+        ),
+        (
+            "receipts-amount-over-max",
+            "receipts",
+            "receipts/req-settled.json",
+            "$[0].held.monthly",
+            Damage::Set("/0/held/monthly", json!(OVER_MAX)),
+        ),
+        (
+            "catalog-amount-over-max",
+            "catalog",
+            "catalog.json",
+            "$.models[0].input",
+            Damage::Set("/models/0/input", json!(OVER_MAX)),
+        ),
+        (
+            "quote-amount-oversized",
+            "quote",
+            "quotes/usd100x6.json",
+            "$.price",
+            Damage::Set("/price", json!("9999999999999999999999.000000000000")),
+        ),
+    ]
+}
+
+/// One picodollar more than `Amount::MAX`.
+const OVER_MAX: &str = "9223372.036854775808";
 
 pub fn read_tree(dir: &Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
@@ -62,7 +400,9 @@ pub fn read_tree(dir: &Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
     Ok(out)
 }
 
-fn fixtures() -> Vec<(&'static str, Receipt)> {
+type Lists = Vec<(&'static str, Receipts)>;
+
+fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
     let tmp = tempfile::tempdir().expect("temp dir");
     let store = Store {
         dir: tmp.path().to_path_buf(),
@@ -170,7 +510,18 @@ fn fixtures() -> Vec<(&'static str, Receipt)> {
         )
         .unwrap();
 
-    vec![
+    let lists = [
+        "req-held",
+        "req-settled",
+        "req-split",
+        "req-released",
+        "req-pending",
+        "req-denied",
+        "req-corrected",
+    ]
+    .map(|request| (request, Receipts(l.receipts(&req(request)).unwrap())))
+    .into();
+    let receipts = vec![
         ("held", held),
         ("settled", settled),
         ("settled-split", settled_split),
@@ -178,7 +529,8 @@ fn fixtures() -> Vec<(&'static str, Receipt)> {
         ("pending", pending),
         ("denied", denied),
         ("corrected", corrected),
-    ]
+    ];
+    (receipts, lists)
 }
 
 fn hold(ledger: &mut Ledger, request: &str, item: Item, max: &str) -> Receipt {

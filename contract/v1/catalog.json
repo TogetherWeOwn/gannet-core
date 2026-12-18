@@ -151,5 +151,258 @@
       "computers": 24,
       "saved_slots": 16
     }
-  ]
+  ],
+  "plans": [
+    {
+      "id": "usd20",
+      "seat_price": "20.000000000000",
+      "monthly_credit": "20.000000000000",
+      "limits": {
+        "calls_per_minute": 5,
+        "tokens_per_minute": 500000,
+        "streams": 2,
+        "computers": 1,
+        "saved_slots": 0,
+        "starts": {
+          "per_minute": 1,
+          "per_hour": 3,
+          "per_day": 8
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 15,
+        "tokens_per_minute": 1500000,
+        "starts": {
+          "per_minute": 3,
+          "per_hour": 18,
+          "per_day": 48
+        }
+      },
+      "features": [],
+      "machine_sizes": [
+        "small",
+        "default"
+      ]
+    },
+    {
+      "id": "usd100",
+      "seat_price": "100.000000000000",
+      "monthly_credit": "105.000000000000",
+      "limits": {
+        "calls_per_minute": 15,
+        "tokens_per_minute": 1500000,
+        "streams": 5,
+        "computers": 3,
+        "saved_slots": 1,
+        "starts": {
+          "per_minute": 2,
+          "per_hour": 8,
+          "per_day": 24
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 45,
+        "tokens_per_minute": 4500000,
+        "starts": {
+          "per_minute": 6,
+          "per_hour": 48,
+          "per_day": 144
+        }
+      },
+      "features": [
+        "large_machines",
+        "named_snapshots"
+      ],
+      "machine_sizes": [
+        "small",
+        "default",
+        "large"
+      ]
+    },
+    {
+      "id": "usd250",
+      "seat_price": "250.000000000000",
+      "monthly_credit": "268.000000000000",
+      "limits": {
+        "calls_per_minute": 30,
+        "tokens_per_minute": 3000000,
+        "streams": 10,
+        "computers": 6,
+        "saved_slots": 2,
+        "starts": {
+          "per_minute": 3,
+          "per_hour": 15,
+          "per_day": 50
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 90,
+        "tokens_per_minute": 9000000,
+        "starts": {
+          "per_minute": 9,
+          "per_hour": 90,
+          "per_day": 300
+        }
+      },
+      "features": [
+        "large_machines",
+        "named_snapshots",
+        "extra_large_machines",
+        "event_notifications",
+        "usage_export"
+      ],
+      "machine_sizes": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    },
+    {
+      "id": "usd500",
+      "seat_price": "500.000000000000",
+      "monthly_credit": "545.000000000000",
+      "limits": {
+        "calls_per_minute": 50,
+        "tokens_per_minute": 5000000,
+        "streams": 16,
+        "computers": 10,
+        "saved_slots": 4,
+        "starts": {
+          "per_minute": 4,
+          "per_hour": 25,
+          "per_day": 90
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 150,
+        "tokens_per_minute": 15000000,
+        "starts": {
+          "per_minute": 12,
+          "per_hour": 150,
+          "per_day": 540
+        }
+      },
+      "features": [
+        "large_machines",
+        "named_snapshots",
+        "extra_large_machines",
+        "event_notifications",
+        "usage_export",
+        "network_controls",
+        "scoped_credentials"
+      ],
+      "machine_sizes": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    },
+    {
+      "id": "usd1000",
+      "seat_price": "1000.000000000000",
+      "monthly_credit": "1110.000000000000",
+      "limits": {
+        "calls_per_minute": 75,
+        "tokens_per_minute": 7500000,
+        "streams": 24,
+        "computers": 16,
+        "saved_slots": 8,
+        "starts": {
+          "per_minute": 6,
+          "per_hour": 40,
+          "per_day": 160
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 225,
+        "tokens_per_minute": 22500000,
+        "starts": {
+          "per_minute": 18,
+          "per_hour": 240,
+          "per_day": 960
+        }
+      },
+      "features": [
+        "large_machines",
+        "named_snapshots",
+        "extra_large_machines",
+        "event_notifications",
+        "usage_export",
+        "network_controls",
+        "scoped_credentials",
+        "priority_support"
+      ],
+      "machine_sizes": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    },
+    {
+      "id": "usd2000",
+      "seat_price": "2000.000000000000",
+      "monthly_credit": "2250.000000000000",
+      "limits": {
+        "calls_per_minute": 100,
+        "tokens_per_minute": 10000000,
+        "streams": 32,
+        "computers": 24,
+        "saved_slots": 16,
+        "starts": {
+          "per_minute": 8,
+          "per_hour": 60,
+          "per_day": 240
+        }
+      },
+      "ceilings": {
+        "calls_per_minute": 300,
+        "tokens_per_minute": 30000000,
+        "starts": {
+          "per_minute": 24,
+          "per_hour": 360,
+          "per_day": 1440
+        }
+      },
+      "features": [
+        "large_machines",
+        "named_snapshots",
+        "extra_large_machines",
+        "event_notifications",
+        "usage_export",
+        "network_controls",
+        "scoped_credentials",
+        "priority_support"
+      ],
+      "machine_sizes": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    }
+  ],
+  "burst": {
+    "enabled_by_default": false,
+    "bands": [
+      {
+        "ratio_up_to": "1.00",
+        "price_multiplier": "1.00"
+      },
+      {
+        "ratio_up_to": "1.50",
+        "price_multiplier": "1.10"
+      },
+      {
+        "ratio_up_to": "2.00",
+        "price_multiplier": "1.25"
+      },
+      {
+        "ratio_up_to": "3.00",
+        "price_multiplier": "1.50"
+      }
+    ]
+  }
 }

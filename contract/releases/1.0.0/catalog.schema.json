@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Catalog",
+  "type": "object",
+  "properties": {
+    "amount_decimals": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    },
+    "contract": {
+      "$ref": "#/$defs/CatalogContract"
+    },
+    "currency": {
+      "$ref": "#/$defs/Currency"
+    },
+    "machines": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MachinePrice"
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ModelPrice"
+      }
+    },
+    "price_version": {
+      "type": "string"
+    },
+    "rounding": {
+      "$ref": "#/$defs/Rounding"
+    },
+    "tiers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Tier"
+      }
+    }
+  },
+  "required": [
+    "contract",
+    "price_version",
+    "currency",
+    "amount_decimals",
+    "rounding",
+    "models",
+    "machines",
+    "tiers"
+  ],
+  "$defs": {
+    "Amount": {
+      "description": "USD with exactly 12 decimals (picodollars), at most 9223372.036854775807. A string, never a JSON number.",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]{12}$"
+    },
+    "CatalogContract": {
+      "type": "string",
+      "enum": [
+        "gannet.catalog.v1"
+      ]
+    },
+    "Currency": {
+      "type": "string",
+      "enum": [
+        "USD"
+      ]
+    },
+    "MachinePrice": {
+      "description": "The unit price is USD per hour.",
+      "type": "object",
+      "properties": {
+        "hourly": {
+          "$ref": "#/$defs/Amount"
+        },
+        "size": {
+          "$ref": "#/$defs/MachineSize"
+        }
+      },
+      "required": [
+        "size",
+        "hourly"
+      ]
+    },
+    "MachineSize": {
+      "type": "string",
+      "enum": [
+        "small",
+        "default",
+        "large",
+        "extra_large"
+      ]
+    },
+    "ModelPrice": {
+      "description": "Unit prices are USD per million tokens.",
+      "type": "object",
+      "properties": {
+        "cached": {
+          "$ref": "#/$defs/Amount"
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "$ref": "#/$defs/Amount"
+        },
+        "name": {
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/Amount"
+        },
+        "status": {
+          "$ref": "#/$defs/ModelStatus"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "input",
+        "output",
+        "cached",
+        "status"
+      ]
+    },
+    "ModelStatus": {
+      "type": "string",
+      "enum": [
+        "pilot",
+        "pilot_after_version_check",
+        "conditional",
+        "find_cheaper_supply",
+        "only_for_suitable_workloads",
+        "hold_general_offer"
+      ]
+    },
+    "Rounding": {
+      "description": "Every receipt line is floored to whole picodollars (1e-12 USD) on its own.",
+      "type": "string",
+      "enum": [
+        "floor_per_line"
+      ]
+    },
+    "Tier": {
+      "type": "object",
+      "properties": {
+        "calls_per_minute": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "computers": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "monthly_credit": {
+          "$ref": "#/$defs/Amount"
+        },
+        "saved_slots": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "seat_price": {
+          "$ref": "#/$defs/Amount"
+        },
+        "streams": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "tokens_per_minute": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seat_price",
+        "monthly_credit",
+        "calls_per_minute",
+        "tokens_per_minute",
+        "streams",
+        "computers",
+        "saved_slots"
+      ]
+    }
+  }
+}

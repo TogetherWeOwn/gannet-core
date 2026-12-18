@@ -1,0 +1,23 @@
+{
+  "contract": "gannet.receipt.v1",
+  "account": "acct_fixture",
+  "request": "req-denied",
+  "event": "req-denied",
+  "sequence": 10,
+  "recorded_at_ms": 1797573600000,
+  "price_version": "2026-12-18",
+  "item": {
+    "kind": "model",
+    "model": "deepseek-v4.1-flash-1214"
+  },
+  "status": "denied",
+  "reason": "insufficient_funds",
+  "required": "100.000000000000",
+  "spendable": "5.930000000000",
+  "balance": {
+    "monthly": "0.930000000000",
+    "wallet": "5.000000000000",
+    "held": "0.060000000000",
+    "spendable": "5.930000000000"
+  }
+}

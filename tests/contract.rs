@@ -1,14 +1,24 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::process::Command;
 
-use gannet_core::contract::{generate, read_tree};
+use gannet_core::api::{ErrorBody, Receipts};
+use gannet_core::catalog::Catalog;
+use gannet_core::client::TARBALL;
+use gannet_core::contract::{CONTRACT_DIR, PACKAGE_DIR, PREVIOUS_DIR, generate, read_tree, repo};
 use gannet_core::int::MAX_SAFE;
+use gannet_core::money::Amount;
+use gannet_core::plan::Quote;
 use gannet_core::receipt::Receipt;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const REGENERATE: &str = "cargo run --locked --bin gannet-contract";
 
-fn committed() -> std::collections::BTreeMap<String, Vec<u8>> {
-    read_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("contract/v1")).unwrap()
+fn committed() -> BTreeMap<String, Vec<u8>> {
+    read_tree(&repo().join(CONTRACT_DIR)).unwrap()
+}
+
+fn previous() -> BTreeMap<String, Vec<u8>> {
+    read_tree(&repo().join(PREVIOUS_DIR)).unwrap()
 }
 
 fn json(bytes: &[u8]) -> Value {
@@ -26,25 +36,31 @@ fn assert_valid(validator: &jsonschema::Validator, name: &str, bytes: &[u8]) {
         .collect();
     assert!(
         errors.is_empty(),
-        "{name} does not match the committed schema: {}",
+        "{name} does not match the schema: {}",
         errors.join("; ")
     );
 }
 
 #[test]
 fn committed_contract_matches_the_generator() {
-    let committed = committed();
+    let mut committed = BTreeMap::new();
+    for dir in [CONTRACT_DIR, PACKAGE_DIR] {
+        for (path, bytes) in read_tree(&repo().join(dir)).unwrap() {
+            committed.insert(format!("{dir}/{path}"), bytes);
+        }
+    }
+    let sum = format!("packages/{TARBALL}.sha256");
+    committed.insert(sum.clone(), std::fs::read(repo().join(&sum)).unwrap());
     let generated = generate();
-    let names = |it: Vec<&String>| it.into_iter().cloned().collect::<Vec<_>>();
     assert_eq!(
-        names(committed.keys().collect()),
-        names(generated.iter().map(|(p, _)| p).collect()),
-        "contract/v1 has missing or extra files; run `{REGENERATE}`"
+        committed.keys().collect::<Vec<_>>(),
+        generated.keys().collect::<Vec<_>>(),
+        "missing or extra generated files; run `{REGENERATE}`"
     );
     for (path, bytes) in &generated {
         assert!(
             committed[path] == *bytes,
-            "contract/v1/{path} is stale; run `{REGENERATE}`"
+            "{path} is stale; run `{REGENERATE}`"
         );
     }
 }
@@ -73,7 +89,7 @@ fn receipts_validate_against_the_committed_schema() {
     }
     for (name, bytes) in generate()
         .into_iter()
-        .filter(|(p, _)| p.starts_with("fixtures/"))
+        .filter(|(p, _)| p.starts_with("contract/v1/fixtures/"))
     {
         assert_valid(&receipts, &format!("fresh {name}"), &bytes);
         checked += 1;
@@ -146,7 +162,7 @@ fn every_wire_integer_fits_a_javascript_number() {
     let mut unbounded = Vec::new();
     for (name, bytes) in committed()
         .iter()
-        .filter(|(p, _)| p.ends_with(".schema.json"))
+        .filter(|(p, _)| p.ends_with(".schema.json") || *p == "openapi.json")
     {
         walk(&json(bytes), name, &mut unbounded);
     }
@@ -178,4 +194,639 @@ fn schema_rejects_integers_javascript_cannot_read() {
         "/recorded_at_ms",
         (-(MAX_SAFE as i64) - 2).into()
     )));
+}
+
+/// Each instance in a contract directory, with the decoder `cases.json` names for it.
+fn instances(files: &BTreeMap<String, Vec<u8>>) -> Vec<(String, String, Option<String>)> {
+    let cases = json(&committed()["cases.json"]);
+    cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| files.contains_key(c["file"].as_str().unwrap()))
+        .map(|c| {
+            (
+                c["file"].as_str().unwrap().to_owned(),
+                c["decoder"].as_str().unwrap().to_owned(),
+                c["error_path"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// A validator for one OpenAPI component, resolved against the committed `openapi.json`:
+/// the same schemas the client package embeds.
+fn component(decoder: &str) -> jsonschema::Validator {
+    let root = match decoder {
+        "receipt" => "Receipt",
+        "receipts" => "Receipts",
+        "catalog" => "Catalog",
+        "quote" => "Quote",
+        "error" => "ErrorBody",
+        other => panic!("unknown decoder {other}"),
+    };
+    let openapi = json(&committed()["openapi.json"]);
+    jsonschema::validator_for(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": format!("#/components/schemas/{root}"),
+        "components": openapi["components"],
+    }))
+    .unwrap()
+}
+
+fn rust_accepts(decoder: &str, bytes: &[u8]) -> bool {
+    match decoder {
+        "receipt" => serde_json::from_slice::<Receipt>(bytes).is_ok(),
+        "receipts" => serde_json::from_slice::<Receipts>(bytes).is_ok(),
+        "catalog" => serde_json::from_slice::<Catalog>(bytes).is_ok(),
+        "quote" => serde_json::from_slice::<Quote>(bytes).is_ok(),
+        "error" => serde_json::from_slice::<ErrorBody>(bytes).is_ok(),
+        other => panic!("unknown decoder {other}"),
+    }
+}
+
+#[test]
+fn the_previous_release_is_the_frozen_b14ab82_contract() {
+    let previous = previous();
+    let sums = String::from_utf8(previous["SHA256SUMS"].clone()).unwrap();
+    let hex = |bytes: &[u8]| -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    assert_eq!(
+        hex(sums.as_bytes()),
+        "9a1718fb7742c62edd00c2759f689a739a36a9c93bb1849e448467cdd1f9431c"
+    );
+    let listed: Vec<&str> = sums.lines().map(|l| &l[66..]).collect();
+    assert_eq!(
+        listed,
+        previous
+            .keys()
+            .filter(|p| *p != "SHA256SUMS")
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    for line in sums.lines() {
+        let (sum, path) = line.split_once("  ").unwrap();
+        assert_eq!(hex(&previous[path]), sum, "{path}");
+    }
+}
+
+#[test]
+fn previous_instances_deserialize_and_validate_against_the_current_schemas() {
+    let previous = previous();
+    let instances = instances(&previous);
+    assert_eq!(instances.len(), 8, "catalog.json and seven receipts");
+    for (file, decoder, error_path) in instances {
+        assert_eq!(error_path, None);
+        assert!(rust_accepts(&decoder, &previous[&file]), "{file}");
+        assert_valid(&component(&decoder), &file, &previous[&file]);
+        let published = format!("{decoder}.schema.json");
+        assert_valid(&validator(&published), &file, &previous[&file]);
+    }
+}
+
+#[test]
+fn current_instances_validate_against_the_previous_schemas() {
+    let previous = previous();
+    let old = |name: &str| jsonschema::validator_for(&json(&previous[name])).unwrap();
+    let (receipt, catalog) = (old("receipt.schema.json"), old("catalog.schema.json"));
+    let current = committed();
+    let mut checked = 0;
+    for (file, decoder, error_path) in instances(&current) {
+        if error_path.is_some() {
+            continue;
+        }
+        let bytes = &current[&file];
+        match decoder.as_str() {
+            "receipt" => assert_valid(&receipt, &file, bytes),
+            "catalog" => assert_valid(&catalog, &file, bytes),
+            "receipts" => {
+                for (i, item) in json(bytes).as_array().unwrap().iter().enumerate() {
+                    assert_valid(
+                        &receipt,
+                        &format!("{file}[{i}]"),
+                        &serde_json::to_vec(item).unwrap(),
+                    );
+                }
+            }
+            _ => continue,
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 1 + 7 + 7);
+}
+
+#[test]
+fn rust_and_the_schema_agree_on_every_case() {
+    let current = committed();
+    let cases = instances(&current);
+    assert_eq!(cases.iter().filter(|c| c.2.is_some()).count(), 22);
+    for (file, decoder, error_path) in cases {
+        let bytes = &current[&file];
+        let schema_accepts = serde_json::from_slice::<Value>(bytes)
+            .is_ok_and(|value| component(&decoder).is_valid(&value));
+        let valid = error_path.is_none();
+        assert_eq!(schema_accepts, valid, "jsonschema on {file}");
+        assert_eq!(rust_accepts(&decoder, bytes), valid, "serde on {file}");
+    }
+}
+
+#[test]
+fn openapi_component_schemas_are_the_published_schemas() {
+    let current = committed();
+    let openapi = json(&current["openapi.json"]);
+    let components = openapi["components"]["schemas"].as_object().unwrap();
+    let rewrite = |schema: &Value| -> Value {
+        serde_json::from_str(
+            &schema
+                .to_string()
+                .replace("\"#/$defs/", "\"#/components/schemas/"),
+        )
+        .unwrap()
+    };
+    for (file, root) in [
+        ("receipt.schema.json", "Receipt"),
+        ("catalog.schema.json", "Catalog"),
+        ("quote.schema.json", "Quote"),
+        ("error.schema.json", "ErrorBody"),
+    ] {
+        let mut published = json(&current[file]);
+        let defs = published
+            .as_object_mut()
+            .unwrap()
+            .remove("$defs")
+            .unwrap_or_else(|| json!({}));
+        for key in ["$schema", "title"] {
+            published.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(rewrite(&published), components[root], "{file} root");
+        for (name, def) in defs.as_object().unwrap() {
+            assert_eq!(rewrite(def), components[name], "{file} $defs/{name}");
+        }
+    }
+}
+
+#[test]
+fn openapi_describes_three_reads_with_resolvable_refs() {
+    let openapi = json(&committed()["openapi.json"]);
+    assert_eq!(openapi["openapi"], "3.1.1");
+    assert_eq!(openapi["info"]["version"], "1.1.1");
+    assert!(openapi.get("security").is_none());
+    let mut operations = Vec::new();
+    for (path, item) in openapi["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            operations.push(format!(
+                "{method} {path} {}",
+                operation["operationId"].as_str().unwrap()
+            ));
+            assert!(operation.get("security").is_none());
+            for param in operation["parameters"].as_array().into_iter().flatten() {
+                if param["in"] == "path" {
+                    assert!(path.contains(&format!("{{{}}}", param["name"].as_str().unwrap())));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        operations,
+        [
+            "get /v1/catalog getCatalog",
+            "get /v1/plans/{tier}/quote getQuote",
+            "get /v1/receipts/{request} listReceipts",
+        ]
+    );
+    fn refs(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(Value::String(target)) = fields.get("$ref") {
+                    out.push(target.clone());
+                }
+                fields.values().for_each(|v| refs(v, out));
+            }
+            Value::Array(items) => items.iter().for_each(|v| refs(v, out)),
+            _ => {}
+        }
+    }
+    let mut targets = Vec::new();
+    refs(&openapi, &mut targets);
+    assert!(!targets.is_empty());
+    for target in targets {
+        let pointer = target.strip_prefix('#').unwrap();
+        assert!(
+            openapi.pointer(pointer).is_some(),
+            "{target} does not resolve"
+        );
+    }
+}
+
+/// Amount-shaped strings at and around `Amount::MAX`, with and without leading zeros. The first
+/// three are amounts Rust stores; the rest are too large.
+const EDGES: [&str; 8] = [
+    "9223372.036854775807",
+    "0009223372.036854775807",
+    "000.000000000000",
+    "9223372.036854775808",
+    "0009223372.036854775808",
+    "9223373.000000000000",
+    "18446744.073709551616",
+    "9999999999999999999999.000000000000",
+];
+const AMOUNT: [bool; 8] = [true, true, true, false, false, false, false, false];
+
+/// Strings to compare the Amount pattern with `Amount::parse`: each digit of `Amount::MAX`
+/// stepped either way, leading zeros, malformed shapes and `random` seeded strings that share a
+/// prefix with MAX's digits.
+fn amount_texts(random: usize) -> Vec<String> {
+    const PICO: u128 = 1_000_000_000_000;
+    let max = u128::from(Amount::MAX.pico());
+    let top = u128::from(u64::MAX);
+    let mut values = vec![0, 1, PICO, max - 1, max, max + 1, top, top + 1];
+    for k in 0..20 {
+        let step = 10u128.pow(k);
+        values.extend([max.saturating_sub(step), max + step]);
+    }
+    let mut texts = Vec::new();
+    for value in values {
+        for zeros in [0, 1, 3, 25] {
+            let pad = "0".repeat(zeros);
+            texts.push(format!("{pad}{}.{:012}", value / PICO, value % PICO));
+        }
+    }
+    texts.extend(
+        [
+            "",
+            "0",
+            "0.",
+            ".000000000000",
+            "9223372036854775807",
+            "0.00000000000",
+            "0.0000000000000",
+            "-0.000000000000",
+            "+0.000000000000",
+            " 0.000000000000",
+            "0.000000000000 ",
+            "0.000000000000\n",
+            "\n0.000000000000",
+            "1e3.000000000000",
+            "0x1.000000000000",
+            "0,000000000000",
+            "0..000000000000",
+            "0.000000000000.0",
+            "0.00000000000a",
+            "\u{0660}.000000000000",
+            "\u{ff10}.000000000000",
+            "9223372.03685477580\u{ff17}",
+        ]
+        .map(String::from),
+    );
+
+    let digits = Amount::MAX.to_string().replace('.', "");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    for _ in 0..random {
+        let mut near = digits[..next(20) as usize].to_owned();
+        while near.len() < digits.len() {
+            near.push(char::from(b'0' + next(10) as u8));
+        }
+        let (mut whole, mut frac) = (near[..7].to_owned(), near[7..].to_owned());
+        match next(8) {
+            0 => whole.truncate(1 + next(6) as usize),
+            1 => whole.push(char::from(b'0' + next(10) as u8)),
+            2 => frac.truncate(11),
+            3 => frac.push('0'),
+            _ => {}
+        }
+        let pad = "0".repeat(if next(4) == 0 { next(4) as usize } else { 0 });
+        texts.push(format!("{pad}{whole}.{frac}"));
+    }
+    texts
+}
+
+#[test]
+fn the_amount_pattern_accepts_exactly_what_amount_parse_accepts() {
+    let openapi = json(&committed()["openapi.json"]);
+    let amount = jsonschema::validator_for(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/components/schemas/Amount",
+        "components": openapi["components"],
+    }))
+    .unwrap();
+    let texts = amount_texts(20_000);
+    let mut parsed = 0;
+    for text in &texts {
+        let ok = Amount::parse(text).is_ok();
+        assert_eq!(amount.is_valid(&json!(text)), ok, "{text:?}");
+        parsed += usize::from(ok);
+    }
+    assert!(
+        parsed > texts.len() / 4 && parsed < texts.len() * 3 / 4,
+        "{parsed} of {} parse",
+        texts.len()
+    );
+}
+
+/// The JSON pointer and JSONPath of every string value, to change one at a time.
+fn strings(value: &Value, pointer: &str, path: &str, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::String(_) => out.push((pointer.to_owned(), path.to_owned())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                strings(
+                    item,
+                    &format!("{pointer}/{i}"),
+                    &format!("{path}[{i}]"),
+                    out,
+                );
+            }
+        }
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                let token = key.replace('~', "~0").replace('/', "~1");
+                strings(
+                    field,
+                    &format!("{pointer}/{token}"),
+                    &format!("{path}.{key}"),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every valid instance of the current and the 1.0.0 contract, with the decoder that reads it.
+/// Each receipt also appears as a one-item list, the shape the fetch client returns.
+fn documents() -> Vec<(String, String, Value)> {
+    let mut out = Vec::new();
+    for (release, files) in [("current", committed()), ("1.0.0", previous())] {
+        for (file, decoder, error_path) in instances(&files) {
+            if error_path.is_some() {
+                continue;
+            }
+            let value = json(&files[&file]);
+            if decoder == "receipt" {
+                let list = Value::Array(vec![value.clone()]);
+                out.push((format!("{release} [{file}]"), "receipts".to_owned(), list));
+            }
+            out.push((format!("{release} {file}"), decoder, value));
+        }
+    }
+    out
+}
+
+/// Whether serde reads `value` as `decoder`'s type. Records a problem unless the committed
+/// schema agrees and, on a rejection, reports an error at `pointer` itself. Branches of a
+/// `oneOf` that do not apply add errors of their own elsewhere.
+fn rust_reads(
+    schema: &jsonschema::Validator,
+    decoder: &str,
+    value: &Value,
+    pointer: &str,
+    problems: &mut Vec<String>,
+) -> bool {
+    let reads = rust_accepts(decoder, &serde_json::to_vec(value).unwrap());
+    let evaluation = schema.evaluate(value);
+    let at: Vec<String> = evaluation
+        .iter_errors()
+        .map(|e| e.instance_location.as_str().to_owned())
+        .collect();
+    if evaluation.flag().valid != reads {
+        problems.push(format!(
+            "{decoder} {pointer}: serde reads {reads}, schema errors {at:?}"
+        ));
+    } else if !reads && !at.iter().any(|loc| loc == pointer) {
+        problems.push(format!("{decoder} {pointer}: schema errors at {at:?}"));
+    }
+    reads
+}
+
+/// A response for the generated client, and the JSONPath it must fail at, or `None`.
+struct Probe {
+    label: String,
+    decoder: String,
+    text: String,
+    error_path: Option<String>,
+}
+
+/// Runs each probe through the generated decoder and, for the shapes an endpoint returns, the
+/// fetch client, and records each verdict or path that differs from Rust's.
+fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
+    let input: Vec<Value> = probes
+        .iter()
+        .map(|p| json!({ "decoder": p.decoder, "text": p.text }))
+        .collect();
+    // A file, not a pipe: Node 24.22.3 segfaults in `readFileSync(0)` while a pipe still fills.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), serde_json::to_vec(&input).unwrap()).unwrap();
+    let output = Command::new("node")
+        .arg(repo().join("tests/node/differential.mjs"))
+        .arg(repo().join(PACKAGE_DIR).join("index.js"))
+        .arg(file.path())
+        .output()
+        .expect("Node 24 runs the generated client");
+    assert!(
+        output.status.success(),
+        "tests/node/differential.mjs failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let verdicts: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(verdicts.len(), probes.len());
+
+    for (probe, verdict) in probes.iter().zip(&verdicts) {
+        let status = if probe.decoder == "error" { 404 } else { 200 };
+        let decoded = json!(probe.error_path);
+        let fetched = match probe.decoder.as_str() {
+            "receipt" => None,
+            _ => Some(json!(
+                probe.error_path.as_ref().map(|p| format!("{p} {status}"))
+            )),
+        };
+        if verdict["decoded"] != decoded || verdict.get("fetched").cloned() != fetched {
+            problems.push(format!("{}: Rust {decoded}, client {verdict}", probe.label));
+        }
+    }
+}
+
+fn assert_none(problems: &[String], checked: usize) {
+    let (client, schema): (Vec<&String>, Vec<&String>) =
+        problems.iter().partition(|p| p.contains(", client "));
+    let first = |list: &[&String]| {
+        list.iter()
+            .take(20)
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        problems.is_empty(),
+        "{checked} checks: {} schema and {} client problems\n{}\n{}",
+        schema.len(),
+        client.len(),
+        first(&schema),
+        first(&client)
+    );
+}
+
+fn validators() -> BTreeMap<&'static str, jsonschema::Validator> {
+    ["receipt", "receipts", "catalog", "quote", "error"]
+        .map(|decoder| (decoder, component(decoder)))
+        .into()
+}
+
+#[test]
+fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
+    let validators = validators();
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    let (mut amounts, mut free) = (Vec::new(), Vec::new());
+    for (label, decoder, doc) in documents() {
+        let schema = &validators[decoder.as_str()];
+        let mut positions = Vec::new();
+        strings(&doc, "", "$", &mut positions);
+        for (pointer, path) in positions {
+            let mut verdicts = Vec::new();
+            for text in EDGES {
+                let mut changed = doc.clone();
+                *changed.pointer_mut(&pointer).unwrap() = json!(text);
+                let reads = rust_reads(schema, &decoder, &changed, &pointer, &mut problems);
+                verdicts.push(reads);
+                probes.push(Probe {
+                    label: format!("{label} {path} = {text}"),
+                    decoder: decoder.clone(),
+                    text: serde_json::to_string_pretty(&changed).unwrap(),
+                    error_path: (!reads).then(|| path.clone()),
+                });
+            }
+            let position = format!("{label} {path}");
+            if verdicts == AMOUNT {
+                amounts.push(position);
+            } else {
+                assert!(
+                    verdicts.iter().all(|v| *v == verdicts[0]),
+                    "{position} is neither an amount nor indifferent to amounts: {verdicts:?}"
+                );
+                if verdicts[0] {
+                    free.push(position);
+                }
+            }
+        }
+
+        // An unknown field is ignored, whatever it holds.
+        for text in EDGES {
+            let mut changed = doc.clone();
+            let root = match &mut changed {
+                Value::Array(items) => &mut items[0],
+                other => other,
+            };
+            root.as_object_mut()
+                .unwrap()
+                .insert("external_reference".into(), json!(text));
+            assert!(
+                rust_reads(schema, &decoder, &changed, "", &mut problems),
+                "{label} {text}"
+            );
+            probes.push(Probe {
+                label: format!("{label} external_reference = {text}"),
+                decoder: decoder.clone(),
+                text: serde_json::to_string_pretty(&changed).unwrap(),
+                error_path: None,
+            });
+        }
+    }
+
+    for position in [
+        "current fixtures/settled.json $.balance.wallet",
+        "current fixtures/settled.json $.lines[0].unit_price",
+        "current receipts/req-settled.json $[0].held.monthly",
+        "current catalog.json $.models[0].input",
+        "current quotes/usd100x6.json $.price",
+        "current fixtures/denied.json $.required",
+        "current fixtures/pending.json $.disputed.total",
+        "current fixtures/corrected.json $.refunded.wallet",
+        "current catalog.json $.plans[5].seat_price",
+        "1.0.0 fixtures/settled.json $.lines[2].amount",
+        "1.0.0 [fixtures/corrected.json] $[0].balance.monthly",
+    ] {
+        assert!(
+            amounts.iter().any(|a| a == position),
+            "{position} is not an amount"
+        );
+    }
+    for position in [
+        "current fixtures/settled.json $.request",
+        "current receipts/req-settled.json $[1].event",
+        "current catalog.json $.models[0].id",
+        "1.0.0 fixtures/held.json $.price_version",
+    ] {
+        assert!(
+            free.iter().any(|f| f == position),
+            "{position} is not free text"
+        );
+    }
+    // 248 in the current instances, 105 in the 1.0.0 ones and 62 + 62 in their receipts as lists.
+    assert_eq!(amounts.len(), 477);
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
+}
+
+#[test]
+fn the_generated_client_reads_each_amount_text_as_amount_parse_does() {
+    let validators = validators();
+    let current = committed();
+    let texts = amount_texts(400);
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    for (file, decoder, pointer, path) in [
+        (
+            "fixtures/settled.json",
+            "receipt",
+            "/balance/wallet",
+            "$.balance.wallet",
+        ),
+        (
+            "fixtures/settled.json",
+            "receipt",
+            "/lines/0/unit_price",
+            "$.lines[0].unit_price",
+        ),
+        (
+            "receipts/req-settled.json",
+            "receipts",
+            "/0/held/monthly",
+            "$[0].held.monthly",
+        ),
+        (
+            "catalog.json",
+            "catalog",
+            "/models/0/input",
+            "$.models[0].input",
+        ),
+        ("quotes/usd100x6.json", "quote", "/price", "$.price"),
+    ] {
+        let doc = json(&current[file]);
+        for text in &texts {
+            let mut changed = doc.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!(text);
+            let parsed = Amount::parse(text).is_ok();
+            let schema = &validators[decoder];
+            let reads = rust_reads(schema, decoder, &changed, pointer, &mut problems);
+            assert_eq!(reads, parsed, "{text:?}");
+            probes.push(Probe {
+                label: format!("{file} {path} = {text:?}"),
+                decoder: decoder.to_owned(),
+                text: serde_json::to_string_pretty(&changed).unwrap(),
+                error_path: (!parsed).then(|| path.to_owned()),
+            });
+        }
+    }
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
 }

@@ -1,0 +1,13 @@
+{
+  "contract": "gannet.receipt.v1",
+  "account": "acct_fixture",
+  "request": "req-held",
+  "event": "req-held",
+  "sequence": 3,
+  "recorded_at_ms": 1797573600000,
+  "price_version": "2026-12-18",
+  "item": {
+    "kind": "model",
+    "model": "deepseek-v4.1-flash-1214"
+  },
+  

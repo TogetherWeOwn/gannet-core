@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::int::{SafeUint, UnsafeInteger};
 use crate::money::{Amount, Overflow};
+use crate::plan::{Burst, Plan, TierId, burst};
 
 pub const PRICE_VERSION: &str = "2026-12-18";
 
@@ -37,6 +38,14 @@ pub struct Catalog {
     pub models: Vec<ModelPrice>,
     pub machines: Vec<MachinePrice>,
     pub tiers: Vec<Tier>,
+    /// Since 1.1.0. One entry per tier, with its id, starts, ceilings, features and machine sizes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<Plan>")]
+    pub plans: Option<Vec<Plan>>,
+    /// Since 1.1.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Burst")]
+    pub burst: Option<Burst>,
 }
 
 /// Unit prices are USD per million tokens.
@@ -264,27 +273,6 @@ fn model(
     }
 }
 
-fn tier(
-    seat: u64,
-    credit: u64,
-    calls: u64,
-    tokens: u64,
-    streams: u64,
-    computers: u64,
-    slots: u64,
-) -> Tier {
-    let count = |n| SafeUint::new(n).expect("catalog counts fit a JavaScript number");
-    Tier {
-        seat_price: usd(seat * 1_000_000),
-        monthly_credit: usd(credit * 1_000_000),
-        calls_per_minute: count(calls),
-        tokens_per_minute: count(tokens),
-        streams: count(streams),
-        computers: count(computers),
-        saved_slots: count(slots),
-    }
-}
-
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     use ModelStatus::*;
     Catalog {
@@ -385,14 +373,23 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
                 hourly: usd(400_000),
             },
         ],
-        tiers: vec![
-            tier(20, 20, 5, 500_000, 2, 1, 0),
-            tier(100, 105, 15, 1_500_000, 5, 3, 1),
-            tier(250, 268, 30, 3_000_000, 10, 6, 2),
-            tier(500, 545, 50, 5_000_000, 16, 10, 4),
-            tier(1000, 1110, 75, 7_500_000, 24, 16, 8),
-            tier(2000, 2250, 100, 10_000_000, 32, 24, 16),
-        ],
+        tiers: TierId::ALL
+            .into_iter()
+            .map(|id| {
+                let one = id.single_seat();
+                Tier {
+                    seat_price: id.seat_price(),
+                    monthly_credit: id.monthly_credit(),
+                    calls_per_minute: one.calls_per_minute,
+                    tokens_per_minute: one.tokens_per_minute,
+                    streams: one.streams,
+                    computers: one.computers,
+                    saved_slots: one.saved_slots,
+                }
+            })
+            .collect(),
+        plans: Some(TierId::ALL.map(TierId::plan).into()),
+        burst: Some(burst()),
     }
 });
 
