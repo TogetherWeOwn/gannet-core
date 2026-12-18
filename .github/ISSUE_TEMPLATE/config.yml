@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a vulnerability privately
+    url: https://github.com/TogetherWeOwn/.github/security/advisories/new
+    about: Private vulnerability reporting for the organization. Never open an issue for a vulnerability.
+  - name: Security policy
+    url: https://github.com/TogetherWeOwn/.github/blob/main/SECURITY.md
+    about: Report vulnerabilities privately, never as an issue
+  - name: Contributing guide
+    url: https://github.com/TogetherWeOwn/.github/blob/main/CONTRIBUTING.md
+    about: Read the contribution contract before opening a PR

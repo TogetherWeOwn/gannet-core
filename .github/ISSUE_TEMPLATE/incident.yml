@@ -1,0 +1,59 @@
+name: Incident
+description: Report a failure you observed, even if it happened only once.
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suspected vulnerability? Do not file it as an issue. Use [Report a vulnerability privately](https://github.com/TogetherWeOwn/.github/security/advisories/new), the private advisory form on TogetherWeOwn/.github.
+
+        Share only synthetic data. Leave out customer records, request or response payloads, keys, tokens and raw logs. A customer incident stays in protected support. Describe it here only with a made-up example.
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed result
+      description: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+      description: What should have happened?
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Affected release
+      description: Release, commit SHA or environment where you saw it.
+    validations:
+      required: true
+  - type: dropdown
+    id: occurrence
+    attributes:
+      label: How often
+      options:
+        - Once
+        - Sometimes
+        - Every time
+        - Not tried again
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Safe synthetic example
+      description: Optional. Made-up accounts, amounts and identifiers that show the failure.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps
+      description: Optional. Leave blank if you could not reproduce it.
+  - type: checkboxes
+    id: data-check
+    attributes:
+      label: Data check
+      options:
+        - label: This report contains no customer data, secrets or raw logs.
+          required: true
