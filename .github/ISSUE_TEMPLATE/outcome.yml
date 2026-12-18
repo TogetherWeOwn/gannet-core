@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Suspected vulnerability? Use **Security policy** in the issue picker instead. Share only synthetic data.
+        Suspected vulnerability? Do not file it as an issue. Use [Report a vulnerability privately](https://github.com/TogetherWeOwn/.github/security/advisories/new), the private advisory form on TogetherWeOwn/.github. Share only synthetic data.
 
         Link work in other repositories as native issue dependencies, not in this text.
   - type: textarea

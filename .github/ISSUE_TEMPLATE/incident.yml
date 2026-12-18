@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Suspected vulnerability? Do not file it here. Use **Security policy** in the issue picker to report it privately.
+        Suspected vulnerability? Do not file it as an issue. Use [Report a vulnerability privately](https://github.com/TogetherWeOwn/.github/security/advisories/new), the private advisory form on TogetherWeOwn/.github.
 
         Share only synthetic data. Leave out customer records, request or response payloads, keys, tokens and raw logs. A customer incident stays in protected support. Describe it here only with a made-up example.
   - type: textarea
