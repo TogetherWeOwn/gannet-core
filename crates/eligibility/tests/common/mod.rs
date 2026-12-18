@@ -19,7 +19,7 @@ pub const MODEL_A: &str = "syn-model-a";
 pub const MODEL_B: &str = "syn-model-b";
 
 pub fn model(id: &str) -> Service {
-    Service::Model(ModelId::new(id))
+    Service::Model(ModelId::parse(id).unwrap())
 }
 
 pub fn ai(rpm: u64, tpm: u64, streams: u64) -> Quantities {
@@ -49,7 +49,7 @@ pub fn route(id: &str, service: Service, basis: Basis) -> Route {
         .map(|&check| (check, Evidence::Verified(basis)))
         .collect();
     Route {
-        id: RouteId::new(id),
+        id: RouteId::parse(id).unwrap(),
         service,
         cost_bp: Some(5_000),
         evidence,
@@ -57,12 +57,12 @@ pub fn route(id: &str, service: Service, basis: Basis) -> Route {
 }
 
 pub fn upstream(id: &str) -> Option<UpstreamId> {
-    Some(UpstreamId::new(id))
+    UpstreamId::parse(id).ok()
 }
 
 pub fn pool(id: &str, up: &str, capacity: Quantities, routes: Vec<Route>) -> Pool {
     Pool {
-        id: PoolId::new(id),
+        id: PoolId::parse(id).unwrap(),
         upstream: upstream(up),
         capacity,
         routes,
@@ -110,7 +110,7 @@ pub fn features(basis: Basis) -> BTreeMap<Feature, Evidence> {
 
 pub fn cash(basis: Basis) -> CashPosition {
     CashPosition {
-        close: CloseId::new("syn-close-2026-12"),
+        close: CloseId::parse("syn-close-2026-12").unwrap(),
         basis,
         available: dollars(100_000),
         pending_settlement: Usd::ZERO,
@@ -139,7 +139,7 @@ pub fn projection(basis: Basis) -> Projection {
 
 pub fn world(pools: Vec<Pool>, basis: Basis) -> Snapshot {
     Snapshot {
-        catalog: BTreeSet::from([ModelId::new(MODEL_A)]),
+        catalog: BTreeSet::from([ModelId::parse(MODEL_A).unwrap()]),
         supply: Supply::new(pools).unwrap(),
         launch: launch(basis),
         features: features(basis),
@@ -154,7 +154,7 @@ pub fn two_route_world(basis: Basis) -> Snapshot {
 
 pub fn sale(id: &str, tier: Tier, seats: u32) -> Sale {
     Sale {
-        contract: ContractId::new(id),
+        contract: ContractId::parse(id).unwrap(),
         tier,
         seats: Seats::new(seats).unwrap(),
     }
@@ -162,7 +162,12 @@ pub fn sale(id: &str, tier: Tier, seats: u32) -> Sale {
 
 pub fn singles(prefix: &str, tier: Tier, count: usize) -> Vec<(ContractId, Contract)> {
     (0..count)
-        .map(|n| (ContractId::new(format!("{prefix}-{n}")), contract(tier, 1)))
+        .map(|n| {
+            (
+                ContractId::parse(format!("{prefix}-{n}")).unwrap(),
+                contract(tier, 1),
+            )
+        })
         .collect()
 }
 

@@ -21,7 +21,7 @@ fn cents(c: u64) -> Usd {
 
 fn short_position() -> CashPosition {
     CashPosition {
-        close: CloseId::new("syn-close-2026-12"),
+        close: CloseId::parse("syn-close-2026-12").unwrap(),
         basis: Basis::Synthetic,
         available: dollars(100),
         pending_settlement: Usd::ZERO,
@@ -37,7 +37,7 @@ fn t11_insufficient_cash_gives_a_funding_recommendation() {
     assert_eq!(
         cash::review(&short_position()).unwrap(),
         Some(FundingRecommendation {
-            close: CloseId::new("syn-close-2026-12"),
+            close: CloseId::parse("syn-close-2026-12").unwrap(),
             amount: dollars(200),
         })
     );
@@ -192,7 +192,7 @@ fn t11_a_refuted_funding_route_holds_via_supply() {
     );
     let reasons = held_reasons(&decision);
     assert!(reasons.contains(&Reason::RouteEvidenceRefuted {
-        route: RouteId::new("syn-pool-b-route"),
+        route: RouteId::parse("syn-pool-b-route").unwrap(),
         check: RouteCheck::Funding,
     }));
     assert!(reasons.iter().any(|r| matches!(

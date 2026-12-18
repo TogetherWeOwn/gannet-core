@@ -18,7 +18,7 @@ fn pools() -> Vec<Pool> {
 }
 
 fn second_route() -> RouteId {
-    RouteId::new("syn-pool-b-route")
+    RouteId::parse("syn-pool-b-route").unwrap()
 }
 
 fn preview_usd20(pools: Vec<Pool>) -> Decision {
@@ -47,7 +47,7 @@ fn route_reasons(reasons: &[Reason]) -> Vec<&Reason> {
 fn lone_group_shortfall() -> Reason {
     Reason::CapacityShortfall {
         service: model(MODEL_A),
-        lost: Some(UpstreamId::new("syn-up-a")),
+        lost: Some(UpstreamId::parse("syn-up-a").unwrap()),
         resource: Resource::AiRequestsPerMinute,
         required: 7,
         available: 0,
@@ -188,7 +188,7 @@ fn false_evidence_a_refuted_upstream_on_any_route_leaves_its_pool_without_a_grou
     let decision = with_compute_upstream(Evidence::Refuted);
     assert!(
         held_reasons(&decision).contains(&Reason::PoolUpstreamUnknown {
-            pool: PoolId::new("syn-pool-a")
+            pool: PoolId::parse("syn-pool-a").unwrap()
         }),
         "{decision}"
     );

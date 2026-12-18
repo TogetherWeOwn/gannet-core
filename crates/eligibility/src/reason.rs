@@ -184,7 +184,7 @@ impl fmt::Display for Reason {
                 required,
                 available,
             } => {
-                let lost = lost.as_ref().map_or("none", |u| u.0.as_str());
+                let lost = lost.as_ref().map_or("none", |u| u.as_str());
                 write!(
                     f,
                     " service={service} lost={lost} resource={} required={required} available={available}",

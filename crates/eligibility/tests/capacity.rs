@@ -26,7 +26,7 @@ fn t10_book() -> SalesBook {
 fn shortfall(lost: &str, resource: Resource, required: u64, available: u64) -> Reason {
     Reason::CapacityShortfall {
         service: model(MODEL_A),
-        lost: Some(UpstreamId::new(lost)),
+        lost: Some(UpstreamId::parse(lost).unwrap()),
         resource,
         required,
         available,
@@ -59,7 +59,10 @@ fn t10_one_less_in_either_group_pauses_with_exact_numbers() {
     for (resource, required) in AI.into_iter().zip([138, 13_750_000, 50]) {
         for (short_pool, other_up) in [("syn-pool-a", "syn-up-b"), ("syn-pool-b", "syn-up-a")] {
             let mut pools = two_group_pools(exact, SYN);
-            let short = pools.iter_mut().find(|p| p.id.0 == short_pool).unwrap();
+            let short = pools
+                .iter_mut()
+                .find(|p| p.id.as_str() == short_pool)
+                .unwrap();
             short.capacity[resource] -= 1;
             let status = t10_book().status(&world(pools, SYN));
             assert_eq!(
@@ -323,7 +326,7 @@ fn d5_every_offered_model_must_carry_the_whole_ai_demand_alone() {
             pools.push(pool(id, up, b_capacity, routes));
         }
         let mut snapshot = world(pools, SYN);
-        snapshot.catalog.insert(ModelId::new(MODEL_B));
+        snapshot.catalog.insert(ModelId::parse(MODEL_B).unwrap());
         snapshot
     };
     let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
@@ -396,7 +399,7 @@ fn t10_every_tier_fits_exactly_reserved_supply_and_is_held_one_unit_short() {
                 held_reasons(&decision),
                 [Reason::CapacityShortfall {
                     service,
-                    lost: Some(UpstreamId::new(lost)),
+                    lost: Some(UpstreamId::parse(lost).unwrap()),
                     resource,
                     required: required[resource],
                     available: required[resource] - 1,

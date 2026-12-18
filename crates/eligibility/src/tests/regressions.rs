@@ -48,7 +48,7 @@ fn regression_variants_of_one_upstream_never_count_as_independent_groups() {
     ] {
         let decision = second_upstream(variant);
         let unknown = Reason::PoolUpstreamUnknown {
-            pool: PoolId::new("syn-pool-b"),
+            pool: PoolId::parse("syn-pool-b").unwrap(),
         };
         assert!(
             matches!(&decision, Decision::Held { reasons } if reasons.contains(&unknown)),

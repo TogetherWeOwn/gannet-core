@@ -1,10 +1,12 @@
 mod common;
 
 use common::{ai, book, contract, held_reasons, sale, two_group_pools, two_route_world, world};
+use gannet_eligibility::InvalidId;
 use gannet_eligibility::book::{ContractId, Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::{Overflow, Usd};
 use gannet_eligibility::reason::Reason;
+use gannet_eligibility::supply::UpstreamId;
 use gannet_eligibility::tier::Tier;
 
 #[test]
@@ -42,7 +44,7 @@ fn input_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
 
 #[test]
 fn input_a_sale_under_an_existing_id_must_increase_it() {
-    let id = ContractId::new("syn-contract-1");
+    let id = ContractId::parse("syn-contract-1").unwrap();
     let existing = book(vec![vec![(id.clone(), contract(Tier::Usd100, 2))]]);
     let snapshot = world(
         two_group_pools(ai(1_000, 100_000_000, 500), Basis::Synthetic),
@@ -65,6 +67,55 @@ fn input_a_sale_under_an_existing_id_must_increase_it() {
         assert!(
             matches!(decision, Decision::Qualified { .. }),
             "{tier} x {seats}: {decision}"
+        );
+    }
+}
+
+#[test]
+fn input_ids_parse_only_in_canonical_form() {
+    for id in [
+        "syn-up-a",
+        "syn-up-b",
+        "a1",
+        "syn-model-v3-1",
+        "nonexistent-pool",
+    ] {
+        assert!(UpstreamId::parse(id).is_ok(), "{id:?}");
+    }
+    for text in [
+        "",
+        " ",
+        "\u{200b}",
+        "syn-up-a ",
+        " syn-up-a",
+        "SYN-UP-A",
+        "Syn-up-a",
+        "syn-up-a\u{200b}",
+        "syn\u{00a0}up",
+        "syn_up_a",
+        "syn.up.a",
+        "syn/up/a",
+        "syn--up-a",
+        "-syn-up-a",
+        "syn-up-a-",
+        "TBD",
+        "tbd",
+        "syn-up-tbd",
+        "todo",
+        "unknown",
+        "pending",
+        "na",
+        "n-a",
+        "n/a",
+        "not verified",
+        "not-verified",
+    ] {
+        assert_eq!(
+            UpstreamId::parse(text),
+            Err(InvalidId {
+                text: text.to_owned()
+            }),
+            "{text:?}"
         );
     }
 }

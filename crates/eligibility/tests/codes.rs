@@ -35,8 +35,8 @@ fn exhaustive_index(reason: &Reason) -> usize {
 }
 
 fn samples() -> Vec<(Reason, &'static str)> {
-    let route = || RouteId::new("syn-route-b");
-    let pool = || PoolId::new("syn-pool-b");
+    let route = || RouteId::parse("syn-route-b").unwrap();
+    let pool = || PoolId::parse("syn-pool-b").unwrap();
     let cents = |c| Usd::from_cents(c).unwrap();
     vec![
         (
@@ -101,8 +101,8 @@ fn samples() -> Vec<(Reason, &'static str)> {
         ),
         (
             Reason::CapacityShortfall {
-                service: Service::Model(ModelId::new("syn-model-a")),
-                lost: Some(UpstreamId::new("syn-up-a")),
+                service: Service::Model(ModelId::parse("syn-model-a").unwrap()),
+                lost: Some(UpstreamId::parse("syn-up-a").unwrap()),
                 resource: Resource::AiRequestsPerMinute,
                 required: 144,
                 available: 138,
@@ -128,7 +128,7 @@ fn samples() -> Vec<(Reason, &'static str)> {
         ),
         (
             Reason::NotAnIncrease {
-                contract: ContractId::new("syn-contract-1"),
+                contract: ContractId::parse("syn-contract-1").unwrap(),
             },
             "NOT_AN_INCREASE contract=syn-contract-1",
         ),

@@ -89,9 +89,15 @@ fn noisy_world(reverse: bool) -> Snapshot {
     }
     let mut snapshot = world(pools, SYN);
     snapshot.catalog = if reverse {
-        [MODEL_B, MODEL_A].into_iter().map(ModelId::new).collect()
+        [MODEL_B, MODEL_A]
+            .into_iter()
+            .map(|m| ModelId::parse(m).unwrap())
+            .collect()
     } else {
-        [MODEL_A, MODEL_B].into_iter().map(ModelId::new).collect()
+        [MODEL_A, MODEL_B]
+            .into_iter()
+            .map(|m| ModelId::parse(m).unwrap())
+            .collect()
     };
     snapshot
 }

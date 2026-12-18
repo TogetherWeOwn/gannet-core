@@ -17,7 +17,7 @@ fn usd20_single_seat() -> Quantities {
 fn shortfall(lost: Option<&str>, resource: Resource, required: u64, available: u64) -> Reason {
     Reason::CapacityShortfall {
         service: model(MODEL_A),
-        lost: lost.map(UpstreamId::new),
+        lost: lost.map(|u| UpstreamId::parse(u).unwrap()),
         resource,
         required,
         available,
@@ -40,7 +40,9 @@ fn input_duplicate_pool_ids_are_rejected() {
     ];
     assert_eq!(
         Supply::new(pools),
-        Err(InputError::DuplicatePool(PoolId::new("syn-pool-a")))
+        Err(InputError::DuplicatePool(
+            PoolId::parse("syn-pool-a").unwrap()
+        ))
     );
 }
 
@@ -57,7 +59,9 @@ fn input_duplicate_route_ids_are_rejected_across_pools() {
     ];
     assert_eq!(
         Supply::new(pools),
-        Err(InputError::DuplicateRoute(RouteId::new("syn-pool-a-route")))
+        Err(InputError::DuplicateRoute(
+            RouteId::parse("syn-pool-a-route").unwrap()
+        ))
     );
 }
 
@@ -160,7 +164,7 @@ fn t10_a_refuted_route_excludes_its_whole_pool_but_a_missing_one_does_not() {
         0
     )));
     assert!(refuted.contains(&Reason::RouteEvidenceRefuted {
-        route: RouteId::new("syn-route-a2"),
+        route: RouteId::parse("syn-route-a2").unwrap(),
         check: RouteCheck::Funding,
     }));
 }
@@ -216,7 +220,7 @@ fn t10_an_unknown_upstream_excludes_the_pool() {
 
     let mut expected = lone_group_shortfalls();
     expected.push(Reason::PoolUpstreamUnknown {
-        pool: PoolId::new("syn-pool-b"),
+        pool: PoolId::parse("syn-pool-b").unwrap(),
     });
     assert_eq!(reasons(pools(None), usd20_single_seat()), expected);
 }
@@ -233,7 +237,7 @@ fn t10_zero_streams_capacity_excludes_the_pool() {
 
     let mut expected = lone_group_shortfalls();
     expected.push(Reason::PoolCapacityUnknown {
-        pool: PoolId::new("syn-pool-b"),
+        pool: PoolId::parse("syn-pool-b").unwrap(),
         resource: Resource::AiStreams,
     });
     assert_eq!(reasons(pools(0), usd20_single_seat()), expected);
@@ -249,7 +253,7 @@ fn t10_cost_screen_admits_60_percent_and_rejects_more_or_unknown() {
             b,
         ]
     };
-    let route_b = RouteId::new("syn-pool-b-route");
+    let route_b = RouteId::parse("syn-pool-b-route").unwrap();
     assert_eq!(reasons(pools(Some(6_000)), usd20_single_seat()), []);
 
     let mut expected = lone_group_shortfalls();

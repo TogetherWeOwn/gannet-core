@@ -64,12 +64,15 @@ mutant "cost screen admits one basis point over" src/supply.rs \
 mutant "pool with unknown capacity counted" src/supply.rs \
 	'Some(upstream) if capacity_known && eligible_routes > 0 && !refuted =>' \
 	'Some(upstream) if eligible_routes > 0 && !refuted =>'
-mutant "a blank upstream id counts as a failure group" src/supply.rs \
-	'.filter(|u| !contradicted && !u.0.trim().is_empty());' \
-	'.filter(|_| !contradicted);'
+mutant "any text parses as an id" src/lib.rs \
+	"if text.split('-').all(word) && !PLACEHOLDER_IDS.contains(&text) {" \
+	'if true {'
+mutant "placeholder words parse as ids" src/lib.rs \
+	'&& !PLACEHOLDER_WORDS.contains(&w)' \
+	''
 mutant "a refuted upstream counts for other services" src/supply.rs \
-	'.filter(|u| !contradicted && !u.0.trim().is_empty());' \
-	'.filter(|u| !u.0.trim().is_empty());'
+	'.filter(|_| !contradicted);' \
+	'.filter(|_| true);'
 mutant "upstream identity needs no evidence" src/supply.rs \
 	'for &check in RouteCheck::required(&self.service) {' \
 	'for &check in RouteCheck::required(&self.service).iter().filter(|c| **c != RouteCheck::Upstream) {'
