@@ -9,7 +9,6 @@ use gannet_eligibility::tier::{Feature, Phase, Tier};
 
 const SYN: Basis = Basis::Synthetic;
 
-/// Every launch check and feature verified, ample capacity, cash and margin for any tier.
 fn full_world() -> Snapshot {
     world(two_group_pools(ample(), SYN), SYN)
 }
@@ -22,7 +21,6 @@ fn qualified(decision: &Decision) -> bool {
     matches!(decision, Decision::Qualified { .. })
 }
 
-/// The approved unlock list, written out per tier.
 fn unlocked_above_usd100(tier: Tier) -> Vec<Feature> {
     let usd250 = [
         Feature::ExtraLargeMachines,

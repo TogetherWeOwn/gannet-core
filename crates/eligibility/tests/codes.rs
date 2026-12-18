@@ -9,8 +9,7 @@ use gannet_eligibility::reason::Reason;
 use gannet_eligibility::supply::{ModelId, PoolId, RouteCheck, RouteId, Service, UpstreamId};
 use gannet_eligibility::tier::{Feature, Tier};
 
-/// Fails to compile when a variant is added without a sample here.
-fn ordinal(reason: &Reason) -> usize {
+fn exhaustive_index(reason: &Reason) -> usize {
     match reason {
         Reason::LaunchCheckMissing { .. } => 0,
         Reason::LaunchCheckRefuted { .. } => 1,
@@ -154,7 +153,7 @@ fn reason_codes_are_unique_and_every_variant_maps_to_one() {
     assert_eq!(unique.len(), Reason::CODES.len());
 
     let samples = samples();
-    let ordinals: BTreeSet<usize> = samples.iter().map(|(r, _)| ordinal(r)).collect();
+    let ordinals: BTreeSet<usize> = samples.iter().map(|(r, _)| exhaustive_index(r)).collect();
     assert_eq!(ordinals, (0..Reason::CODES.len()).collect());
 
     let codes: BTreeSet<&str> = samples.iter().map(|(r, _)| r.code()).collect();

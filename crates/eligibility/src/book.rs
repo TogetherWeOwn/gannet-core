@@ -130,7 +130,7 @@ impl SalesBook {
             .iter()
             .filter(|(id, _)| **id != sale.contract)
             .map(|(_, c)| c);
-        gate.supply(snapshot, demand(others.chain([&contract])));
+        gate.assess_services_at_full_demand(snapshot, demand(others.chain([&contract])));
 
         gate.hold(
             added_credit(&contract, replaced)
@@ -176,7 +176,7 @@ impl SalesBook {
     /// Assesses the existing book only. Any pause reason drops every burst headroom to zero.
     pub fn status(&self, snapshot: &Snapshot) -> SupplyStatus {
         let mut gate = Gate::default();
-        let headroom = gate.supply(snapshot, self.demand());
+        let headroom = gate.assess_services_at_full_demand(snapshot, self.demand());
         gate.reasons.sort();
         gate.reasons.dedup();
         let burst_headroom = if gate.reasons.is_empty() {
@@ -202,7 +202,6 @@ fn demand<'a>(contracts: impl IntoIterator<Item = &'a Contract>) -> Result<Quant
         })
 }
 
-/// A higher tier with at least as many seats, or the same tier with more seats.
 fn is_increase(old: &Contract, new: &Contract) -> bool {
     new.tier >= old.tier && new.seats >= old.seats && new != old
 }
@@ -236,8 +235,7 @@ impl Gate {
         }
     }
 
-    /// Every offered model must carry the whole AI demand alone. Compute carries compute.
-    fn supply(
+    fn assess_services_at_full_demand(
         &mut self,
         snapshot: &Snapshot,
         demand: Result<Quantities, Overflow>,

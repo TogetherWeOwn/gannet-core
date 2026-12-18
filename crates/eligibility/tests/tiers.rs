@@ -12,21 +12,33 @@ fn entitlement(tier: Tier, seats: u32) -> Quantities {
     contract(tier, seats).entitlement().unwrap()
 }
 
-// Approved pricing pages 1 to 3: rpm, tpm, streams, machines, starts/min, /hour, /day, saved slots.
-const APPROVED_SINGLE_SEAT: [(Tier, [u64; 8]); 6] = [
-    (Tier::Usd20, [5, 500_000, 2, 1, 1, 3, 8, 0]),
-    (Tier::Usd100, [15, 1_500_000, 5, 3, 2, 8, 24, 1]),
-    (Tier::Usd250, [30, 3_000_000, 10, 6, 3, 15, 50, 2]),
-    (Tier::Usd500, [50, 5_000_000, 16, 10, 4, 25, 90, 4]),
-    (Tier::Usd1000, [75, 7_500_000, 24, 16, 6, 40, 160, 8]),
-    (Tier::Usd2000, [100, 10_000_000, 32, 24, 8, 60, 240, 16]),
+const APPROVED_SINGLE_SEAT: [(Resource, [u64; 6]); 8] = [
+    (Resource::AiRequestsPerMinute, [5, 15, 30, 50, 75, 100]),
+    (
+        Resource::AiTokensPerMinute,
+        [
+            500_000, 1_500_000, 3_000_000, 5_000_000, 7_500_000, 10_000_000,
+        ],
+    ),
+    (Resource::AiStreams, [2, 5, 10, 16, 24, 32]),
+    (Resource::Machines, [1, 3, 6, 10, 16, 24]),
+    (Resource::StartsPerMinute, [1, 2, 3, 4, 6, 8]),
+    (Resource::StartsPerHour, [3, 8, 15, 25, 40, 60]),
+    (Resource::StartsPerDay, [8, 24, 50, 90, 160, 240]),
+    (Resource::SavedSlots, [0, 1, 2, 4, 8, 16]),
 ];
 
 #[test]
 fn tiers_single_seat_entitlements_match_the_approved_table() {
-    assert_eq!(Tier::ALL.len(), APPROVED_SINGLE_SEAT.len());
-    for (tier, row) in APPROVED_SINGLE_SEAT {
-        assert_eq!(entitlement(tier, 1), Quantities(row), "{tier}");
+    for (resource, by_tier) in APPROVED_SINGLE_SEAT {
+        for (tier, approved) in Tier::ALL.into_iter().zip(by_tier) {
+            assert_eq!(
+                entitlement(tier, 1)[resource],
+                approved,
+                "{tier} {}",
+                resource.name()
+            );
+        }
     }
 }
 
@@ -85,27 +97,20 @@ fn tiers_three_usd2000_seats_are_three_times_one() {
 
 #[test]
 fn tiers_feature_matrix_matches_the_unlock_list() {
-    // Columns: large machines, named snapshots, extra large machines, event notifications,
-    // usage export, network controls, scoped credentials, priority support.
-    let approved: [(Tier, [bool; 8]); 6] = [
-        (Tier::Usd20, [false; 8]),
-        (
-            Tier::Usd100,
-            [true, true, false, false, false, false, false, false],
-        ),
-        (
-            Tier::Usd250,
-            [true, true, true, true, true, false, false, false],
-        ),
-        (
-            Tier::Usd500,
-            [true, true, true, true, true, true, true, false],
-        ),
-        (Tier::Usd1000, [true; 8]),
-        (Tier::Usd2000, [true; 8]),
+    let first_tier = [
+        (Feature::LargeMachines, Tier::Usd100),
+        (Feature::NamedSnapshots, Tier::Usd100),
+        (Feature::ExtraLargeMachines, Tier::Usd250),
+        (Feature::EventNotifications, Tier::Usd250),
+        (Feature::UsageExport, Tier::Usd250),
+        (Feature::NetworkControls, Tier::Usd500),
+        (Feature::ScopedCredentials, Tier::Usd500),
+        (Feature::PrioritySupport, Tier::Usd1000),
     ];
-    for (tier, row) in approved {
-        for (feature, unlocked) in Feature::ALL.into_iter().zip(row) {
+    assert_eq!(first_tier.map(|(f, _)| f), Feature::ALL);
+    for tier in Tier::ALL {
+        for (feature, unlocks_at) in first_tier {
+            let unlocked = tier >= unlocks_at;
             assert_eq!(
                 tier.includes(feature),
                 unlocked,

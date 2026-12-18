@@ -1,6 +1,6 @@
 mod common;
 
-use common::{MODEL_A, ai, held_reasons, m9r_world, model, sale, two_group_pools, world};
+use common::{MODEL_A, ai, held_reasons, model, sale, two_group_pools, two_route_world, world};
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::cash::{
     self, CashPosition, CloseId, FundingRecommendation, Recommendations, Recorded,
@@ -19,7 +19,6 @@ fn cents(c: u64) -> Usd {
     Usd::from_cents(c).unwrap()
 }
 
-/// $500 of open credit costs $300 to honor. $100 on hand leaves $200 short.
 fn short_position() -> CashPosition {
     CashPosition {
         close: CloseId::new("syn-close-2026-12"),
@@ -143,14 +142,13 @@ fn t11_a_changed_amount_under_the_same_close_conflicts_and_keeps_the_first() {
 }
 
 fn preview_usd20_with(position: CashPosition) -> Decision {
-    let mut snapshot = m9r_world(Basis::Synthetic);
+    let mut snapshot = two_route_world(Basis::Synthetic);
     snapshot.cash = position;
     SalesBook::default().preview(&sale("syn-buyer-1", Tier::Usd20, 1), &snapshot, None)
 }
 
 #[test]
 fn t11_a_sale_is_held_when_cash_cannot_honor_its_credit() {
-    // $520 of credit costs $312 to honor against $100 on hand.
     assert_eq!(
         held_reasons(&preview_usd20_with(short_position())),
         [Reason::CashShortfall {

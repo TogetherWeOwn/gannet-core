@@ -16,7 +16,6 @@ use gannet_eligibility::tier::Tier;
 const SYN: Basis = Basis::Synthetic;
 const AI: [Resource; 3] = Resource::AI;
 
-/// T10: 10 x $20 and 4 x $100 single seats.
 fn t10_book() -> SalesBook {
     book(vec![
         singles("syn-t10-a", Tier::Usd20, 10),
@@ -230,12 +229,10 @@ fn t10_burst_headroom_is_worst_remaining_minus_required() {
     pools[0].capacity = ai(200, 20_000_000, 80);
     let status = t10_book().status(&world(pools, SYN));
     assert_eq!(status.pause, []);
-    // Losing syn-up-a leaves 150 / 15_000_000 / 60 against 138 / 13_750_000 / 50.
     assert_eq!(
         status.burst_headroom[&model(MODEL_A)],
         ai(12, 1_250_000, 10)
     );
-    // Compute: 10_000 / 10_000 / 10_000 / 100_000 / 10_000 left against 28 / 23 / 78 / 220 / 5.
     assert_eq!(
         status.burst_headroom[&Service::Compute],
         Quantities([0, 0, 0, 9_972, 9_977, 9_922, 99_780, 9_995])
@@ -256,7 +253,6 @@ fn t10_accepting_a_base_sale_lowers_burst_headroom() {
         Some(&authority(&[Tier::Usd20])),
     );
     assert_eq!(decision, Decision::Authorized);
-    // 115 / 11_500_000 / 42 requires 144 / 14_375_000 / 53.
     assert_eq!(
         accepted.status(&snapshot).burst_headroom[&model(MODEL_A)],
         ai(6, 625_000, 7)
@@ -344,8 +340,6 @@ fn d5_every_offered_model_must_carry_the_whole_ai_demand_alone() {
     assert_eq!(reasons.len(), 2);
 }
 
-/// Two model groups and two compute groups, each sized exactly at the tier's reserved
-/// requirement. `short` takes one unit from the first pool that carries that resource.
 fn exact_pools(required: Quantities, short: Option<Resource>) -> Vec<Pool> {
     let exact = Quantities(required.0.map(|q| q.max(1)));
     let mut first_model = exact;

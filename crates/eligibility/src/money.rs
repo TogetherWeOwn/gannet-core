@@ -53,7 +53,6 @@ impl Usd {
         Usd::from_pico(self.0.checked_mul(factor)?).ok()
     }
 
-    /// `ceil(self * bp / 10_000)`.
     pub(crate) fn scale_bp_ceil(self, bp: u64) -> Result<Usd, Overflow> {
         let scaled = (u128::from(self.0) * u128::from(bp)).div_ceil(u128::from(crate::BP));
         Usd::from_pico(u64::try_from(scaled).map_err(|_| Overflow)?)

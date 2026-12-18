@@ -56,5 +56,5 @@ Route and pool exclusion reasons appear only when the service also has a `CAPACI
 
 - M1 owns the build and CI wiring. This crate is its own workspace and does not join the root manifest.
 - M5 and M7 own durable storage and concurrency. `commit` is a single-writer check-then-act. Plan downgrades belong to plan changes in M7.
-- M9 supplies real supplier evidence. Every fixture here is synthetic.
+- M9 supplies real supplier evidence. Every fixture here is synthetic. A fixture with a `SupplierWritten` or `Measured` basis is shape-only: it tests how live-grade evidence flows through a decision and says nothing about any supplier.
 - A live authority comes from an explicit decision outside this crate. `PilotResults` stands for M12 live evidence, so expansion tiers stay held until that evidence exists.

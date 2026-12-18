@@ -1,6 +1,6 @@
 mod common;
 
-use common::{held_reasons, m9r_world, sale};
+use common::{held_reasons, sale, two_route_world};
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::Usd;
@@ -22,7 +22,6 @@ fn singles(tier: Tier, count: usize) -> Vec<Contract> {
     vec![one; count]
 }
 
-/// The approved launch mix: 25 x 20, 5 x 100, 2 x 250, 1 x 500, 1 x 1000, 1 x 2000.
 fn approved_mix() -> Projection {
     let mut mix = singles(Tier::Usd20, 25);
     mix.extend(singles(Tier::Usd100, 5));
@@ -61,7 +60,6 @@ fn m13_a_positive_stressed_net_has_no_deficit() {
 
 #[test]
 fn m13_an_exactly_zero_stressed_net_is_a_deficit_of_zero() {
-    // One $20 seat: credit $20 costs $12, stressed $13.20, leaving $6.80 for fixed cost.
     let zero = Projection {
         basis: Basis::Synthetic,
         mix: singles(Tier::Usd20, 1),
@@ -86,7 +84,7 @@ fn m13_includes_reports_whether_the_mix_holds_a_tier() {
 }
 
 fn preview_with(projection: Projection, tier: Tier) -> Decision {
-    let mut snapshot = m9r_world(Basis::Synthetic);
+    let mut snapshot = two_route_world(Basis::Synthetic);
     snapshot.projection = projection;
     SalesBook::default().preview(&sale("syn-buyer-1", tier, 1), &snapshot, None)
 }

@@ -16,7 +16,6 @@ const SYN: Basis = Basis::Synthetic;
 
 #[test]
 fn t10_the_second_of_two_previewed_buyers_is_held_at_commit() {
-    // Each group holds exactly one $20 seat plus its reserve: 7 / 625_000 / 3.
     let mut pools = vec![
         model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), LIVE),
         model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, 3), LIVE),
@@ -49,8 +48,6 @@ fn t10_the_second_of_two_previewed_buyers_is_held_at_commit() {
     );
 }
 
-/// A world with several excluded pools and routes across two models, so that the held
-/// decision carries many reasons. `reverse` supplies pools and routes in the opposite order.
 fn noisy_world(reverse: bool) -> Snapshot {
     let mut refuted = route("syn-route-b2", model(MODEL_A), SYN);
     refuted

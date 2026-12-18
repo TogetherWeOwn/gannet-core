@@ -1,8 +1,8 @@
-//! M9R regression: the research simulator accepted a refuted funding, privacy, region,
-//! tools or context flag on a second route and still let a $20 sale through.
 mod common;
 
-use common::{MODEL_A, MODEL_B, ai, held_reasons, m9r_world, model, sale, two_group_pools, world};
+use common::{
+    MODEL_A, MODEL_B, ai, held_reasons, model, sale, two_group_pools, two_route_world, world,
+};
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::launch::LaunchCheck;
@@ -55,7 +55,7 @@ fn lone_group_shortfall() -> Reason {
 }
 
 #[test]
-fn m9r_a_usd20_sale_qualifies_with_both_routes_fully_verified() {
+fn false_evidence_a_usd20_sale_qualifies_with_both_routes_fully_verified() {
     assert!(matches!(
         preview_usd20(pools()),
         Decision::Qualified {
@@ -66,7 +66,7 @@ fn m9r_a_usd20_sale_qualifies_with_both_routes_fully_verified() {
 }
 
 #[test]
-fn m9r_any_missing_or_refuted_check_on_the_second_route_holds_the_sale() {
+fn false_evidence_any_missing_or_refuted_check_on_the_second_route_holds_the_sale() {
     assert_eq!(RouteCheck::required(&model(MODEL_A)), RouteCheck::ALL);
     for check in RouteCheck::ALL {
         for refuted in [false, true] {
@@ -94,7 +94,7 @@ fn m9r_any_missing_or_refuted_check_on_the_second_route_holds_the_sale() {
 }
 
 #[test]
-fn m9r_malformed_or_negative_evidence_never_unlocks_a_sale() {
+fn false_evidence_malformed_or_negative_evidence_never_unlocks_a_sale() {
     let mut both_refuted = pools();
     for p in &mut both_refuted[..2] {
         p.routes[0]
@@ -150,9 +150,9 @@ fn m9r_malformed_or_negative_evidence_never_unlocks_a_sale() {
 }
 
 #[test]
-fn m9r_refuted_launch_or_feature_evidence_holds_alongside_valid_routes() {
+fn false_evidence_refuted_launch_or_feature_evidence_holds_alongside_valid_routes() {
     let buyer = sale("syn-buyer-1", Tier::Usd100, 1);
-    let mut world = m9r_world(SYN);
+    let mut world = two_route_world(SYN);
     world.launch.insert(LaunchCheck::Privacy, Evidence::Refuted);
     world
         .features

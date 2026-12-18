@@ -63,7 +63,6 @@ fn input_duplicate_route_ids_are_rejected_across_pools() {
 
 #[test]
 fn d5_exactly_the_reserved_requirement_passes_and_one_less_fails() {
-    // T10: demand 110 / 11_000_000 / 40 requires 138 / 13_750_000 / 50.
     let demand = ai(110, 11_000_000, 40);
     let exact = ai(138, 13_750_000, 50);
     let both = vec![

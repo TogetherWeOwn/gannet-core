@@ -1,6 +1,6 @@
 mod common;
 
-use common::{ai, book, contract, held_reasons, m9r_world, sale, two_group_pools, world};
+use common::{ai, book, contract, held_reasons, sale, two_group_pools, two_route_world, world};
 use gannet_eligibility::book::{ContractId, Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::{Overflow, Usd};
@@ -32,7 +32,7 @@ fn input_usd_displays_twelve_decimal_places() {
 #[test]
 fn input_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
     let huge = sale("syn-buyer-1", Tier::Usd2000, u32::MAX);
-    let snapshot = m9r_world(Basis::Synthetic);
+    let snapshot = two_route_world(Basis::Synthetic);
     let mut book = SalesBook::default();
     let decision = book.preview(&huge, &snapshot, None);
     assert!(held_reasons(&decision).contains(&Reason::ArithmeticOverflow));

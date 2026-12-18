@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Breaks one rule at a time in a scratch copy of this crate and requires the test suite
-# to catch every break. Exits non-zero if a mutant survives, an anchor is not found
-# exactly once, or a mutant does not build.
 set -euo pipefail
 
 crate="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

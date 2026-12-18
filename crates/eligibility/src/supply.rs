@@ -107,8 +107,6 @@ pub struct Route {
 }
 
 impl Route {
-    /// The bases relied on when every required check is verified and the cost passes
-    /// the screen, otherwise every reason the route is excluded.
     fn verify(&self) -> Result<Vec<Basis>, Vec<Reason>> {
         let mut bases = Vec::new();
         let mut gaps = Vec::new();

@@ -1,6 +1,3 @@
-//! Synthetic fixtures only. Every id is `syn-…` and no value describes a real supplier.
-//! A fixture built on `Basis::SupplierWritten` or `Basis::Measured` is shape-only: it tests
-//! how live-grade evidence flows through a decision and is not evidence about anyone.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +43,6 @@ pub fn dollars(d: u64) -> Usd {
     Usd::from_cents(d * 100).unwrap()
 }
 
-/// A route with every required check verified on `basis` and a cost inside the screen.
 pub fn route(id: &str, service: Service, basis: Basis) -> Route {
     let evidence = RouteCheck::required(&service)
         .iter()
@@ -73,13 +69,11 @@ pub fn pool(id: &str, up: &str, capacity: Quantities, routes: Vec<Route>) -> Poo
     }
 }
 
-/// A pool reached by one `MODEL_A` route named `<id>-route`.
 pub fn model_pool(id: &str, up: &str, capacity: Quantities, basis: Basis) -> Pool {
     let routes = vec![route(&format!("{id}-route"), model(MODEL_A), basis)];
     pool(id, up, capacity, routes)
 }
 
-/// Two compute pools in their own upstreams, each ample.
 pub fn compute_pools(basis: Basis) -> Vec<Pool> {
     ["syn-pool-c1", "syn-pool-c2"]
         .into_iter()
@@ -91,7 +85,6 @@ pub fn compute_pools(basis: Basis) -> Vec<Pool> {
         .collect()
 }
 
-/// Two `MODEL_A` pools in different upstreams with the given AI capacity, plus ample compute.
 pub fn two_group_pools(capacity: Quantities, basis: Basis) -> Vec<Pool> {
     let mut pools = vec![
         model_pool("syn-pool-a", "syn-up-a", capacity, basis),
@@ -115,7 +108,6 @@ pub fn features(basis: Basis) -> BTreeMap<Feature, Evidence> {
         .collect()
 }
 
-/// $100,000 on hand and nothing owed.
 pub fn cash(basis: Basis) -> CashPosition {
     CashPosition {
         close: CloseId::new("syn-close-2026-12"),
@@ -136,7 +128,6 @@ pub fn contract(tier: Tier, seats: u32) -> Contract {
     }
 }
 
-/// One single seat of every tier with no other cost: a positive stressed net.
 pub fn projection(basis: Basis) -> Projection {
     Projection {
         basis,
@@ -157,9 +148,7 @@ pub fn world(pools: Vec<Pool>, basis: Basis) -> Snapshot {
     }
 }
 
-/// The M9R world: two `MODEL_A` pools of 100 rpm, 10_000_000 tpm, 50 streams in
-/// different upstreams, routes at 5_000 bp, ample compute.
-pub fn m9r_world(basis: Basis) -> Snapshot {
+pub fn two_route_world(basis: Basis) -> Snapshot {
     world(two_group_pools(ai(100, 10_000_000, 50), basis), basis)
 }
 
@@ -171,7 +160,6 @@ pub fn sale(id: &str, tier: Tier, seats: u32) -> Sale {
     }
 }
 
-/// `count` single-seat contracts of `tier`, ids `<prefix>-<n>`.
 pub fn singles(prefix: &str, tier: Tier, count: usize) -> Vec<(ContractId, Contract)> {
     (0..count)
         .map(|n| (ContractId::new(format!("{prefix}-{n}")), contract(tier, 1)))

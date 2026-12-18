@@ -28,8 +28,6 @@ const fn terms(price: u64, credit: u64, base: [u64; 8]) -> Terms {
     }
 }
 
-/// Approved pricing pages 1 to 3 and the Seats sheet, one row per `Tier`.
-/// Columns follow `Resource::ALL`.
 const TERMS: [Terms; 6] = [
     terms(20, 20, [5, 500_000, 2, 1, 1, 3, 8, 0]),
     terms(100, 105, [15, 1_500_000, 5, 3, 2, 8, 24, 1]),
