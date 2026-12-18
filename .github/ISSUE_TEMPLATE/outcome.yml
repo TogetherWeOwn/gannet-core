@@ -1,0 +1,22 @@
+name: Outcome
+description: Describe a result someone needs. A solution is not required.
+type: Feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suspected vulnerability? Use **Security policy** in the issue picker instead. Share only synthetic data.
+
+        Link work in other repositories as native issue dependencies, not in this text.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Outcome
+      description: Who needs to do what, and what should they see when it works?
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence of done
+      description: Optional. The check that would show this outcome is met.
