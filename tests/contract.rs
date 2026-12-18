@@ -420,3 +420,58 @@ fn openapi_describes_three_reads_with_resolvable_refs() {
         );
     }
 }
+
+#[test]
+fn component_schemas_use_only_keywords_the_client_checks() {
+    const CHECKED: [&str; 11] = [
+        "$ref",
+        "type",
+        "const",
+        "enum",
+        "pattern",
+        "minimum",
+        "maximum",
+        "required",
+        "properties",
+        "items",
+        "oneOf",
+    ];
+    const NOTES: [&str; 3] = ["description", "title", "format"];
+    fn walk(schema: &Value, at: &str, ignored: &mut Vec<String>) {
+        let Value::Object(fields) = schema else {
+            return;
+        };
+        for (key, value) in fields {
+            let here = format!("{at}/{key}");
+            match key.as_str() {
+                "properties" => {
+                    for (name, property) in value.as_object().unwrap() {
+                        walk(property, &format!("{here}/{name}"), ignored);
+                    }
+                }
+                "items" => walk(value, &here, ignored),
+                "oneOf" => {
+                    for (i, branch) in value.as_array().unwrap().iter().enumerate() {
+                        walk(branch, &format!("{here}/{i}"), ignored);
+                    }
+                }
+                "type" if !value.is_string() => ignored.push(here),
+                k if CHECKED.contains(&k) || NOTES.contains(&k) => {}
+                _ => ignored.push(here),
+            }
+        }
+    }
+    let openapi = json(&committed()["openapi.json"]);
+    let mut ignored = Vec::new();
+    for (name, schema) in openapi["components"]["schemas"].as_object().unwrap() {
+        walk(
+            schema,
+            &format!("#/components/schemas/{name}"),
+            &mut ignored,
+        );
+    }
+    assert!(
+        ignored.is_empty(),
+        "the client runtime would skip these: {ignored:?}"
+    );
+}
