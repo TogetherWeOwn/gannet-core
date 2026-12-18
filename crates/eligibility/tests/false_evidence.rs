@@ -1,14 +1,14 @@
 mod common;
 
 use common::{
-    MODEL_A, MODEL_B, ai, held_reasons, model, sale, two_group_pools, two_route_world, world,
+    MODEL_A, MODEL_B, ai, held_reasons, model, route, sale, two_group_pools, two_route_world, world,
 };
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::launch::LaunchCheck;
 use gannet_eligibility::quantity::Resource;
 use gannet_eligibility::reason::Reason;
-use gannet_eligibility::supply::{Pool, RouteCheck, RouteId, Service, UpstreamId};
+use gannet_eligibility::supply::{Pool, PoolId, RouteCheck, RouteId, Service, UpstreamId};
 use gannet_eligibility::tier::{Feature, Tier};
 
 const SYN: Basis = Basis::Synthetic;
@@ -168,5 +168,28 @@ fn false_evidence_refuted_launch_or_feature_evidence_holds_alongside_valid_route
                 feature: Feature::NamedSnapshots
             },
         ]
+    );
+}
+
+#[test]
+fn false_evidence_a_refuted_upstream_on_any_route_leaves_its_pool_without_a_group() {
+    let with_compute_upstream = |evidence| {
+        let mut pools = pools();
+        let mut compute = route("syn-pool-a-compute", Service::Compute, SYN);
+        compute.evidence.insert(RouteCheck::Upstream, evidence);
+        pools[0].routes.push(compute);
+        preview_usd20(pools)
+    };
+    assert!(matches!(
+        with_compute_upstream(Evidence::Verified(SYN)),
+        Decision::Qualified { .. }
+    ));
+
+    let decision = with_compute_upstream(Evidence::Refuted);
+    assert!(
+        held_reasons(&decision).contains(&Reason::PoolUpstreamUnknown {
+            pool: PoolId::new("syn-pool-a")
+        }),
+        "{decision}"
     );
 }
