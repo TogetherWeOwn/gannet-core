@@ -252,27 +252,59 @@ export async function t3_slow_reader(t) {
   const acct = t.acct('slow');
   await fund(t, acct, 'monthly', X);
   const from = t.provider.log.length;
-  // 48 MiB: about 17 MiB of kernel and runtime buffers absorb the start (GN02-M2), so
-  // the supplier's rate is read over the last 16 MiB.
-  const rate = 8 * 1024 * 1024;
-  const r = await chat(t.base(), acct, body('slow-1'), { scenario: std({ chunks: 768, bytes: 65536 }), readRate: rate });
+  // Proxy runs have had up to 28 MiB in flight. A single buffer refill can skew a
+  // 16 MiB sample. Bound the backlog and measure 96 MiB after the 32 MiB warm-up.
+  const mib = 1024 * 1024;
+  const bytes = 65536;
+  const chunks = 2048;
+  const warmup = 512;
+  const rate = 8 * mib;
+  const r = await chat(t.base(), acct, body('slow-1'), { scenario: std({ chunks, bytes }), readRate: rate });
   const produced = t.provider.since(from).filter((e) => e.ev === 'chunk' && att(e) === 'slow-1#1');
-  const tail = produced.slice(512);
-  const providerRate = ((tail.length - 1) * 65536) / ((tail.at(-1).p_ts - tail[0].p_ts) / 1000);
-  const got = r.lines.filter((l) => l.type === 'chunk').slice(512);
-  const clientRate = ((got.length - 1) * 65536) / ((got.at(-1).recv_ts - got[0].recv_ts) / 1000);
-  t.check('a slow client throttles the supplier to its own rate', providerRate <= 1.2 * clientRate && clientRate <= 1.1 * rate,
-    { provider_mib_s: providerRate / 1048576, client_mib_s: clientRate / 1048576, reader_target_mib_s: rate / 1048576 });
-  t.check('all 768 chunks delivered', r.chunks === 768, r.chunks);
-  const recv = r.lines.filter((l) => l.type === 'chunk').map((l) => l.recv_ts);
+  const received = r.lines.filter((l) => l.type === 'chunk');
+  const ordered = (events) => events.length === chunks && events.every((e, i) => e.seq === i + 1);
+  t.check('all chunks produced and delivered in order', r.status === 200 && ordered(produced) && ordered(received) && r.chunks === chunks,
+    { status: r.status, produced: produced.length, delivered: r.chunks });
+  const rates = (end) => {
+    const span = (end - 1 - warmup) * bytes / mib;
+    const providerMs = produced[end - 1]?.p_ts - produced[warmup]?.p_ts;
+    const clientMs = received[end - 1]?.recv_ts - received[warmup]?.recv_ts;
+    return { provider_mib_s: span * 1000 / providerMs, client_mib_s: span * 1000 / clientMs };
+  };
+  const throttled = ({ provider_mib_s: supplier, client_mib_s: client }) =>
+    supplier > 0 && client > 0 && supplier <= 1.2 * client && client <= 1.1 * rate / mib;
+  const prior = { provider_mib_s: 10.042531536364256, client_mib_s: 6.153224914792257 };
+  t.check('the rate gate rejects the recorded proxy overrun', !throttled(prior), prior);
+  const steady = rates(chunks);
+  t.check('a slow client throttles the supplier to its own rate', throttled(steady), steady);
   let j = 0;
   let inflight = 0;
+  const backlog = {};
   for (const [k, p] of produced.entries()) {
-    while (j < recv.length && recv[j] <= p.p_ts) j += 1;
+    while (j < received.length && received[j].recv_ts <= p.p_ts) j += 1;
     inflight = Math.max(inflight, k + 1 - j);
+    if (k === warmup || k === 767 || k === chunks - 1) backlog[p.seq] = (k + 1 - j) * bytes / mib;
   }
-  t.note({ max_in_flight_mib: (inflight * 65536) / 1048576 });
-  t.check('one receipt', last(r, 'receipt')?.receipt.charged.total === CHARGE, last(r, 'receipt')?.receipt.charged);
+  const peak = inflight * bytes / mib;
+  t.check('the supplier never gets more than 32 MiB ahead', inflight <= warmup, peak);
+  const receipts = r.lines.filter((l) => l.type === 'receipt');
+  const charged = receipts[0]?.receipt?.charged?.total;
+  t.check('one receipt', receipts.length === 1 && charged === CHARGE, { count: receipts.length, charged });
+  const saved = await status(t, acct, 'slow-1');
+  const starts = t.provider.since(from).filter((e) => e.ev === 'start' && e.attempt === `${acct}/slow-1#1`);
+  t.check('one base attempt and the stored settlement match the stream',
+    starts.length === 1 && starts[0].model === MODEL && saved.state === 'settled' && saved.band === '1.00'
+    && saved.attempts.length === 1 && saved.attempts[0].outcome === 'completed'
+    && saved.receipts.length === 2 && isDeepStrictEqual(saved.receipts[1], receipts[0]?.receipt));
+  const metrics = {
+    http: r.status, starts: starts.length, chunks: r.chunks, charged, band: saved.band,
+    attempts: saved.attempts.map((a) => [a.n, a.route, a.outcome]),
+    ledger: saved.receipts.map((s) => [s.sequence, s.status]), debited: saved.debited, held: saved.balance.held,
+    reader_target_mib_s: rate / mib, first_16_mib_after_warmup: rates(768), steady_96_mib: steady,
+    in_flight_mib_at_chunk: backlog, max_in_flight_mib: peak,
+  };
+  t.note(metrics);
+  console.log(`slow-reader ${t.route} ${JSON.stringify(metrics)}`);
 }
 
 async function disconnect(t, acct, req, scenario, dropAfter, fault) {

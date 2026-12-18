@@ -47,7 +47,7 @@ const T5_CASES = ['t5_credentials', 't5_valid_controls', 't5_same_name_teams', '
   't5_revoked_in_flight_settles_once', 't5_removed_restart_settles_once', 't5_system_path', 't5_same_request_key_reconcile'];
 /// Worker T10: paid bursts share one pot across accounts and models.
 const T10_CASES = ['t10_burst_pot_loss', 't10_burst_pot_race', 't10_burst_pot_limits', 't10_burst_pot_retry_release_restart', 't10_burst_pot_events',
-  't10_rr5_estimate_alone_is_not_permission', 't10_rr5_capacity_proof'];
+  't10_rr5_estimate_alone_is_not_permission', 't10_rr5_capacity_proof', 't10_uncertain_burst'];
 /// Worker T7, member side: a burst needs the member's own permission (M4 716dc04 semantics).
 const T7M_CASES = ['t7_member_burst_grant', 't7_member_burst_preconditions', 't7_member_burst_failover_retry'];
 /// Worker T5, owner side: job limits and job slots (M4 aef129d policy::job, confirm_end).

@@ -2,7 +2,8 @@
 // The pot is #3's SupplyStatus.burst_headroom for ten $20 seats (a 50 rpm book) on two
 // 100 rpm pools that both models use. After losing either pool, 63 rpm stays reserved
 // for the base and 37 rpm is the extra that can be sold at all.
-import { chat, system } from './runtime.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { call, chat, system } from './runtime.mjs';
 import { MODEL, X, ZERO, eventKey, fund, last, pico, setPlan, state } from './cases.mjs';
 
 const QWEN = 'qwen3.8-27b';
@@ -43,7 +44,8 @@ async function ask(t, acct, request, clock, { pot, model = MODEL, scenario = hea
   const r = await chat(t.base(), acct, { request, model, input_tokens: input, max_output_tokens: output }, { scenario, clock, headers, fault });
   const receipt = last(r, 'receipt')?.receipt;
   const ok = r.status === 200 && receipt?.status === 'settled';
-  return { acct, request, model, status: r.status, band: r.lines[0]?.band ?? null, receipt, body: r.body, ok, extra: ok && r.lines[0]?.band !== '1.00' };
+  const failure = r.headers?.['x-synthetic-failure'];
+  return { acct, request, model, status: r.status, failure, band: r.lines[0]?.band ?? null, receipt, body: r.body, ok, extra: ok && r.lines[0]?.band !== '1.00' };
 }
 
 /// `n` calls one after another, alternating the two models.
@@ -296,6 +298,33 @@ export async function t10_burst_pot_events(t) {
 
 export const brief = (c) => ({ request: c.request, status: c.status, band: c.band, reason: c.body?.reason ?? null, resource: c.body?.resource ?? null, receipt: c.receipt?.status ?? c.body?.receipt?.status ?? null });
 
+// Keep log output independent of response bodies, account identifiers and credentials.
+// Wallet deltas are signed picodollar strings. The last column is the reserved amount.
+async function traceBurst(t, phase, c, allocations) {
+  const { acct, request, model } = c;
+  const s = await state(t, acct);
+  const rows = ledgerEntries(s, request);
+  const receipts = rows.map((r) => JSON.parse(r.receipt));
+  const attempts = s.attempts.filter((a) => a.request === request);
+  const events = supplierEvents(t, 0, acct, [request]);
+  const loans = allocations.filter((a) => a.account === acct && a.request === request);
+  const record = s.requests.find((r) => r.request === request);
+  const trace = {
+    phase, request, model, http: c.status, failure: c.failure, state: record?.state, cause: record?.reason,
+    attempts: attempts.map((a) => [a.n, a.route, a.outcome]),
+    supplier: events.map((e) => [e.ev, e.state ?? e.status ?? e.route]),
+    allocation_tokens: loans.map((a) => String(a.tokens)),
+    ledger: rows.map((r, i) => [r.seq, r.kind, receipts[i].status, r.wallet_available, r.wallet_held]),
+    wallet: s.balance.wallet, held: s.balance.held,
+  };
+  console.log(`burst ${t.route} ${JSON.stringify(trace)}`);
+  t.check(`${request} ${phase}: receipt identity and one allocation per dispatch`,
+    receipts.length > 0 && receipts.every((r) => r.account === acct && r.request === request && r.item.model === model)
+    && attempts.length <= 1 && loans.length === attempts.length && loans.every((a) => String(a.tokens) === '20')
+    && events.every((e) => e.attempt === `${acct}/${request}#1` && !e.reused), trace);
+  return { rows, receipts, attempts, events, balance: s.balance };
+}
+
 /// rr5 on the burst path. #3's `SalesBook::status` can report positive burst headroom from
 /// supply the caller proposed alone. That vector is an estimate: signed and applied, it
 /// still lends no burst, keeps no reservation, asks no supplier and charges nothing.
@@ -356,7 +385,17 @@ export async function t10_rr5_capacity_proof(t) {
 
   const p1 = await prove(t, pot, { id: 'syn-proof-1', rpm: 3, from: T, until: T + 120_000 });
   const race = await Promise.all([[a, MODEL], [a, QWEN], [b, MODEL], [b, QWEN]].map(([acct, model], i) => go(acct, `race-${i}`, T + 6, { model })));
-  const lentAfterRace = await lent(t, pot);
+  const allocations = (await potState(t, pot)).allocations;
+  const lentAfterRace = allocations.length;
+  for (const c of race) {
+    const { rows, receipts, events } = await traceBurst(t, 'race', c, allocations);
+    const starts = events.filter((e) => e.ev === 'start');
+    t.check(`${c.request}: one settlement or pre-dispatch release`,
+      c.ok ? starts.length === 1 && starts[0].model === c.model && rows.map((r) => r.kind).join() === 'hold,settle'
+          && isDeepStrictEqual(c.receipt, receipts.at(-1))
+        : refusedForPot(c) && starts.length === 0 && rows.map((r) => r.kind).join() === 'hold,release'
+          && isDeepStrictEqual(c.body.receipt, receipts.at(-1)));
+  }
 
   await bases(T + 119_990);
   const edge = await go(a, 'edge-119999', T + 119_999);
@@ -405,6 +444,86 @@ export async function t10_rr5_capacity_proof(t) {
   t.check('no refused ask reached a supplier', events.length === 0, events.slice(0, 3));
   await chargedOnce(t, [a, b], calls, 'proof');
   return summary;
+}
+
+// Four simultaneous dispatches with four places, so both Qwen faults fire regardless
+// of admission order. The independent three-place race above still has to refuse one.
+export async function t10_uncertain_burst(t) {
+  const pot = t.acct('pot-uncertain');
+  const T = 80_000_000;
+  await setPot(t, pot, 1, HEADROOM);
+  const proof = await prove(t, pot, { id: 'syn-uncertain', rpm: 4 });
+  const a = await seat(t, 'no-start');
+  const b = await seat(t, 'completed');
+  // Two earlier windows and the concurrent sibling below pay three 475,000 pico
+  // surcharges per seat, recreating the wallet comparison from the hosted failure.
+  for (const acct of [a, b]) {
+    for (const i of [0, 1, 2]) {
+      const base = T + i * 61_000;
+      const calls = await series(t, acct, `prime-${i}`, i === 2 ? 5 : 6, base, { pot, model: MODEL });
+      t.check('prime each seat at the exact base and burst prices', calls.every((c, j) =>
+        c.ok && c.receipt.charged.wallet === (j < 5 ? ZERO : '0.000000475000')));
+    }
+  }
+  const send = (acct, i, opts = {}) => ask(t, acct, `race-${i}`, T + 122_006, { pot, ...opts });
+  const [first, dropped, second, finished] = await Promise.all([
+    send(a, 0), send(a, 1, { model: QWEN, scenario: { '*': { drop_before_start: true } } }),
+    send(b, 2), send(b, 3, { model: QWEN, scenario: { '*': { ...TINY, status: 503, on_close: 'finish' } } }),
+  ]);
+  const allocations = (await potState(t, pot)).allocations;
+  t.check('both sibling bursts settled and all four dispatches consumed one slot',
+    proof.json?.applied && first.extra && second.extra && allocations.filter((r) => r.request.startsWith('race-')).length === 4);
+
+  const held = '0.000022363000';
+  const premium = '0.000002033000';
+  const paid = 1_425_000n;
+  const reconcile = async (acct) => (await system(t.base(), 'reconcile', acct, {})).json;
+  for (const c of [dropped, finished]) {
+    const { acct, request } = c;
+    const completed = c === finished;
+    const id = `${acct}/${request}#1`;
+    const before = await traceBurst(t, 'pending', c, allocations);
+    const pending = c.body?.status;
+    const disputed = before.receipts.at(-1)?.disputed;
+    t.check('502 exposes the disputed amount, remedy and exactly one uncertain attempt',
+      c.status === 502 && c.failure === (completed ? 'upstream_status' : 'fetch_error')
+      && c.body?.type === 'pending' && pending?.state === 'pending' && pending.cause === 'upstream_uncertain'
+      && pending.disputed === held && pending.debited === ZERO && pending.remedy?.includes(held)
+      && isDeepStrictEqual(pending.receipts, before.receipts) && before.attempts.length === 1
+      && before.attempts[0].route === 'syn-qa' && before.attempts[0].outcome === 'uncertain');
+    t.check('the entire wallet difference is held, with no pending debit',
+      before.rows.map((r) => r.kind).join() === 'hold,pending' && disputed?.total === held
+      && disputed.wallet === premium && before.balance.held === held
+      && before.rows.reduce((sum, r) => sum + BigInt(r.wallet_held), 0n) === pico(premium)
+      && pico(before.balance.wallet) + pico(premium) + paid === 10n ** 12n);
+    if (!completed) {
+      const unknown = await reconcile(acct);
+      const still = await traceBurst(t, 'no-record', c, allocations);
+      t.check('absence of a supplier record cannot release a hold', unknown.length === 1
+        && unknown[0].result?.state === 'pending' && unknown[0].result.applied === false
+        && isDeepStrictEqual(still.balance, before.balance) && isDeepStrictEqual(still.rows, before.rows)
+        && still.events.some((e) => e.ev === 'evidence' && e.state === 'not_received'));
+      // Only the simulated supplier can confirm non-start, after the transport loss.
+      t.provider.attempts.set(id, { evidence: () => ({ state: 'not_started' }) });
+    }
+    const resolved = await reconcile(acct);
+    const again = await reconcile(acct);
+    const after = await traceBurst(t, 'reconciled', c, (await potState(t, pot)).allocations);
+    const receipt = after.receipts.at(-1);
+    const result = resolved.find((r) => r.request === request)?.result;
+    t.check('one authoritative resolution, no second reconciliation or extra work',
+      resolved.length === 1 && result?.applied && isDeepStrictEqual(result.receipt, receipt)
+      && again.length === 0 && after.attempts.length === 1
+      && after.events.filter((e) => e.ev === 'start').length === Number(completed)
+      && after.events.filter((e) => e.ev === 'drop_before_start').length === Number(!completed)
+      && after.events.some((e) => e.ev === 'evidence' && e.state === (completed ? 'completed' : 'not_started')));
+    t.check('wallet conserved through release or settlement at the original rate',
+      after.rows.map((r) => r.kind).join() === (completed ? 'hold,pending,settle' : 'hold,pending,release')
+      && after.balance.held === ZERO && pico(after.balance.wallet) + paid + (completed ? pico(premium) : 0n) === 10n ** 12n
+      && pico(after.balance.spendable) === pico(before.balance.spendable) + (completed ? 0n : pico(held))
+      && (completed ? receipt?.charged?.total === held && receipt.charged.wallet === premium
+        : receipt?.released?.total === held && receipt.released.wallet === premium));
+  }
 }
 
 /// Outside synthetic mode no proof can be made or read, the synthetic proof stored while

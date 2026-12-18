@@ -3,7 +3,7 @@
 //
 // Scenario keys: reject, status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
 // tool_call_at, die_after, model, usage {input, output, cached}, usage_twice
-// ("same" | "different"), no_usage, on_close ("stop" | "finish"), pool {key, rpm}: the
+// ("same" | "different"), no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
 // routes naming one key share a quota that accepts at most rpm calls per rolling 60 s.
 // stop_evidence: once the gateway closed an unfinished attempt, its evidence confirms the
 // stop (state "stopped") without a final usage record.
@@ -15,6 +15,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function startProvider(port) {
   const log = [];
   const attempts = new Map();
+  const sockets = new WeakSet();
   const record = (ev) => log.push({ t: now(), ...ev });
   const pools = new Map();
   const admit = ({ key, rpm }) => {
@@ -27,13 +28,16 @@ export function startProvider(port) {
   };
 
   const server = http.createServer(async (req, res) => {
+    const reused = sockets.has(req.socket);
+    sockets.add(req.socket);
     const url = new URL(req.url, 'http://x');
     if (req.method === 'GET' && url.pathname.endsWith('/evidence')) {
       const id = url.searchParams.get('attempt');
       const a = attempts.get(id);
-      record({ ev: 'evidence', attempt: id });
+      const evidence = a ? a.evidence() : { state: 'not_received' };
+      record({ ev: 'evidence', attempt: id, state: evidence.state });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ attempt: id, ...(a ? a.evidence() : { state: 'not_received' }) }));
+      res.end(JSON.stringify({ attempt: id, ...evidence }));
       return;
     }
     const m = url.pathname.match(/^\/([^/]+)\/v1\/stream$/);
@@ -48,7 +52,12 @@ export function startProvider(port) {
     const all = JSON.parse(req.headers['x-synthetic-scenario'] ?? '{}');
     const s = { ...(all['*'] ?? {}), ...(all[route] ?? {}) };
     const attempt = input.attempt;
-    record({ ev: 'start', route, attempt, model: input.model });
+    if (s.drop_before_start) {
+      record({ ev: 'drop_before_start', route, attempt, reused });
+      req.socket.destroy();
+      return;
+    }
+    record({ ev: 'start', route, attempt, model: input.model, reused });
     const state = { produced: 0, closed: false, done: false };
     res.on('close', () => {
       if (!state.done && !state.closed && !state.ended) {
