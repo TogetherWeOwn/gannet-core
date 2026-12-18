@@ -3,6 +3,7 @@ mod common;
 
 mod authorized;
 mod regressions;
+mod topology;
 
 use std::collections::BTreeSet;
 
