@@ -1,5 +1,5 @@
 name: Outcome
-description: Describe a result someone needs. A solution is not required.
+description: Describe a result someone needs. No solution is required.
 type: Feature
 body:
   - type: markdown
@@ -19,4 +19,4 @@ body:
     id: evidence
     attributes:
       label: Evidence of done
-      description: Optional. The check that shows this outcome is met.
+      description: Optional. The check that would show this outcome is met.
