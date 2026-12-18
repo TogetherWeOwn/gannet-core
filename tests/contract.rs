@@ -25,7 +25,8 @@ fn assert_valid(validator: &jsonschema::Validator, name: &str, bytes: &[u8]) {
         .collect();
     assert!(
         errors.is_empty(),
-        "{name} does not match the committed schema: {errors:#?}"
+        "{name} does not match the committed schema: {}",
+        errors.join("; ")
     );
 }
 
@@ -55,15 +56,25 @@ fn generator_is_deterministic() {
 #[test]
 fn receipts_validate_against_the_committed_schema() {
     let receipts = validator("receipt.schema.json");
-    let fixtures = committed()
-        .into_iter()
-        .filter(|(p, _)| p.starts_with("fixtures/"));
-    let fresh = generate()
-        .into_iter()
-        .filter(|(p, _)| p.starts_with("fixtures/"));
     let mut checked = 0;
-    for (name, bytes) in fixtures.chain(fresh) {
+    for (name, bytes) in committed()
+        .into_iter()
+        .filter(|(p, _)| p.starts_with("fixtures/"))
+    {
         assert_valid(&receipts, &name, &bytes);
+        let receipt: Receipt = serde_json::from_slice(&bytes).unwrap();
+        assert_valid(
+            &receipts,
+            &format!("{name} re-serialized"),
+            &serde_json::to_vec(&receipt).unwrap(),
+        );
+        checked += 1;
+    }
+    for (name, bytes) in generate()
+        .into_iter()
+        .filter(|(p, _)| p.starts_with("fixtures/"))
+    {
+        assert_valid(&receipts, &format!("fresh {name}"), &bytes);
         checked += 1;
     }
     assert_eq!(checked, 14);

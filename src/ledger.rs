@@ -477,16 +477,20 @@ impl Ledger {
             Found::Denied(_) => return Err(LedgerError::NotSettled),
             Found::Held { seq, receipt, .. } => (seq, receipt),
         };
-        let settlement: Option<(i64, String, String)> = tx
+        let settlement: Option<String> = tx
             .query_row(
-                "SELECT seq, event_key, receipt FROM entry WHERE hold_seq = ?1 AND kind = 'settle' ORDER BY seq LIMIT 1",
+                "SELECT receipt FROM entry WHERE hold_seq = ?1 AND kind = 'settle' ORDER BY seq LIMIT 1",
                 [hold_seq],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| r.get(0),
             )
             .optional()?;
-        let (settle_seq, settle_event, settle_receipt) =
-            settlement.ok_or(LedgerError::NotSettled)?;
-        let Status::Settled { charged, .. } = parse(&settle_receipt)?.status else {
+        let Receipt {
+            event: settle_event,
+            sequence: settle_seq,
+            status,
+            ..
+        } = parse(&settlement.ok_or(LedgerError::NotSettled)?)?;
+        let Status::Settled { charged, .. } = status else {
             return Err(LedgerError::Invariant);
         };
         let (refunded_monthly, refunded_wallet): (i64, i64) = tx.query_row(
@@ -513,8 +517,8 @@ impl Ledger {
             Ok(Status::Corrected {
                 reason: correction.reason,
                 corrects: Corrects {
-                    event: EventKey::parse(settle_event).map_err(|_| LedgerError::Invariant)?,
-                    sequence: settle_seq as u64,
+                    event: settle_event,
+                    sequence: settle_seq,
                 },
                 refunded: Split::new(monthly, wallet)?,
             })
