@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+getrandom = "0.4"
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

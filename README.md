@@ -187,3 +187,21 @@ Edit the Rust types and run `cargo run --locked --bin gannet-contract`. Commit `
 `packages/contract`, the `.sha256` file and the table above together. Add fields as optional, so
 1.0.0 documents stay valid, and migrate consumers before removing anything. Once a tarball has
 left CI, any change to the package needs a new version.
+
+### Account file recovery
+
+Keep each account’s ledger and access file on the same durable local filesystem.
+The account writer requires SQLite DELETE journals and FULL synchronization or
+stronger. One transaction writes a fresh shared checkpoint with each access
+journal entry, including permission edits and spend reservations. Ledger-only
+operations leave the checkpoint alone. The writer compares both copies before
+reconciling receipts. A mismatch or a version 1 preview access file requires
+verified recovery. Never invent a checkpoint for an existing file.
+
+Pause writers and save both closed files together. For rollback, the previous
+ledger release can read and write the unchanged version 1 financial records.
+Keep access offline and preserve the version 2 access file. Resume with the
+paired writer and reconcile outstanding work, including any intervening refunds.
+The old preview access writer cannot open version 2. A matching pair proves
+consistency only. Verify the backup and replay subsequent durable events,
+including membership changes, before reopening service after a restore.
