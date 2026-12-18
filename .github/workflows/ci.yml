@@ -46,3 +46,14 @@ jobs:
       # Builds the exact and lossy-control Workers and runs every case, Worker T5 included,
       # against wrangler dev --local with synthetic suppliers.
       - run: crates/gateway/scripts/check.sh
+      - name: Check out the pre-computer Worker for the rollback drill
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0d4dce4c29ba80c5d961220e3b0674fa7fcb8834
+          path: target/pre-computer
+          persist-credentials: false
+      - name: Build the previous Worker
+        working-directory: target/pre-computer/crates/gateway
+        run: worker-build --release
+      - name: Verify the previous reader and restore computer state
+        run: node crates/gateway/test/computer-rollback.mjs target/pre-computer/crates/gateway/wrangler.toml

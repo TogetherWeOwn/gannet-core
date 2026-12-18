@@ -1,0 +1,37 @@
+# Managed computers in the synthetic Worker
+
+A missing stop keeps the job slot and the entire reservation. A confirmed stop uses the supplier's effective time, even if the answer arrived much later. A lost allocation blocks replacements too. When inventory finds that machine, the simulator stops it and reconciles the interval. Conflicting evidence keeps the case open for review.
+
+## Account API
+
+Use a machine or all-scope M4 key on `GET /v1/computers` and `POST /v1/computers`. Only the synthetic Worker exposes these routes. The Web service binding passes the key server-side. The account comes from the authenticated key. Owners can manage team jobs. Members see their own jobs.
+
+Each POST supplies a unique `request` and a typed `action`. For example, a one-hour default computer with no paid start permission uses the following body.
+
+```json
+{"request":"example","action":{"op":"create","size":"default","seconds":3600,"max_fee":"0.000000000000"}}
+```
+
+Retry the same request and action to read the current view. An accepted ID binds the actor and action. A changed action conflicts. Use the job ID as `source` to stop, remove, fork, resume or snapshot. A snapshot needs a unique name. Use its ID to resume on a new machine, renew or delete_snapshot. A fresh allocation or recovery needs seconds and max_fee. Retention and renewal need max_fee. The Worker rechecks the quote, grant, job limit, caps and available balance in the account transaction.
+
+The simulator enforces a hard lease of 1 to 604800 seconds. It stops billing at the confirmed end. Kept machines expire after one day. An extra saved slot prepays one 86400-second day. One further day can be reserved explicitly. The simulator never auto-renews. These are simulation choices. Partial-day refunds, late stops and live D6 remain open.
+
+The `gannet.computers.v1` view contains current spendable and held balances, rolling limits, fees, slots, jobs, snapshots and their receipt histories. The pinned rc.4 meters carry only runtime. The optional `computer_fee` on a stored settlement identifies a wallet-only start or snapshot_day. The charged split includes that amount. This preserves the rc.4 meter vocabulary and never invents usage. The same premium cap includes outstanding and settled AI and machine premiums. Historical reads grow with the account history. Measure and index them before scaling.
+
+## Recovery
+
+Commands, runs, supplier attempts and retention records occupy separate `vm1/` keys in the account's existing SQLite metadata table. The ledger, access and simulation changes commit together. The simulator has its own partition per account. Its fault controls and inventory require signed synthetic system calls. A fixture sink accepts at most 1024 bytes per run and makes no network requests.
+
+Keep the account writer and alarms running during a Web rollback. Before a Worker rollback, stop new jobs, reconcile pending inventory, remove kept machines and snapshots, and disable paid bursts. Freeze plan changes while an older reader cannot count start fees. Verify the complete inventory with the online and offline guards. Save all closed objects together. A stale copy must stay isolated until later events are replayed. Native paired files and rc.4 packages are unchanged.
+
+## Hosted evidence
+
+- `scripts/check.sh` includes the shared arithmetic, rounding, overflow, replay and linked correction tests.
+- `crates/gateway/scripts/check.sh` runs the Rust start vectors and Worker scenarios. The reduced vectors come from the verified ComputeProof window and expiry cases. The tests compare the signed inventory, API and ledger, and reject four damaged histories. Web pins the same [lost-stop history](test/lost-stop.json). Only wall timestamps are normalized.
+- Build the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` in a separate checkout with `worker-build --release` in its gateway directory. Run `node crates/gateway/test/computer-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` against the built revisions. The drill kills each runtime before switching, compares the previous reader and later wallet grant, and removes its temporary state.
+
+## Release holds
+
+A synthetic guest cannot establish real network isolation, capacity, supplier rights or a bill. No supplier qualified. Before provisioning, Engineering needs a private Worker and Web target, isolated SQLite namespaces, authenticated service binding, synthetic identities and scoped keys, alarm access, redacted logs and a restore point. No deployment is part of these checks.
+
+A real test also needs separate permission, an existing eligible funded test account, documented rights, region, hard quotas, spare capacity, vendor rates, idempotent allocation, inventory and stop evidence, a kill switch and itemized billing. Verify two isolated tenants, guest credential exclusion, egress enforcement, teardown and final inventory. Stop on isolation failure, missing confirmation or unexplained cost. Keep sales, production and live liability decisions held.

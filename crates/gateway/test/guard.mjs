@@ -55,6 +55,12 @@ function inspect(db, cls) {
     if (!tables.has('burst_allowance')) problems.push('burst_allowance missing');
     const plan = tables.has('plan') ? db.prepare('SELECT burst_enabled, burst_cap FROM plan').all() : [];
     if (plan.some((p) => p.burst_enabled !== 0n || p.burst_cap !== 0n)) problems.push('legacy plan can burst');
+    const vm = kind => db.prepare('SELECT v FROM gateway_meta WHERE k GLOB ?').all('vm1/' + kind + '/*').map(r => JSON.parse(r.v));
+    const runs = vm('run');
+    if (runs.some(r => !['removed','refused'].includes(r.state)) ||
+        vm('attempt').some(a => !a.removed) || vm('snapshot').length) problems.push('computers still require recovery');
+    if (runs.some(r => r.fee !== '0.000000000000') &&
+        db.prepare('SELECT enabled FROM burst_allowance').get()?.enabled !== 0n) problems.push('old premium reader cannot count start fees');
     const schema = db.prepare("SELECT v FROM gateway_meta WHERE k = 'schema'").get()?.v;
     if (schema !== '2') problems.push(`schema ${schema}: the previous Worker would refuse every call`);
     return { kind: 'account', name, problems };
