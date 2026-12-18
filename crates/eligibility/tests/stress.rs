@@ -1,6 +1,6 @@
 mod common;
 
-use common::{held_reasons, sale, two_route_world};
+use common::{contract, held_reasons, sale, two_route_world};
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::Usd;
@@ -72,15 +72,27 @@ fn m13_an_exactly_zero_stressed_net_is_a_deficit_of_zero() {
 }
 
 #[test]
-fn m13_includes_reports_whether_the_mix_holds_a_tier() {
-    let projection = approved_mix();
-    assert!(Tier::ALL.into_iter().all(|t| projection.includes(t)));
+fn m13_uncovered_lists_each_tier_the_book_outgrows() {
+    let book = [
+        contract(Tier::Usd20, 20),
+        contract(Tier::Usd20, 6),
+        contract(Tier::Usd100, 5),
+        contract(Tier::Usd250, 1),
+    ];
+    assert_eq!(approved_mix().uncovered(&book[1..]), []);
+    assert_eq!(approved_mix().uncovered(&book), [(Tier::Usd20, 26, 25)]);
     let small = Projection {
         mix: singles(Tier::Usd20, 3),
         ..approved_mix()
     };
-    assert!(small.includes(Tier::Usd20));
-    assert!(!small.includes(Tier::Usd100));
+    assert_eq!(
+        small.uncovered(&book),
+        [
+            (Tier::Usd20, 26, 3),
+            (Tier::Usd100, 5, 0),
+            (Tier::Usd250, 1, 0)
+        ]
+    );
 }
 
 fn preview_with(projection: Projection, tier: Tier) -> Decision {
@@ -126,7 +138,7 @@ fn m13_an_exactly_zero_stressed_net_holds() {
 }
 
 #[test]
-fn m13_a_projection_without_the_sold_tier_holds() {
+fn m13_a_projection_short_of_the_book_after_the_sale_holds() {
     let only_usd20 = Projection {
         basis: Basis::Synthetic,
         mix: singles(Tier::Usd20, 3),
@@ -139,6 +151,10 @@ fn m13_a_projection_without_the_sold_tier_holds() {
     ));
     assert_eq!(
         held_reasons(&preview_with(only_usd20, Tier::Usd100)),
-        [Reason::ProjectionExcludesTier { tier: Tier::Usd100 }]
+        [Reason::ProjectionShortOfBook {
+            tier: Tier::Usd100,
+            booked: 1,
+            projected: 0
+        }]
     );
 }

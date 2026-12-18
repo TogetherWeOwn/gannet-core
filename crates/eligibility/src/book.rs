@@ -125,12 +125,14 @@ impl SalesBook {
             });
         }
 
-        let others = self
+        let post_sale: Vec<&Contract> = self
             .contracts
             .iter()
             .filter(|(id, _)| **id != sale.contract)
-            .map(|(_, c)| c);
-        gate.assess_services_at_full_demand(snapshot, demand(others.chain([&contract])));
+            .map(|(_, c)| c)
+            .chain([&contract])
+            .collect();
+        gate.assess_services_at_full_demand(snapshot, demand(post_sale.iter().copied()));
 
         gate.hold(
             added_credit(&contract, replaced)
@@ -139,9 +141,12 @@ impl SalesBook {
         );
         gate.consulted.push(snapshot.cash.basis);
 
-        if !snapshot.projection.includes(sale.tier) {
-            gate.reasons
-                .push(Reason::ProjectionExcludesTier { tier: sale.tier });
+        for (tier, booked, projected) in snapshot.projection.uncovered(post_sale.iter().copied()) {
+            gate.reasons.push(Reason::ProjectionShortOfBook {
+                tier,
+                booked,
+                projected,
+            });
         }
         gate.hold(
             snapshot

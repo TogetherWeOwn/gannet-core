@@ -25,7 +25,7 @@ fn exhaustive_index(reason: &Reason) -> usize {
         Reason::CatalogEmpty => 11,
         Reason::CashShortfall { .. } => 12,
         Reason::StressMarginInsufficient { .. } => 13,
-        Reason::ProjectionExcludesTier { .. } => 14,
+        Reason::ProjectionShortOfBook { .. } => 14,
         Reason::NotAnIncrease { .. } => 15,
         Reason::ArithmeticOverflow => 16,
         Reason::EvidenceNotLiveGrade { .. } => 17,
@@ -123,8 +123,12 @@ fn samples() -> Vec<(Reason, &'static str)> {
             "STRESS_MARGIN_INSUFFICIENT deficit=$41.060000000000",
         ),
         (
-            Reason::ProjectionExcludesTier { tier: Tier::Usd250 },
-            "PROJECTION_EXCLUDES_TIER tier=usd250",
+            Reason::ProjectionShortOfBook {
+                tier: Tier::Usd250,
+                booked: 3,
+                projected: 2,
+            },
+            "PROJECTION_SHORT_OF_BOOK tier=usd250 booked=3 projected=2",
         ),
         (
             Reason::NotAnIncrease {

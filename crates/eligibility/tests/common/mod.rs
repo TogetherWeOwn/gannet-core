@@ -131,7 +131,7 @@ pub fn contract(tier: Tier, seats: u32) -> Contract {
 pub fn projection(basis: Basis) -> Projection {
     Projection {
         basis,
-        mix: Tier::ALL.into_iter().map(|t| contract(t, 1)).collect(),
+        mix: Tier::ALL.into_iter().map(|t| contract(t, 1_000)).collect(),
         other_variable_cost: Usd::ZERO,
         fixed_cost: Usd::ZERO,
     }

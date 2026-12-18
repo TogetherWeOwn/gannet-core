@@ -94,9 +94,12 @@ mutant "a decrease accepted as an increase" src/book.rs \
 mutant "cash ignores the new credit" src/cash.rs \
 	'.checked_add(added_credit)' \
 	'.checked_add(Usd::ZERO)'
-mutant "projection may exclude the sold tier" src/book.rs \
-	'if !snapshot.projection.includes(sale.tier) {' \
-	'if false {'
+mutant "projection checked against the sale alone" src/book.rs \
+	'snapshot.projection.uncovered(post_sale.iter().copied())' \
+	'snapshot.projection.uncovered([&contract])'
+mutant "projection may omit a sold tier" src/projection.rs \
+	'(booked > projected).then_some((tier, booked, projected))' \
+	'(booked > projected && projected > 0).then_some((tier, booked, projected))'
 mutant "zero stressed net passes" src/projection.rs \
 	'if self.stressed_net > 0 {' \
 	'if self.stressed_net >= 0 {'

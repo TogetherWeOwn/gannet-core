@@ -1,4 +1,6 @@
 //! Stress margin (M13): negative results block a launch.
+use std::collections::BTreeMap;
+
 use crate::cash::honor_cost;
 use crate::evidence::Basis;
 use crate::money::{Overflow, Usd};
@@ -34,8 +36,20 @@ impl Margin {
 }
 
 impl Projection {
-    pub fn includes(&self, tier: Tier) -> bool {
-        self.mix.iter().any(|contract| contract.tier == tier)
+    /// Tiers where `book` holds more seats than this projection, as `(tier, booked, projected)`.
+    /// The margin speaks only for a book the projection covers.
+    pub fn uncovered<'a>(
+        &self,
+        book: impl IntoIterator<Item = &'a Contract>,
+    ) -> Vec<(Tier, u64, u64)> {
+        let projected = seats_by_tier(&self.mix);
+        seats_by_tier(book)
+            .into_iter()
+            .filter_map(|(tier, booked)| {
+                let projected = projected.get(&tier).copied().unwrap_or(0);
+                (booked > projected).then_some((tier, booked, projected))
+            })
+            .collect()
     }
 
     pub fn margin(&self) -> Result<Margin, Overflow> {
@@ -58,4 +72,12 @@ impl Projection {
             stressed_net,
         })
     }
+}
+
+fn seats_by_tier<'a>(contracts: impl IntoIterator<Item = &'a Contract>) -> BTreeMap<Tier, u64> {
+    let mut seats = BTreeMap::new();
+    for contract in contracts {
+        *seats.entry(contract.tier).or_default() += u64::from(contract.seats.get());
+    }
+    seats
 }

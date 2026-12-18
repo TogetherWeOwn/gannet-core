@@ -43,7 +43,7 @@ cargo test --offline
 | `CATALOG_EMPTY` | No model is offered. |
 | `CASH_SHORTFALL` | Cash and eligible supplier balances cannot honor open credit, the new credit, bills and refunds. |
 | `STRESS_MARGIN_INSUFFICIENT` | The projection's net after a 10% supply price shock is not strictly positive. |
-| `PROJECTION_EXCLUDES_TIER` | The projection has no contract of the tier being sold. |
+| `PROJECTION_SHORT_OF_BOOK` | After the sale, the book holds more seats of a tier than the projection, so its margin does not cover the book. |
 | `NOT_AN_INCREASE` | A sale under an existing contract id does not raise the tier or the seats. |
 | `ARITHMETIC_OVERFLOW` | A sum or product overflowed. |
 | `EVIDENCE_NOT_LIVE_GRADE` | Withheld. The weakest consulted basis is synthetic, simulation or research. |

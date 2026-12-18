@@ -60,8 +60,11 @@ pub enum Reason {
     StressMarginInsufficient {
         deficit: Usd,
     },
-    ProjectionExcludesTier {
+    /// The book after the sale holds `booked` seats of `tier` against `projected`.
+    ProjectionShortOfBook {
         tier: Tier,
+        booked: u64,
+        projected: u64,
     },
     NotAnIncrease {
         contract: ContractId,
@@ -92,7 +95,7 @@ impl Reason {
         "CATALOG_EMPTY",
         "CASH_SHORTFALL",
         "STRESS_MARGIN_INSUFFICIENT",
-        "PROJECTION_EXCLUDES_TIER",
+        "PROJECTION_SHORT_OF_BOOK",
         "NOT_AN_INCREASE",
         "ARITHMETIC_OVERFLOW",
         "EVIDENCE_NOT_LIVE_GRADE",
@@ -138,7 +141,7 @@ impl Reason {
             Reason::CatalogEmpty => 11,
             Reason::CashShortfall { .. } => 12,
             Reason::StressMarginInsufficient { .. } => 13,
-            Reason::ProjectionExcludesTier { .. } => 14,
+            Reason::ProjectionShortOfBook { .. } => 14,
             Reason::NotAnIncrease { .. } => 15,
             Reason::ArithmeticOverflow => 16,
             Reason::EvidenceNotLiveGrade { .. } => 17,
@@ -193,10 +196,12 @@ impl fmt::Display for Reason {
             }
             Reason::CashShortfall { shortfall } => write!(f, " shortfall={shortfall}"),
             Reason::StressMarginInsufficient { deficit } => write!(f, " deficit={deficit}"),
-            Reason::ProjectionExcludesTier { tier }
-            | Reason::LiveAuthorityExcludesTier { tier } => {
-                write!(f, " tier={tier}")
-            }
+            Reason::ProjectionShortOfBook {
+                tier,
+                booked,
+                projected,
+            } => write!(f, " tier={tier} booked={booked} projected={projected}"),
+            Reason::LiveAuthorityExcludesTier { tier } => write!(f, " tier={tier}"),
             Reason::NotAnIncrease { contract } => write!(f, " contract={contract}"),
             Reason::EvidenceNotLiveGrade { weakest } => write!(f, " weakest={}", weakest.name()),
             Reason::CatalogEmpty | Reason::ArithmeticOverflow | Reason::LiveAuthorityAbsent => {
