@@ -45,6 +45,8 @@ mutate one-resolution-per-hold src/schema.sql \
   'CREATE UNIQUE INDEX entry_one_resolution_per_hold' 'CREATE INDEX entry_one_resolution_per_hold'
 mutate receipt-field src/receipt.rs \
   'pub price_version: String,' '#[serde(skip_serializing)] pub price_version: String,'
+mutate lossy-balance src/ledger.rs \
+  'u64::try_from(sum)' 'u64::try_from(sum as f64 as i64)'
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

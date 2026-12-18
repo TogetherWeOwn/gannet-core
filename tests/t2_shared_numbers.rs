@@ -124,6 +124,53 @@ fn every_catalog_rate_is_whole_picodollars_in_every_burst_band() {
 }
 
 #[test]
+fn balances_past_two_to_the_53_stay_exact_through_storage_and_replay() {
+    let as_js_number = |s: &str| usd(s).pico() as f64 as u64;
+    assert_eq!(as_js_number("9007.199254740995"), 9_007_199_254_740_996);
+    assert_eq!(as_js_number("12500.000000000001"), 12_500_000_000_000_000);
+
+    for (credit, remaining) in [
+        ("9007.199254740995", "9007.199254736195"),
+        ("12500.000000000000", "12499.999999995200"),
+        ("12500.000000000001", "12499.999999995201"),
+    ] {
+        let t = TestStore::new(&format!("large_balance_{credit}"));
+        t.open("acct_a")
+            .credit(&evt("grant"), &monthly(credit))
+            .unwrap();
+        let mut ledger = t.open("acct_a");
+        assert_eq!(
+            ledger.balance().unwrap(),
+            balance(credit, "0.000000000000", "0.000000000000")
+        );
+
+        let receipt = settle_once(
+            &mut ledger,
+            "cached",
+            model_hold("0.000000004800"),
+            tokens(0, 0, 1),
+        );
+        let wire: serde_json::Value = serde_json::from_str(&json(&receipt)).unwrap();
+        assert_eq!(wire["charged"]["total"], "0.000000004800", "{credit}");
+        assert_eq!(wire["balance"]["monthly"], remaining, "{credit}");
+        assert_eq!(wire["balance"]["spendable"], remaining, "{credit}");
+        drop(ledger);
+
+        let mut ledger = t.open("acct_a");
+        let replay = ledger
+            .settle(&req("cached"), &evt("cached-done"), &tokens(0, 0, 1))
+            .unwrap();
+        assert_eq!(json(&replay), json(&receipt));
+        assert_eq!(
+            ledger.balance().unwrap(),
+            balance(remaining, "0.000000000000", "0.000000000000")
+        );
+        drop(ledger);
+        assert_eq!(count_kind(&t, "acct_a", "settle"), 1);
+    }
+}
+
+#[test]
 fn overflow_is_an_error_and_writes_nothing() {
     let t = TestStore::new("overflow_is_an_error_and_writes_nothing");
     let mut ledger = t.open("acct_a");
