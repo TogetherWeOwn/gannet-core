@@ -71,6 +71,7 @@ const SYNTHETIC_OPS: &[&str] = &[
     "ledger/receipt",
     "ledger/settle",
     "ledger/release",
+    "computers/control",
     "probe/int",
     "probe/sequence",
     "reconcile/apply",
@@ -78,7 +79,6 @@ const SYNTHETIC_OPS: &[&str] = &[
     "capacity/state",
     "capacity/proof",
     "capacity/revoke",
-    "computers/control",
 ];
 
 /// One supplier path for one exact model version. Routes for a model are tried in

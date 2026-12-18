@@ -806,11 +806,11 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !access::guarded(&sql)? {
-                    return Err(Fail::Http(409, "unsafe_downgrade"));
-                }
                 if !computers::guarded(&sql, &id, &ledger, now)? {
                     return Err(Fail::Http(409, "computers_require_recovery"));
+                }
+                if !access::guarded(&sql)? {
+                    return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
