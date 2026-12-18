@@ -1,7 +1,7 @@
 use std::sync::LazyLock;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::int::{SafeUint, UnsafeInteger};
 use crate::money::{Amount, Overflow};
@@ -39,13 +39,27 @@ pub struct Catalog {
     pub machines: Vec<MachinePrice>,
     pub tiers: Vec<Tier>,
     /// Since 1.1.0. One entry per tier, with its id, starts, ceilings, features and machine sizes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Vec<Plan>")]
     pub plans: Option<Vec<Plan>>,
     /// Since 1.1.0.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     #[schemars(with = "Burst")]
     pub burst: Option<Burst>,
+}
+
+/// A member 1.0.0 lacks: absent is `None`, and present must hold a value. The schema has no `null`
+/// for it, so neither does Rust.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Unit prices are USD per million tokens.

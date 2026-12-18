@@ -1,0 +1,90 @@
+[
+  {
+    "request": ".",
+    "target": "/v1/receipts?request=."
+  },
+  {
+    "request": "..",
+    "target": "/v1/receipts?request=.."
+  },
+  {
+    "request": "...",
+    "target": "/v1/receipts/..."
+  },
+  {
+    "request": ".%2e",
+    "target": "/v1/receipts/.%252e"
+  },
+  {
+    "request": "%2e",
+    "target": "/v1/receipts/%252e"
+  },
+  {
+    "request": "%2E",
+    "target": "/v1/receipts/%252E"
+  },
+  {
+    "request": "%2e%2e",
+    "target": "/v1/receipts/%252e%252e"
+  },
+  {
+    "request": "%2E%2E",
+    "target": "/v1/receipts/%252E%252E"
+  },
+  {
+    "request": "%252e",
+    "target": "/v1/receipts/%25252e"
+  },
+  {
+    "request": "a/b",
+    "target": "/v1/receipts/a%2Fb"
+  },
+  {
+    "request": "a/../b",
+    "target": "/v1/receipts/a%2F..%2Fb"
+  },
+  {
+    "request": "./a",
+    "target": "/v1/receipts/.%2Fa"
+  },
+  {
+    "request": "a+b",
+    "target": "/v1/receipts/a%2Bb"
+  },
+  {
+    "request": "a&b",
+    "target": "/v1/receipts/a%26b"
+  },
+  {
+    "request": "a=b",
+    "target": "/v1/receipts/a%3Db"
+  },
+  {
+    "request": "a?b#c",
+    "target": "/v1/receipts/a%3Fb%23c"
+  },
+  {
+    "request": "a%b",
+    "target": "/v1/receipts/a%25b"
+  },
+  {
+    "request": "%",
+    "target": "/v1/receipts/%25"
+  },
+  {
+    "request": "\\",
+    "target": "/v1/receipts/%5C"
+  },
+  {
+    "request": "~!*'()",
+    "target": "/v1/receipts/~!*'()"
+  },
+  {
+    "request": "req-held",
+    "target": "/v1/receipts/req-held"
+  },
+  {
+    "request": "req-settled",
+    "target": "/v1/receipts/req-settled"
+  }
+]

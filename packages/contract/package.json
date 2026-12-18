@@ -1,6 +1,6 @@
 {
   "name": "@gannet/contract",
-  "version": "1.1.1",
+  "version": "1.1.2-rc.2",
   "description": "Gannet wire types, decoders and fetch client generated from gannet-core.",
   "private": true,
   "license": "UNLICENSED",

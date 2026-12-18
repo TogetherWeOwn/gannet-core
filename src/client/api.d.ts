@@ -23,18 +23,29 @@ export declare class ApiError extends Error {
   readonly body: ErrorBody;
 }
 
-/** Each decoder runs `JSON.parse` on the response text and throws `ContractError` on any damage. */
+/**
+ * Each decoder reads the response text and throws `ContractError` on any damage. Besides what the
+ * schema refuses, that is a syntax error, a member named twice in one object, text that is not
+ * well-formed Unicode, a number past the range of a double, more than 127 nested arrays and objects,
+ * and an integer field written with a fraction, an exponent or as `-0`. Values are what `JSON.parse`
+ * returns, unknown members included. Text from `response.text()` has already lost any invalid UTF-8
+ * and byte order mark, so decode bytes with `new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })`.
+ */
 export declare function parseReceipt(text: string): Receipt;
 export declare function parseReceipts(text: string): Receipts;
 export declare function parseCatalog(text: string): Catalog;
 export declare function parseQuote(text: string): Quote;
 export declare function parseError(text: string): ErrorBody;
 
-/** The part of `fetch` the client uses. The global `fetch` and SvelteKit's `fetch` both fit. */
+/**
+ * The part of `fetch` the client uses. The global `fetch` and SvelteKit's `fetch` both fit. The client
+ * reads the body as bytes, so it can refuse invalid UTF-8 and a byte order mark that `text()` would
+ * replace or drop.
+ */
 export type Fetch = (
   url: string,
   init: { readonly headers: Readonly<Record<string, string>> },
-) => Promise<{ readonly ok: boolean; readonly status: number; text(): Promise<string> }>;
+) => Promise<{ readonly ok: boolean; readonly status: number; arrayBuffer(): Promise<ArrayBuffer> }>;
 
 export type ClientOptions = {
   /** For example `https://api.example.test`. A trailing slash is ignored. */
@@ -43,10 +54,19 @@ export type ClientOptions = {
   readonly fetch?: Fetch;
 };
 
-/** One method per OpenAPI operation. Each resolves to the decoded body or rejects with `ApiError` or `ContractError`. */
+/**
+ * One method per OpenAPI operation. Each resolves to the decoded body or rejects with `ApiError` or
+ * `ContractError`. A body that decodes but answers a different request is a `ContractError` too.
+ */
 export type Client = {
   getCatalog(): Promise<Catalog>;
+  /** Resolves only to the quote for exactly this tier and seat count. */
   getQuote(tier: TierId, seats: number): Promise<Quote>;
+  /**
+   * Resolves to at least one receipt, every one for exactly this request, in ascending `sequence`.
+   * Fetches `/v1/receipts/{request}`, percent-encoded once, or `/v1/receipts?request=.` and
+   * `?request=..` for the two keys a URL path cannot carry.
+   */
   listReceipts(request: RequestKey): Promise<Receipts>;
 };
 
