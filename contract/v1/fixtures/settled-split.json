@@ -1,0 +1,39 @@
+{
+  "contract": "gannet.receipt.v1",
+  "account": "acct_fixture",
+  "request": "req-split",
+  "event": "evt-split",
+  "sequence": 15,
+  "recorded_at_ms": 1797573600000,
+  "price_version": "2026-12-18",
+  "item": {
+    "kind": "machine",
+    "size": "large"
+  },
+  "status": "settled",
+  "lines": [
+    {
+      "meter": "machine_seconds",
+      "quantity": 18000,
+      "unit_price": "0.200000000000",
+      "per": "hour",
+      "amount": "1.000000000000"
+    }
+  ],
+  "charged": {
+    "monthly": "0.930000000000",
+    "wallet": "0.070000000000",
+    "total": "1.000000000000"
+  },
+  "released": {
+    "monthly": "0.000000000000",
+    "wallet": "1.000000000000",
+    "total": "1.000000000000"
+  },
+  "balance": {
+    "monthly": "0.000000000000",
+    "wallet": "4.930000000000",
+    "held": "0.060000000000",
+    "spendable": "4.930000000000"
+  }
+}
