@@ -25,3 +25,7 @@ cargo run --locked --bin gannet-contract      # regenerate contract/v1
 scripts/mutants.sh                            # prove the unique indexes and schema are load-bearing
 GANNET_EVIDENCE_DIR=/some/dir cargo test      # keep each test's SQLite files for inspection
 ```
+
+GitHub Actions runs `scripts/check.sh` as the check `gannet-core-check` on every pull request,
+merge queue group and push to `main`. It has no path filter, so a change to issue forms alone
+still gets the check.
