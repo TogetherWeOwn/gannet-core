@@ -80,15 +80,22 @@ mutate ledger-writer-busy src/access/account.rs \
   $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Err(AccessError::Busy);' \
   $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Ok(None);'
 mutate adopt-ledger-requests src/access/account.rs \
-  'if recorded.remove(request.as_str()) {' 'if recorded.remove(request.as_str()) || true {'
+  '.filter(|r| !recorded.contains(r.as_str()))' '.filter(|r| false && !recorded.contains(r.as_str()))'
 mutate claim-a-ledger-request src/access/account.rs \
   'if !self.ledger.receipts(request)?.is_empty() {' 'if false {'
-mutate ledger-lacks-a-request src/access/account.rs \
-  'if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {' \
-  'if open.0 != self.ledger.balance()?.held {'
+mutate closed-rows-follow-the-ledger src/access/account.rs \
+  'let Some(row) = spend_row(tx, request)? else {' \
+  'let Some(row) = spend_row(tx, request)?.filter(|r| r.state != SpendState::Closed) else {'
+mutate adopted-month src/access/account.rs \
+  'spend::period(receipts[0].recorded_at_ms.get()),' \
+  'spend::period(receipts[receipts.len() - 1].recorded_at_ms.get()),'
+mutate ledger-behind-a-row src/access/account.rs \
+  'if let Some(seen) = row.seen {' 'if let Some(seen) = None::<i64> {'
+mutate reconcile-skips-a-bad-row src/access/account.rs \
+  'follow(&tx, &self.ledger, self.clock, &request)?;' \
+  'let _ = follow(&tx, &self.ledger, self.clock, &request);'
 mutate ledger-holds-more src/access/account.rs \
-  'if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {' \
-  'if !recorded.is_empty() {'
+  'if open.0 != self.ledger.balance()?.held {' 'if false {'
 mutate unsafe-integer src/int.rs \
   'if n <= MAX_SAFE {' 'if n <= u64::MAX {'
 mutate catalog-null src/catalog.rs \

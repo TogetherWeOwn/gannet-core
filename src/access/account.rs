@@ -511,7 +511,6 @@ impl Account {
         event: &EventKey,
         correction: &Correction,
     ) -> Result<Receipt, AccessError> {
-        self.reopen(request)?;
         self.resolve(request, |ledger| ledger.correct(request, event, correction))
     }
 
@@ -608,82 +607,47 @@ impl Account {
         Ok(outcome?)
     }
 
-    fn reopen(&mut self, request: &RequestKey) -> Result<(), AccessError> {
-        let tx = begin(&mut self.conn)?;
-        if let Some((SpendState::Closed, _)) = spend_row(&tx, request)? {
-            let seq = journal(&tx, (self.clock)(), Who::System, "reopen", request.as_str())?;
-            tx.execute(
-                "UPDATE spend SET state = ?2, seq = ?3 WHERE request = ?1",
-                params![request.as_str(), SpendState::Open, seq],
-            )?;
-            tx.commit()?;
-        }
-        Ok(())
-    }
-
     fn sync(&mut self, request: &RequestKey) -> Result<(), AccessError> {
-        let next = spend::exposure(&self.ledger.receipts(request)?)?.map(|e| match e {
-            Exposure::Open(amount) => (SpendState::Open, amount),
-            Exposure::Closed(amount) => (SpendState::Closed, amount),
-        });
         let tx = begin(&mut self.conn)?;
-        let current = spend_row(&tx, request)?;
-        let Some((state, _)) = current else {
-            return Ok(());
-        };
-        if next == current || (next.is_none() && state != SpendState::Reserved) {
-            return Ok(());
-        }
-        let seq = journal(&tx, (self.clock)(), Who::System, "sync", request.as_str())?;
-        match next {
-            Some((state, exposure)) => tx.execute(
-                "UPDATE spend SET state = ?2, exposure = ?3, seq = ?4 WHERE request = ?1",
-                params![request.as_str(), state, Pico(exposure), seq],
-            )?,
-            None => tx.execute("DELETE FROM spend WHERE request = ?1", [request.as_str()])?,
-        };
+        follow(&tx, &self.ledger, self.clock, request)?;
         Ok(tx.commit()?)
     }
 
-    /// Before any work: syncs every unsettled row with the ledger, then records each ledger request the access
-    /// file never saw (a hold the previous release wrote, or one after an access restore point) as system-owned,
-    /// so its exposure counts against the account cap, only the system resolves it and no member can claim it.
-    /// Fails closed with `Unreconciled`, recording none of them, when the ledger lacks a recorded request or holds
-    /// more than the open rows: only restoring both files from one point resolves that.
+    /// Before any work, in one transaction: follows every recorded row to its ledger receipts, closed and adopted
+    /// ones included, so a correction the ledger alone recorded lowers the spend of the row's own month. Then
+    /// records each ledger request the access file never saw (a hold the previous release wrote, or one after an
+    /// access restore point) as system-owned, so its exposure counts against the account cap, only the system
+    /// resolves it and no member can claim it. Fails closed with `Unreconciled`, changing nothing, when the ledger
+    /// lacks a receipt a row reflects or holds more than the open rows: only restoring both files from one point
+    /// resolves that.
     fn reconcile(&mut self, ledger_requests: Vec<RequestKey>) -> Result<(), AccessError> {
-        let unsettled: Vec<String> = self
-            .conn
-            .prepare("SELECT request FROM spend WHERE state != 'closed'")?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        for request in unsettled {
-            self.sync(&RequestKey::parse(request).map_err(conversion)?)?;
-        }
         let tx = begin(&mut self.conn)?;
-        let mut recorded: HashSet<String> = tx
-            .prepare("SELECT request FROM spend")?
+        let recorded: Vec<String> = tx
+            .prepare("SELECT request FROM spend ORDER BY request")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        for request in &ledger_requests {
-            if recorded.remove(request.as_str()) {
-                continue;
-            }
+        for request in &recorded {
+            let request = RequestKey::parse(request.as_str()).map_err(conversion)?;
+            follow(&tx, &self.ledger, self.clock, &request)?;
+        }
+        let recorded: HashSet<String> = recorded.into_iter().collect();
+        for request in ledger_requests
+            .iter()
+            .filter(|r| !recorded.contains(r.as_str()))
+        {
             let receipts = self.ledger.receipts(request)?;
-            let (state, exposure) = match spend::exposure(&receipts)? {
-                Some(Exposure::Open(amount)) => (SpendState::Open, amount),
-                Some(Exposure::Closed(amount)) => (SpendState::Closed, amount),
-                None => return Err(LedgerError::Invariant.into()),
-            };
+            let row = ledger_row(&receipts)?.ok_or(LedgerError::Invariant)?;
             let seq = journal(&tx, (self.clock)(), Who::System, "adopt", request.as_str())?;
             tx.execute(
-                "INSERT INTO spend (request, period, fingerprint, exposure, state, seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO spend (request, period, fingerprint, exposure, state, ledger_seq, seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     request.as_str(),
                     spend::period(receipts[0].recorded_at_ms.get()),
                     ADOPTED,
-                    Pico(exposure),
-                    state,
+                    Pico(row.exposure),
+                    row.state,
+                    row.seen,
                     seq,
                 ],
             )?;
@@ -693,11 +657,78 @@ impl Account {
             [],
             |r| r.get(0),
         )?;
-        if !recorded.is_empty() || open.0 != self.ledger.balance()?.held {
+        if open.0 != self.ledger.balance()?.held {
             return Err(AccessError::Unreconciled);
         }
         Ok(tx.commit()?)
     }
+}
+
+/// Brings one recorded request up to its ledger receipts inside `tx`. `Unreconciled` when the receipts up to the
+/// one the row last reflected no longer reduce to the row: the ledger is older than the access file, or diverged.
+fn follow(
+    tx: &Transaction<'_>,
+    ledger: &Ledger,
+    clock: fn() -> i64,
+    request: &RequestKey,
+) -> Result<(), AccessError> {
+    let Some(row) = spend_row(tx, request)? else {
+        return Ok(());
+    };
+    let receipts = ledger.receipts(request)?;
+    if let Some(seen) = row.seen {
+        let known = receipts.partition_point(|r| sequence(r) <= seen);
+        if ledger_row(&receipts[..known])?.as_ref() != Some(&row) {
+            return Err(AccessError::Unreconciled);
+        }
+    }
+    let next = ledger_row(&receipts)?;
+    if next.as_ref() == Some(&row) {
+        return Ok(());
+    }
+    let seq = journal(tx, clock(), Who::System, "sync", request.as_str())?;
+    match next {
+        Some(next) => tx.execute(
+            "UPDATE spend SET state = ?2, exposure = ?3, ledger_seq = ?4, seq = ?5 WHERE request = ?1",
+            params![
+                request.as_str(),
+                next.state,
+                Pico(next.exposure),
+                next.seen,
+                seq
+            ],
+        )?,
+        None => tx.execute("DELETE FROM spend WHERE request = ?1", [request.as_str()])?,
+    };
+    Ok(())
+}
+
+/// The row one request's receipts call for; `None` for a request the ledger never held or denied.
+fn ledger_row(receipts: &[Receipt]) -> Result<Option<Row>, AccessError> {
+    let Some(last) = receipts.last() else {
+        return Ok(None);
+    };
+    let (state, exposure) = match spend::exposure(receipts)?.ok_or(LedgerError::Invariant)? {
+        Exposure::Open(amount) => (SpendState::Open, amount),
+        Exposure::Closed(amount) => (SpendState::Closed, amount),
+    };
+    Ok(Some(Row {
+        state,
+        exposure,
+        seen: Some(sequence(last)),
+    }))
+}
+
+fn sequence(receipt: &Receipt) -> i64 {
+    receipt.sequence.get() as i64
+}
+
+/// A spend row's ledger view. `seen` is the sequence of the last receipt it reflects, `None` while reserved.
+#[derive(Debug, PartialEq)]
+struct Row {
+    state: SpendState,
+    exposure: Amount,
+    seen: Option<i64>,
 }
 
 /// The fingerprint of a system-owned request: no member's request payload hashes to it, so every claim conflicts.
@@ -843,14 +874,17 @@ fn account_spent(conn: &Connection, period: &str) -> rusqlite::Result<Amount> {
     )
 }
 
-fn spend_row(
-    conn: &Connection,
-    request: &RequestKey,
-) -> rusqlite::Result<Option<(SpendState, Amount)>> {
+fn spend_row(conn: &Connection, request: &RequestKey) -> rusqlite::Result<Option<Row>> {
     conn.query_row(
-        "SELECT state, exposure FROM spend WHERE request = ?1",
+        "SELECT state, exposure, ledger_seq FROM spend WHERE request = ?1",
         [request.as_str()],
-        |r| Ok((r.get(0)?, r.get::<_, Pico>(1)?.0)),
+        |r| {
+            Ok(Row {
+                state: r.get(0)?,
+                exposure: r.get::<_, Pico>(1)?.0,
+                seen: r.get(2)?,
+            })
+        },
     )
     .optional()
 }
@@ -931,10 +965,9 @@ mod tests {
     use crate::catalog::{Item, PRICE_VERSION};
     use crate::ledger::Source;
 
-    /// Only a ledger writer that ignores the access file could add this between `find_ledger` and the lock, so the
-    /// test writes through the account's own ledger handle.
-    #[test]
-    fn a_request_the_ledger_already_holds_is_nobodys_to_claim() {
+    /// Only a ledger writer that ignores the access file could hold between `find_ledger` and the lock, so these
+    /// tests hold through the account's own ledger handle.
+    fn slipped() -> (tempfile::TempDir, Account, ApiKey, RequestKey, Receipt) {
         let dir = tempfile::tempdir().unwrap();
         let accounts = Accounts {
             dir: dir.path().to_path_buf(),
@@ -958,18 +991,28 @@ mod tests {
         a.credit(&EventKey::parse("grant").unwrap(), &credit)
             .unwrap();
         let key = a.issue_key(&mia, Scope::All).unwrap().token.key();
-        let hold = Hold {
+        let request = RequestKey::parse("slipped").unwrap();
+        let slipped = a.ledger.hold(&request, &hold()).unwrap();
+        (dir, a, key, request, slipped)
+    }
+
+    fn hold() -> Hold {
+        Hold {
             price_version: PRICE_VERSION.into(),
             item: Item::Model {
                 model: "deepseek-v4.1-flash-1214".into(),
             },
             max: Amount::parse("0.010000000000").unwrap(),
-        };
-        let request = RequestKey::parse("slipped").unwrap();
-        let slipped = a.ledger.hold(&request, &hold).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_request_the_ledger_already_holds_is_nobodys_to_claim() {
+        let (_dir, mut a, key, request, slipped) = slipped();
+        let own = UserId::parse("own").unwrap();
 
         assert!(matches!(
-            a.hold(&key, &request, &hold),
+            a.hold(&key, &request, &hold()),
             Err(AccessError::Conflict)
         ));
         assert!(matches!(
@@ -977,5 +1020,23 @@ mod tests {
             Err(AccessError::NotFound)
         ));
         assert_eq!(a.receipts(Actor::User(&own), &request).unwrap(), [slipped]);
+    }
+
+    #[test]
+    fn a_hold_missing_from_the_requests_find_ledger_read_fails_closed() {
+        let (_dir, mut a, _key, request, _slipped) = slipped();
+        let rows = |a: &Account| -> i64 {
+            a.conn
+                .query_row("SELECT COUNT(*) FROM spend", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        assert!(matches!(
+            a.reconcile(Vec::new()),
+            Err(AccessError::Unreconciled)
+        ));
+        assert_eq!(rows(&a), 0);
+        a.reconcile(vec![request]).unwrap();
+        assert_eq!(rows(&a), 1);
     }
 }

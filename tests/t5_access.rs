@@ -10,7 +10,7 @@ use gannet_core::access::{
     AccessError, Account, AccountKind, Accounts, Actor, ApiKey, DisplayName, Role, Scope, UserId,
 };
 use gannet_core::catalog::{Item, MachineSize, PRICE_VERSION, Usage};
-use gannet_core::ledger::{Correction, Credit, Hold, LedgerError, OpenError};
+use gannet_core::ledger::{Correction, Credit, Hold, LedgerError, OpenError, Store};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
     AccountId, Balance, CorrectionReason, PendingReason, Receipt, ReleaseReason, Status,
@@ -1414,4 +1414,255 @@ fn recovery_waits_for_any_other_ledger_writer() {
     assert!(matches!(overlap, Err(AccessError::Busy)), "{overlap:?}");
     conflict(a.hold(&k, &req("late"), &model_hold(CENT)));
     assert!(is_held(&a.hold(&k, &req("next"), &model_hold(CENT))));
+}
+
+#[test]
+fn rollback_refund_updates_closed_spend_before_next_hold() {
+    let t = TestStore::new("rollback_refund_updates_closed_spend_before_next_hold");
+    let ac = accounts(&t);
+    let owner = user("own");
+    let mut a = team(
+        &ac,
+        "team-refund",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k = key(&mut a, "mia", Scope::All);
+    a.set_account_cap(&owner, Some(usd("0.016000000000")))
+        .unwrap();
+    let r = req("closed");
+    a.hold(&k, &r, &model_hold(CENT)).unwrap();
+    let receipt = a.settle(&r, &evt("billed"), &FINAL_USAGE).unwrap();
+    assert_eq!(charged(&receipt), cents(1));
+    drop(a);
+    let mut ledger = t.open("team-refund");
+    let c = Correction {
+        refund: usd("0.004000000000"),
+        reason: CorrectionReason::BillingError,
+    };
+    ledger.correct(&r, &evt("refund"), &c).unwrap();
+    assert_eq!(ledger.balance().unwrap().spendable, usd("0.994000000000"));
+    drop(ledger);
+    let mut a = ac.open(&acct("team-refund")).unwrap();
+    let reported = a.spend(&owner).unwrap().account_spent;
+    let member = spent_by(&a, "own", "mia");
+    let next = a.hold(&k, &req("next"), &model_hold(CENT));
+    println!(
+        "ledger net 0.006, account {reported:?}, member {member:?}, next held {}, cap refusal {}",
+        is_held(&next),
+        matches!(next, Err(AccessError::AccountCapReached))
+    );
+    assert_eq!(reported, usd("0.006000000000"));
+    assert_eq!(member, reported);
+    assert!(is_held(&next));
+}
+
+static LATE_NOW: AtomicI64 = AtomicI64::new(DECEMBER_LAST_MS);
+
+fn late_clock() -> i64 {
+    LATE_NOW.load(Ordering::SeqCst)
+}
+
+fn refund(amount: &str) -> Correction {
+    Correction {
+        refund: usd(amount),
+        reason: CorrectionReason::BillingError,
+    }
+}
+
+#[test]
+fn late_and_repeated_ledger_corrections_lower_closed_and_adopted_rows_in_their_own_month() {
+    let t = TestStore::new(
+        "late_and_repeated_ledger_corrections_lower_closed_and_adopted_rows_in_their_own_month",
+    );
+    let accounts = accounts_at(t.dir(), late_clock);
+    let previous = Store {
+        dir: t.dir().to_path_buf(),
+        wait: Duration::from_secs(5),
+        clock: late_clock,
+    };
+    let owner = user("own");
+    let mut a = team(
+        &accounts,
+        "team-late",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k = key(&mut a, "mia", Scope::All);
+    a.hold(&k, &req("mine"), &model_hold(CENT)).unwrap();
+    let billed = a.settle(&req("mine"), &evt("mine-billed"), &FINAL_USAGE);
+    assert_eq!(charged(&billed.unwrap()), cents(1));
+    drop(a);
+    let mut ledger = previous.open(&acct("team-late")).unwrap();
+    ledger.hold(&req("theirs"), &model_hold(CENT)).unwrap();
+    let billed = ledger.settle(&req("theirs"), &evt("theirs-billed"), &FINAL_USAGE);
+    assert_eq!(charged(&billed.unwrap()), cents(1));
+
+    LATE_NOW.store(JANUARY_FIRST_MS, Ordering::SeqCst);
+    let first = ledger
+        .correct(&req("mine"), &evt("mine-fix-1"), &refund("0.001000000000"))
+        .unwrap();
+    let replayed = ledger.correct(&req("mine"), &evt("mine-fix-1"), &refund("0.001000000000"));
+    assert_eq!(replayed.unwrap(), first);
+    ledger
+        .correct(&req("mine"), &evt("mine-fix-2"), &refund("0.002000000000"))
+        .unwrap();
+    ledger
+        .correct(
+            &req("theirs"),
+            &evt("theirs-fix"),
+            &refund("0.004000000000"),
+        )
+        .unwrap();
+    let balance = ledger.balance().unwrap();
+    assert_eq!(balance.spendable, usd("0.987000000000"));
+    drop(ledger);
+    let entries = t.dump("team-late");
+
+    for restart in 0..3 {
+        let a = accounts.open(&acct("team-late")).unwrap();
+        let january = a.spend(&owner).unwrap();
+        assert_eq!(
+            (january.period.as_str(), january.account_spent),
+            ("2027-01", Amount::ZERO)
+        );
+        LATE_NOW.store(DECEMBER_LAST_MS, Ordering::SeqCst);
+        let december = a.spend(&owner).unwrap();
+        let mia = spent_by(&a, "own", "mia");
+        println!(
+            "restart {restart}: ledger spendable {:?}, December account {:?}, mia {mia:?}",
+            balance.spendable, december.account_spent
+        );
+        assert_eq!(december.account_spent, usd("0.013000000000"));
+        assert_eq!(mia, usd("0.007000000000"));
+        assert_eq!(a.balance(Actor::User(&owner)).unwrap(), balance);
+        LATE_NOW.store(JANUARY_FIRST_MS, Ordering::SeqCst);
+        drop(a);
+        assert_eq!(t.dump("team-late"), entries);
+        assert_eq!(journaled(&t, "team-late", "sync"), 3);
+        assert_eq!(journaled(&t, "team-late", "adopt"), 1);
+    }
+}
+
+#[test]
+fn caps_admit_exactly_their_limit_after_a_ledger_only_refund() {
+    let t = TestStore::new("caps_admit_exactly_their_limit_after_a_ledger_only_refund");
+    let accounts = accounts(&t);
+    let owner = user("own");
+    let mut a = team(
+        &accounts,
+        "team-edge",
+        "own",
+        &["mia", "max"],
+        monthly("1.000000000000"),
+    );
+    let k_mia = key(&mut a, "mia", Scope::All);
+    let k_max = key(&mut a, "max", Scope::All);
+    a.set_member_cap(&owner, &user("mia"), Some(usd("0.016000000000")))
+        .unwrap();
+    a.set_account_cap(&owner, Some(usd("0.020000000000")))
+        .unwrap();
+    a.hold(&k_mia, &req("billed"), &model_hold(CENT)).unwrap();
+    a.settle(&req("billed"), &evt("billed-done"), &FINAL_USAGE)
+        .unwrap();
+    drop(a);
+    let mut ledger = t.open("team-edge");
+    ledger
+        .correct(
+            &req("billed"),
+            &evt("billed-fix"),
+            &refund("0.004000000000"),
+        )
+        .unwrap();
+    drop(ledger);
+
+    let mut a = accounts.open(&acct("team-edge")).unwrap();
+    match a.hold(&k_mia, &req("mia-over"), &model_hold("0.010000000001")) {
+        Err(AccessError::MemberCapReached {
+            cap,
+            spent,
+            required,
+        }) => assert_eq!(
+            (cap, spent, required),
+            (
+                usd("0.016000000000"),
+                usd("0.006000000000"),
+                usd("0.010000000001")
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(is_held(&a.hold(
+        &k_mia,
+        &req("mia-at-cap"),
+        &model_hold(CENT)
+    )));
+    assert!(matches!(
+        a.hold(&k_max, &req("max-over"), &model_hold("0.004000000001")),
+        Err(AccessError::AccountCapReached)
+    ));
+    assert!(is_held(&a.hold(
+        &k_max,
+        &req("max-at-cap"),
+        &model_hold("0.004000000000")
+    )));
+    assert_eq!(
+        a.spend(&owner).unwrap().account_spent,
+        usd("0.020000000000")
+    );
+    assert_eq!(spent_by(&a, "own", "mia"), usd("0.016000000000"));
+}
+
+#[test]
+fn a_ledger_without_a_correction_the_access_file_recorded_fails_closed_and_changes_nothing() {
+    let t = TestStore::new(
+        "a_ledger_without_a_correction_the_access_file_recorded_fails_closed_and_changes_nothing",
+    );
+    let accounts = accounts(&t);
+    let mut a = team(
+        &accounts,
+        "team-back",
+        "own",
+        &["mia"],
+        monthly("1.000000000000"),
+    );
+    let k = key(&mut a, "mia", Scope::All);
+    for r in ["ahead", "behind"] {
+        a.hold(&k, &req(r), &model_hold(CENT)).unwrap();
+        a.settle(&req(r), &evt(&format!("{r}-done")), &FINAL_USAGE)
+            .unwrap();
+    }
+    let restore_point = std::fs::read(t.file("team-back")).unwrap();
+    a.correct(
+        &req("behind"),
+        &evt("behind-fix"),
+        &refund("0.004000000000"),
+    )
+    .unwrap();
+    drop(a);
+    let current = std::fs::read(t.file("team-back")).unwrap();
+
+    for other in [None, Some("0.005000000000")] {
+        std::fs::write(t.file("team-back"), &restore_point).unwrap();
+        let mut ledger = t.open("team-back");
+        ledger
+            .correct(&req("ahead"), &evt("ahead-fix"), &refund("0.001000000000"))
+            .unwrap();
+        if let Some(amount) = other {
+            ledger
+                .correct(&req("behind"), &evt("behind-other"), &refund(amount))
+                .unwrap();
+        }
+        drop(ledger);
+        let before = files(&t, "team-back");
+        for _retry in 0..2 {
+            unreconciled(id(accounts.open(&acct("team-back"))));
+            assert_eq!(files(&t, "team-back"), before, "{other:?}");
+        }
+    }
+    std::fs::write(t.file("team-back"), &current).unwrap();
+    let a = accounts.open(&acct("team-back")).unwrap();
+    assert_eq!(spent_by(&a, "own", "mia"), usd("0.016000000000"));
 }
