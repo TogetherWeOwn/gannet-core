@@ -53,7 +53,7 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
-| 1.1.1 | `gannet-contract-1.1.1.tgz` | `4eca0a7c7e3b31f2ec62bce68d5ad36057f2f37ea83b2915014cb74b3ac1f65d` | `sha512-bqwICGuFS5D3KnKgPEbNgFNNzrMIdCYcmj8kPS+0cDdPnDpoMnl8U6iy1OYUpj7zX7gH4wUYFymVMuHbiHt93g==` |
+| 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
 1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
@@ -75,12 +75,12 @@ production build.
 
 ```
 gh run download <run-id> -R TogetherWeOwn/gannet-core -n gannet-contract-1.1.1 -D vendor
-echo "4eca0a7c7e3b31f2ec62bce68d5ad36057f2f37ea83b2915014cb74b3ac1f65d  vendor/gannet-contract-1.1.1.tgz" | sha256sum -c
+echo "9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08  vendor/gannet-contract-1.1.1.tgz" | sha256sum -c
 npm install ./vendor/gannet-contract-1.1.1.tgz
 ```
 
 Commit the tarball, `package.json` (`"@gannet/contract": "file:vendor/gannet-contract-1.1.1.tgz"`)
-and `package-lock.json`. The lock records `"integrity": "sha512-bqwICGuFS5D3KnKgPEbNgFNNzrMIdCYcmj8kPS+0cDdPnDpoMnl8U6iy1OYUpj7zX7gH4wUYFymVMuHbiHt93g=="`, so `npm ci` refuses
+and `package-lock.json`. The lock records `"integrity": "sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g=="`, so `npm ci` refuses
 a tarball with any other bytes. `tests/node` here consumes the package the same way.
 
 ### Rebuild it from a commit

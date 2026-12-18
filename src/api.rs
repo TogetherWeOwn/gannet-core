@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::catalog::Catalog;
 use crate::plan::{Quote, Seats, TierId};
-use crate::receipt::{Receipt, RequestKey};
+use crate::receipt::{ErrorCode, Receipt, RequestKey};
 
 pub const VERSION: &str = "1.1.1";
 
@@ -18,8 +18,7 @@ pub struct Receipts(pub Vec<Receipt>);
 /// appear without a contract change, so treat an unknown one like a generic failure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorBody {
-    #[schemars(pattern(r"^[a-z][a-z0-9_]{0,63}$"))]
-    pub code: String,
+    pub code: ErrorCode,
     pub message: String,
 }
 

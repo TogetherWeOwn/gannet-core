@@ -74,6 +74,12 @@ branded_id!(AccountId, "^[a-z0-9_-]{1,64}$", |s| {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 });
 branded_id!(RequestKey, "^[!-~]{1,128}$", printable_key);
+branded_id!(ErrorCode, "^[a-z][a-z0-9_]{0,63}$", |s| {
+    s.len() <= 64
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+});
 branded_id!(EventKey, "^[!-~]{1,128}$", printable_key);
 
 impl From<&RequestKey> for EventKey {

@@ -5,8 +5,7 @@
   "type": "object",
   "properties": {
     "code": {
-      "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      "$ref": "#/$defs/ErrorCode"
     },
     "message": {
       "type": "string"
@@ -15,5 +14,11 @@
   "required": [
     "code",
     "message"
-  ]
+  ],
+  "$defs": {
+    "ErrorCode": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    }
+  }
 }

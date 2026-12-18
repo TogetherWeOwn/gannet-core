@@ -195,9 +195,10 @@ export type DenyReason = "insufficient_funds";
  * appear without a contract change, so treat an unknown one like a generic failure.
  */
 export type ErrorBody = {
-  readonly code: string;
+  readonly code: ErrorCode;
   readonly message: string;
 };
+export type ErrorCode = string;
 export type EventKey = string;
 /**
  * A multiplier with exactly two decimals. A string, never a JSON number.

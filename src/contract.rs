@@ -14,7 +14,8 @@ use crate::ledger::{Correction, Credit, Hold, Ledger, LedgerError, Source, Store
 use crate::money::Amount;
 use crate::plan::{InvalidSeats, Quote, Seats, TierId, quote};
 use crate::receipt::{
-    AccountId, CorrectionReason, EventKey, PendingReason, Receipt, ReleaseReason, RequestKey,
+    AccountId, CorrectionReason, ErrorCode, EventKey, PendingReason, Receipt, ReleaseReason,
+    RequestKey,
 };
 
 pub const FIXTURE_CLOCK_MS: i64 = 1_797_573_600_000;
@@ -151,7 +152,7 @@ fn contract(openapi: &Value) -> BTreeMap<String, Vec<u8>> {
         ("invalid-seats", "invalid_seats", InvalidSeats.to_string()),
     ] {
         let body = ErrorBody {
-            code: code.into(),
+            code: ErrorCode::parse(code).expect("snake_case code"),
             message,
         };
         add(

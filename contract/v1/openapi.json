@@ -202,8 +202,7 @@
         "description": "The body of every non-2xx response. `code` is a stable snake_case name; new codes can\nappear without a contract change, so treat an unknown one like a generic failure.",
         "properties": {
           "code": {
-            "pattern": "^[a-z][a-z0-9_]{0,63}$",
-            "type": "string"
+            "$ref": "#/components/schemas/ErrorCode"
           },
           "message": {
             "type": "string"
@@ -214,6 +213,10 @@
           "message"
         ],
         "type": "object"
+      },
+      "ErrorCode": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$",
+        "type": "string"
       },
       "EventKey": {
         "pattern": "^[!-~]{1,128}$",
