@@ -36,12 +36,12 @@ function status(response, expected = 200) {
 }
 
 async function client(t, name) {
-  const account = t.acct(name);
+  const account = t.acct('m7_' + name);
   const by = 'owner';
   const token = await provision(t.base(), account, { owner: by, kind: 'team' });
   const call = (path, body = {}, options) => system(t.base(), path, account, body, options);
-  const owner = (action, clock_ms = start, who = by) =>
-    call('billing/owner', { by: who, action, clock_ms }, { key: BILLING_OWNER_KEY });
+  const owner = (action, clock_ms = start, who = by, generation = '0') =>
+    call('billing/owner', { by: who, generation, action, clock_ms }, { key: BILLING_OWNER_KEY });
   const envelope = (delivery, event, clock_ms) =>
     ({ account, currency: 'USD', price_version: '2026-12-18', clock_ms, event, delivery });
   const post = (delivery, event, now = start, opts) => call('billing/event', envelope(delivery, event, now), opts);
@@ -258,6 +258,46 @@ async function sharedBalance(t) {
   t.check('T2 one prepaid balance, replayed runtime, $0.80 left', true);
 }
 
+async function prorations(t) {
+  // Two earlier cases still have a paid seat each. Leave room for five pooled
+  // members, two reserved seats and one independent upgrade.
+  status(await system(t.base(), 'capacity/inventory', 'billing', { seats: 10 }));
+  for (const name of ['pool', 'reserved', 'time_bound']) {
+    const c = await client(t, name);
+    for (const { packet, expected } of tape(name)) {
+      const b = packet.body;
+      let at = start;
+      let initial = {};
+      if (b.op === 'subscription') {
+        for (let n = 1; n < b.members; n++) {
+          status(await c.call('members/add', { by: 'owner', user: 'member' + n, role: 'member' }));
+        }
+        await c.begin(b.business, { ...subscribe(b.target), seats: b.reserved });
+      } else if (b.op === 'renew') {
+        const view = await c.begin('unused', { kind: 'remove_seats', seats: 1 }, half);
+        assert.deepEqual([view.seats, view.monthly, view.invoice_credit, view.liability],
+          [1, usd(15750), usd(5000), usd(20750)]);
+        at = end;
+        status(await c.post('renew', { op: 'boundary', key: b.business, end_ms: end }, at));
+      } else {
+        assert.equal(b.op, 'upgrade');
+        await c.begin('opening', subscribe(20));
+        status(await c.post('opening', paid('opening', 2000, 88)));
+        await c.spend('usage', 200);
+        at = end - b.days * day;
+        await c.begin(b.business, { kind: 'upgrade', tier: 'usd100' }, at);
+        initial = { gross: expected.gross + 2000, fees: expected.fees + 88, net: expected.net + 1912 };
+      }
+      const event = paid(b.business, b.amount, b.fee);
+      status(await c.post(packet.delivery, event, at));
+      status(await c.post('retry-' + packet.delivery, event, at));
+      const view = await compare(c, { ...expected, ...initial }, true);
+      assert.equal(view.invoice_credit, zero);
+    }
+    t.check(name + ' matches prorated invoice, credit and membership', true);
+  }
+}
+
 async function lastSeat(t) {
   const inventory = seats => system(t.base(), 'capacity/inventory', 'billing', { seats });
   assert.equal(status(await inventory(1)).reserved, 0);
@@ -283,6 +323,11 @@ async function lastSeat(t) {
   t.check('two accounts, one seat, concurrent deliveries, exactly one posting', true);
   status(await winner.owner({ op: 'cancel', key: 'cancel' }));
   status(await winner.post('end', { op: 'boundary', key: 'next', end_ms: end }, end));
+  status(await winner.call('recover', { user: 'owner' }));
+  status(await winner.owner(action), 401);
+  status(await winner.owner({ op: 'view' }), 401);
+  assert.equal(status(await winner.owner({ op: 'view' }, end, 'owner', '1')).monthly, zero);
+  t.check('account recovery invalidates the signed owner grant even on replay', true);
   assert.equal(status(await inventory(2)).reserved, 0);
   // A failure returns a unit. Even a signed late success cannot reclaim it.
   await loser.begin('vacated', subscribe(20));
@@ -355,5 +400,6 @@ export async function billing(t) {
   await reloads(t);
   await upgrades(t);
   await sharedBalance(t);
+  await prorations(t);
   await rollback(t);
 }

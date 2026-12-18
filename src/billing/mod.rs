@@ -93,6 +93,8 @@ fn check_key(key: &str) -> Result<(), Error> {
 #[serde(deny_unknown_fields)]
 pub struct Owner {
     pub by: UserId,
+    /// Opaque membership generation from the server-side session grant.
+    pub generation: String,
     pub action: Action,
     pub clock_ms: Option<i64>,
     pub expected_revision: Option<u64>,

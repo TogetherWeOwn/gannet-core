@@ -50,6 +50,7 @@ impl Account {
             Owner {
                 action,
                 by: UserId::parse("owner").unwrap(),
+                generation: "0".into(),
                 expected_revision: None,
                 clock_ms: None,
             },

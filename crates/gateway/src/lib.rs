@@ -326,6 +326,7 @@ async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response
         // The Web server cannot sign payments, issue keys, or resize inventory.
         signing_key(&env, "BILLING_OWNER_KEY")
             .filter(|owner| signing_key(&env, "SYSTEM_KEY").is_some_and(|system| system != *owner))
+            .filter(|owner| signing_key(&env, "WEB_KEY").is_none_or(|web| web != *owner))
     } else {
         signing_key(&env, "SYSTEM_KEY")
     };

@@ -318,6 +318,14 @@ pub fn create(
     Ok(())
 }
 
+/// Check the same grant the server accepted, including on checkout replay.
+pub fn billing_owner(sql: &SqlStorage, by: &UserId, generation: &str) -> Result<(), Fail> {
+    if owner(sql, by)?.generation.to_string() != generation {
+        return Err(AccessError::Unauthenticated.into());
+    }
+    Ok(())
+}
+
 /// Owner only. On an active member it changes the role.
 pub fn add_member(
     sql: &SqlStorage,
@@ -821,7 +829,7 @@ fn member(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
     Ok(active_member(sql, target)?.ok_or(AccessError::NotFound)?)
 }
 
-pub(crate) fn owner(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
+fn owner(sql: &SqlStorage, target: &UserId) -> Result<Member, Fail> {
     let found = member(sql, target)?;
     match found.role {
         Role::Owner => Ok(found),

@@ -728,7 +728,7 @@ impl Account {
                 let at = billing::clock(now, self.controlled_clock(), command.clock_ms)?;
                 let preflight = op == "billing/preflight";
                 let view = self.tx(move || {
-                    access::owner(&sql, &command.by)?;
+                    access::billing_owner(&sql, &command.by, &command.generation)?;
                     let reference = command.action.key().map(|key| format!("owner {key}"));
                     billing::apply(&sql, &ledger, id, at, preflight, reference, |book, ctx| {
                         book.owner(ctx, command)
