@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use gannet_core::contract::{generate, read_tree};
+use gannet_core::int::MAX_SAFE;
 use gannet_core::receipt::Receipt;
 use serde_json::Value;
 
@@ -109,4 +110,72 @@ fn schema_rejects_amounts_as_numbers() {
     assert!(!receipts.is_valid(&held));
     held["held"]["total"] = serde_json::json!("0.010000000000");
     assert!(receipts.is_valid(&held));
+}
+
+#[test]
+fn every_wire_integer_fits_a_javascript_number() {
+    fn walk(schema: &Value, at: &str, unbounded: &mut Vec<String>) {
+        match schema {
+            Value::Object(fields) => {
+                let integer = match &fields.get("type") {
+                    Some(Value::String(t)) => t == "integer",
+                    Some(Value::Array(ts)) => ts.iter().any(|t| t == "integer"),
+                    _ => false,
+                };
+                let within = |key: &str| {
+                    fields
+                        .get(key)
+                        .and_then(Value::as_i64)
+                        .is_some_and(|n| n.unsigned_abs() <= MAX_SAFE)
+                };
+                if integer && !(within("minimum") && within("maximum")) {
+                    unbounded.push(at.to_owned());
+                }
+                for (key, child) in fields {
+                    walk(child, &format!("{at}/{key}"), unbounded);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    walk(child, &format!("{at}/{i}"), unbounded);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut unbounded = Vec::new();
+    for (name, bytes) in committed()
+        .iter()
+        .filter(|(p, _)| p.ends_with(".schema.json"))
+    {
+        walk(&json(bytes), name, &mut unbounded);
+    }
+    assert!(
+        unbounded.is_empty(),
+        "integers without both bounds inside -(2^53 - 1)..=2^53 - 1: {unbounded:?}"
+    );
+}
+
+#[test]
+fn schema_rejects_integers_javascript_cannot_read() {
+    let receipts = validator("receipt.schema.json");
+    let held = json(&committed()["fixtures/held.json"]);
+    let settled = json(&committed()["fixtures/settled.json"]);
+    let set = |mut receipt: Value, pointer: &str, n: Value| {
+        *receipt.pointer_mut(pointer).unwrap() = n;
+        receipt
+    };
+    for (receipt, pointer) in [
+        (&held, "/sequence"),
+        (&held, "/recorded_at_ms"),
+        (&settled, "/lines/0/quantity"),
+    ] {
+        assert!(receipts.is_valid(&set(receipt.clone(), pointer, MAX_SAFE.into())));
+        assert!(!receipts.is_valid(&set(receipt.clone(), pointer, (MAX_SAFE + 2).into())));
+    }
+    assert!(!receipts.is_valid(&set(
+        held.clone(),
+        "/recorded_at_ms",
+        (-(MAX_SAFE as i64) - 2).into()
+    )));
 }

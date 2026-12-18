@@ -9,6 +9,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::catalog::{Catalog, Item, PriceError, Usage};
+use crate::int::{SafeInt, SafeUint, UnsafeInteger};
 use crate::money::{Amount, Overflow};
 use crate::receipt::{
     AccountId, Balance, CorrectionReason, Corrects, DenyReason, EventKey, PendingReason, Receipt,
@@ -58,6 +59,8 @@ pub enum LedgerError {
     InvalidRequest,
     #[error("amount overflow")]
     Overflow,
+    #[error("a receipt integer would exceed what JavaScript reads exactly")]
+    UnsafeInteger,
     #[error("ledger invariant broken")]
     Invariant,
     #[error(transparent)]
@@ -70,11 +73,18 @@ impl From<Overflow> for LedgerError {
     }
 }
 
+impl From<UnsafeInteger> for LedgerError {
+    fn from(_: UnsafeInteger) -> LedgerError {
+        LedgerError::UnsafeInteger
+    }
+}
+
 impl From<PriceError> for LedgerError {
     fn from(e: PriceError) -> LedgerError {
         match e {
             PriceError::UnknownItem => LedgerError::UnknownItem,
             PriceError::UsageMismatch => LedgerError::UsageMismatch,
+            PriceError::UnsafeInteger(_) => LedgerError::UnsafeInteger,
             PriceError::Overflow(_) => LedgerError::Overflow,
         }
     }
@@ -581,8 +591,8 @@ fn record(
         account: issuer.account.clone(),
         request: head.request,
         event: head.event,
-        sequence: seq as u64,
-        recorded_at_ms,
+        sequence: SafeUint::try_from(seq)?,
+        recorded_at_ms: SafeInt::new(recorded_at_ms)?,
         price_version: head.price_version,
         item: head.item,
         status,

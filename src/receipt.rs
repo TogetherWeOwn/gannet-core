@@ -5,6 +5,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{Item, Line};
+use crate::int::{SafeInt, SafeUint};
 use crate::money::{Amount, Overflow};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -98,8 +99,8 @@ pub struct Receipt {
     pub account: AccountId,
     pub request: RequestKey,
     pub event: EventKey,
-    pub sequence: u64,
-    pub recorded_at_ms: i64,
+    pub sequence: SafeUint,
+    pub recorded_at_ms: SafeInt,
     pub price_version: String,
     pub item: Item,
     #[serde(flatten)]
@@ -166,7 +167,7 @@ pub enum CorrectionReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Corrects {
     pub event: EventKey,
-    pub sequence: u64,
+    pub sequence: SafeUint,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

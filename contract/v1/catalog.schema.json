@@ -148,12 +148,14 @@
       "properties": {
         "calls_per_minute": {
           "type": "integer",
-          "format": "uint32",
+          "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         },
         "computers": {
           "type": "integer",
-          "format": "uint32",
+          "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         },
         "monthly_credit": {
@@ -161,7 +163,8 @@
         },
         "saved_slots": {
           "type": "integer",
-          "format": "uint32",
+          "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         },
         "seat_price": {
@@ -169,12 +172,14 @@
         },
         "streams": {
           "type": "integer",
-          "format": "uint32",
+          "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         },
         "tokens_per_minute": {
           "type": "integer",
           "format": "uint64",
+          "maximum": 9007199254740991,
           "minimum": 0
         }
       },

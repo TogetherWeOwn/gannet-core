@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::int::{SafeUint, UnsafeInteger};
 use crate::money::{Amount, Overflow};
 
 pub const PRICE_VERSION: &str = "2026-12-18";
@@ -80,11 +81,11 @@ pub struct MachinePrice {
 pub struct Tier {
     pub seat_price: Amount,
     pub monthly_credit: Amount,
-    pub calls_per_minute: u32,
-    pub tokens_per_minute: u64,
-    pub streams: u32,
-    pub computers: u32,
-    pub saved_slots: u32,
+    pub calls_per_minute: SafeUint,
+    pub tokens_per_minute: SafeUint,
+    pub streams: SafeUint,
+    pub computers: SafeUint,
+    pub saved_slots: SafeUint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -134,7 +135,7 @@ impl Per {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Line {
     pub meter: Meter,
-    pub quantity: u64,
+    pub quantity: SafeUint,
     pub unit_price: Amount,
     pub per: Per,
     pub amount: Amount,
@@ -146,8 +147,9 @@ impl Line {
         quantity: u64,
         unit_price: Amount,
         per: Per,
-    ) -> Result<Line, Overflow> {
-        let pico = u128::from(quantity)
+    ) -> Result<Line, PriceError> {
+        let quantity = SafeUint::new(quantity)?;
+        let pico = u128::from(quantity.get())
             .checked_mul(u128::from(unit_price.pico()))
             .ok_or(Overflow)?
             / per.quantity();
@@ -168,6 +170,8 @@ pub enum PriceError {
     UnknownItem,
     #[error("usage does not match the item kind")]
     UsageMismatch,
+    #[error(transparent)]
+    UnsafeInteger(#[from] UnsafeInteger),
     #[error(transparent)]
     Overflow(#[from] Overflow),
 }
@@ -263,20 +267,21 @@ fn model(
 fn tier(
     seat: u64,
     credit: u64,
-    calls: u32,
+    calls: u64,
     tokens: u64,
-    streams: u32,
-    computers: u32,
-    slots: u32,
+    streams: u64,
+    computers: u64,
+    slots: u64,
 ) -> Tier {
+    let count = |n| SafeUint::new(n).expect("catalog counts fit a JavaScript number");
     Tier {
         seat_price: usd(seat * 1_000_000),
         monthly_credit: usd(credit * 1_000_000),
-        calls_per_minute: calls,
-        tokens_per_minute: tokens,
-        streams,
-        computers,
-        saved_slots: slots,
+        calls_per_minute: count(calls),
+        tokens_per_minute: count(tokens),
+        streams: count(streams),
+        computers: count(computers),
+        saved_slots: count(slots),
     }
 }
 

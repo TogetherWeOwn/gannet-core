@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use gannet_core::catalog::{Catalog, Item, MachineSize, PRICE_VERSION, Usage};
+use gannet_core::int::MAX_SAFE;
 use gannet_core::ledger::{Correction, Credit, Hold, Ledger, LedgerError, OpenError, Source};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
@@ -185,7 +186,7 @@ fn overflow_is_an_error_and_writes_nothing() {
 
     let huge = t
         .open("acct_a")
-        .settle(&req("req-1"), &evt("done-1"), &tokens(0, u64::MAX, 0));
+        .settle(&req("req-1"), &evt("done-1"), &tokens(0, MAX_SAFE, 0));
     assert!(matches!(huge, Err(LedgerError::Overflow)), "{huge:?}");
     assert_eq!(t.dump("acct_a"), before);
 
