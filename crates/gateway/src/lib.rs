@@ -489,9 +489,9 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
         let mut upstream = match outcome {
             None => {
                 controller.abort();
-                return uncertain(&gate, &request, epoch).await;
+                return uncertain(&gate, &request, epoch, "timeout").await;
             }
-            Some(Err(_)) => return uncertain(&gate, &request, epoch).await,
+            Some(Err(_)) => return uncertain(&gate, &request, epoch, "fetch_error").await,
             Some(Ok(resp)) => resp,
         };
         let status = upstream.status_code();
@@ -519,7 +519,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .is_some_and(|v| v["error"]["work_started"] == serde_json::Value::Bool(false));
         if !definitive {
-            return uncertain(&gate, &request, epoch).await;
+            return uncertain(&gate, &request, epoch, "upstream_status").await;
         }
         if let Err(e) = gate
             .call::<_, serde_json::Value>(
@@ -622,7 +622,12 @@ async fn spend_pot(
 }
 
 /// The supplier may have started work: keep the hold, never reroute.
-async fn uncertain(gate: &Gate, request: &RequestKey, epoch: i64) -> worker::Result<Response> {
+async fn uncertain(
+    gate: &Gate,
+    request: &RequestKey,
+    epoch: i64,
+    failure: &str,
+) -> worker::Result<Response> {
     let status: Result<RequestStatus, _> = gate
         .call(
             "abandon",
@@ -635,10 +640,16 @@ async fn uncertain(gate: &Gate, request: &RequestKey, epoch: i64) -> worker::Res
             },
         )
         .await;
-    match status {
-        Ok(s) => json(502, &serde_json::json!({ "type": "pending", "status": s })),
-        Err(e) => passthrough(e),
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => return passthrough(e),
+    };
+    let body = serde_json::json!({ "type": "pending", "status": status });
+    let mut response = json(502, &body)?;
+    if synthetic(&gate.env) {
+        response.headers_mut().set("x-synthetic-failure", failure)?;
     }
+    Ok(response)
 }
 
 /// The attempt as a supplier sees it. Every account's request keys meet in Gannet's one
@@ -700,6 +711,9 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             let Ok(mut resp) = Fetch::Url(url).send().await else {
                 continue;
             };
+            if resp.status_code() != 200 {
+                continue;
+            }
             let Ok(v) = resp
                 .text()
                 .await
@@ -722,7 +736,9 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
                         completed.push((a.attempt.clone(), usage));
                     }
                 }
-                Some("not_received" | "not_started") => no_work += 1,
+                // A missing record can race an in-flight dispatch. Only an explicit
+                // non-start allows this attempt's reservation to be released.
+                Some("not_started") => no_work += 1,
                 Some("stopped") => stopped += 1,
                 _ => {}
             }

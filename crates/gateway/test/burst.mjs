@@ -299,7 +299,7 @@ export async function t10_burst_pot_events(t) {
 export const brief = (c) => ({ request: c.request, status: c.status, band: c.band, reason: c.body?.reason ?? null, resource: c.body?.resource ?? null, receipt: c.receipt?.status ?? c.body?.receipt?.status ?? null });
 
 // Keep log output independent of response bodies, account identifiers and credentials.
-// Wallet deltas are signed picodollar strings. The last column is the reserved amount.
+// Wallet deltas are signed picodollar strings. The last column is the change in held funds.
 async function traceBurst(t, phase, c, allocations) {
   const { acct, request, model } = c;
   const s = await state(t, acct);
@@ -473,6 +473,12 @@ export async function t10_uncertain_burst(t) {
   const allocations = (await potState(t, pot)).allocations;
   t.check('both sibling bursts settled and all four dispatches consumed one slot',
     proof.json?.applied && first.extra && second.extra && allocations.filter((r) => r.request.startsWith('race-')).length === 4);
+  // Neither uncertain request is sent again. Read the stored holds after losing the writer.
+  await t.rt.restart();
+  const saved = persisted(t, [a, b]);
+  t.check('each reservation survived the restart exactly once', allocations.length === saved.length
+    && allocations.every((r) => saved.some((s) => s.account === r.account && s.request === r.request
+      && s.tokens === String(r.tokens) && s.at_ms === String(r.at_ms))));
 
   const held = '0.000022363000';
   const premium = '0.000002033000';
@@ -482,7 +488,7 @@ export async function t10_uncertain_burst(t) {
     const { acct, request } = c;
     const completed = c === finished;
     const id = `${acct}/${request}#1`;
-    const before = await traceBurst(t, 'pending', c, allocations);
+    const before = await traceBurst(t, 'pending', c, saved);
     const pending = c.body?.status;
     const disputed = before.receipts.at(-1)?.disputed;
     t.check('502 exposes the disputed amount, remedy and exactly one uncertain attempt',
@@ -498,13 +504,13 @@ export async function t10_uncertain_burst(t) {
       && pico(before.balance.wallet) + pico(premium) + paid === 10n ** 12n);
     if (!completed) {
       const unknown = await reconcile(acct);
-      const still = await traceBurst(t, 'no-record', c, allocations);
+      const still = await traceBurst(t, 'no-record', c, (await potState(t, pot)).allocations);
       t.check('absence of a supplier record cannot release a hold', unknown.length === 1
         && unknown[0].result?.state === 'pending' && unknown[0].result.applied === false
         && isDeepStrictEqual(still.balance, before.balance) && isDeepStrictEqual(still.rows, before.rows)
         && still.events.some((e) => e.ev === 'evidence' && e.state === 'not_received'));
       // Only the simulated supplier can confirm non-start, after the transport loss.
-      t.provider.attempts.set(id, { evidence: () => ({ state: 'not_started' }) });
+      t.provider.confirmNotStarted(id);
     }
     const resolved = await reconcile(acct);
     const again = await reconcile(acct);

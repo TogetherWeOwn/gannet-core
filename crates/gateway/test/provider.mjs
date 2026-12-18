@@ -28,6 +28,9 @@ export function startProvider(port) {
   };
 
   const server = http.createServer(async (req, res) => {
+    // Don't advertise a reusable socket and then race the next POST with idle close.
+    // Each concurrent dispatch gets its own connection, including evidence lookups.
+    res.setHeader('connection', 'close');
     const reused = sockets.has(req.socket);
     sockets.add(req.socket);
     const url = new URL(req.url, 'http://x');
@@ -35,7 +38,7 @@ export function startProvider(port) {
       const id = url.searchParams.get('attempt');
       const a = attempts.get(id);
       const evidence = a ? a.evidence() : { state: 'not_received' };
-      record({ ev: 'evidence', attempt: id, state: evidence.state });
+      record({ ev: 'evidence', attempt: id, state: evidence.state, reused });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ attempt: id, ...evidence }));
       return;
@@ -58,6 +61,8 @@ export function startProvider(port) {
       return;
     }
     record({ ev: 'start', route, attempt, model: input.model, reused });
+    // The evidence endpoint can be queried while the first byte is still delayed.
+    attempts.set(attempt, { evidence: () => ({ state: 'started' }) });
     const state = { produced: 0, closed: false, done: false };
     res.on('close', () => {
       if (!state.done && !state.closed && !state.ended) {
@@ -143,13 +148,18 @@ export function startProvider(port) {
     }
     if (!state.closed) res.end();
   });
-  server.keepAliveTimeout = 1;
   return new Promise((resolve) =>
     server.listen(port, '127.0.0.1', () =>
       resolve({
         port: server.address().port,
         log,
         attempts,
+        confirmNotStarted(id) {
+          if (attempts.has(id) || !log.some((e) => e.attempt === id && e.ev === 'drop_before_start')) {
+            throw new Error('no confirmed pre-start drop');
+          }
+          attempts.set(id, { evidence: () => ({ state: 'not_started' }) });
+        },
         close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }),
         since: (i) => log.slice(i),
       }),
