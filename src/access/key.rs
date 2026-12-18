@@ -72,7 +72,7 @@ impl ApiKey {
         &self.id
     }
 
-    pub(super) fn matches(&self, secret_sha256: &[u8]) -> bool {
+    pub fn matches(&self, secret_sha256: &[u8]) -> bool {
         let digest = Sha256::digest(self.secret);
         let diff = digest
             .iter()
@@ -120,7 +120,8 @@ pub struct IssuedKey {
     pub token: Token,
 }
 
-pub(super) fn issue(account: &AccountId, scope: Scope) -> (IssuedKey, [u8; 32]) {
+/// A new key and the SHA-256 of its secret, the only form that is stored.
+pub fn issue(account: &AccountId, scope: Scope) -> (IssuedKey, [u8; 32]) {
     let id = KeyId(hex(&random::<12>()));
     let secret = random::<32>();
     let key = ApiKey {

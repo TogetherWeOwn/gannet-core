@@ -1,9 +1,12 @@
 pub mod access;
 pub mod api;
 pub mod catalog;
+#[cfg(feature = "native")]
 pub mod client;
+#[cfg(feature = "native")]
 pub mod contract;
 pub mod int;
+#[cfg(feature = "native")]
 pub mod ledger;
 pub mod money;
 pub mod plan;

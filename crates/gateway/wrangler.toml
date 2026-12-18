@@ -1,0 +1,35 @@
+# Local Workers runtime only. Nothing here deploys: there is no account and no route.
+name = "gannet-gateway"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+[[durable_objects.bindings]]
+name = "ACCOUNT"
+class_name = "Account"
+
+[[durable_objects.bindings]]
+name = "CAPACITY"
+class_name = "Capacity"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Account"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Capacity"]
+
+[vars]
+GANNET_MODE = "synthetic"
+LEASE_MS = "3000"
+RENEW_MS = "1000"
+KEEPALIVE_MS = "1000"
+FIRST_BYTE_TIMEOUT_MS = "10000"
+SUPPLY_RETRY_MS = "30000"
+ROUTES = '''[
+  {"id": "syn-a", "model": "deepseek-v4.1-flash-1214", "url": "http://127.0.0.1:18788/syn-a", "terms": "synthetic-v1", "tools": "openai-v1"},
+  {"id": "syn-x", "model": "deepseek-v4.1-flash-1214", "url": "http://127.0.0.1:18788/syn-x", "terms": "synthetic-v1", "tools": "no-tools"},
+  {"id": "syn-b", "model": "deepseek-v4.1-flash-1214", "url": "http://127.0.0.1:18788/syn-b", "terms": "synthetic-v1", "tools": "openai-v1"},
+  {"id": "syn-qa", "model": "qwen3.8-27b", "url": "http://127.0.0.1:18788/syn-qa", "terms": "synthetic-v1", "tools": "openai-v1"},
+  {"id": "syn-qb", "model": "qwen3.8-27b", "url": "http://127.0.0.1:18788/syn-qb", "terms": "synthetic-v1", "tools": "openai-v1"}
+]'''

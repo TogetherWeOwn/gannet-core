@@ -1,18 +1,30 @@
+//! Member, key and spend policy. The rusqlite store (`Account`) needs the `native`
+//! feature; the types, key parsing and spend reduction also build for Workers.
+
+#[cfg(feature = "native")]
 mod account;
 mod key;
+pub mod policy;
 mod spend;
 
 use std::fmt;
 
+#[cfg(feature = "native")]
 use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "native")]
 pub use account::{Account, Accounts};
-pub use key::{ApiKey, IssuedKey, KeyId, Token};
+pub use key::{ApiKey, IssuedKey, KeyId, Token, issue};
+pub use policy::Refusal;
+pub use spend::{Exposure, Unreducible, exposure, period};
 
 use crate::catalog::Item;
+#[cfg(feature = "native")]
 use crate::ledger::{LedgerError, OpenError};
-use crate::money::{Amount, Overflow};
+use crate::money::Amount;
+#[cfg(feature = "native")]
+use crate::money::Overflow;
 use crate::receipt::AccountId;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -57,6 +69,7 @@ impl fmt::Display for UserId {
     }
 }
 
+#[cfg(feature = "native")]
 impl FromSql for UserId {
     fn column_result(value: ValueRef<'_>) -> FromSqlResult<UserId> {
         UserId::parse(value.as_str()?).map_err(FromSqlError::other)
@@ -94,6 +107,7 @@ macro_rules! text_enum {
             $($variant),+
         }
 
+        #[cfg(feature = "native")]
         impl ToSql for $name {
             fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
                 let text = match self {
@@ -103,6 +117,7 @@ macro_rules! text_enum {
             }
         }
 
+        #[cfg(feature = "native")]
         impl FromSql for $name {
             fn column_result(value: ValueRef<'_>) -> FromSqlResult<$name> {
                 match value.as_str()? {
@@ -128,6 +143,7 @@ text_enum! {
     pub enum Scope { All = "all", Models = "models", Machines = "machines" }
 }
 
+#[cfg(feature = "native")]
 text_enum! {
     enum SpendState { Reserved = "reserved", Open = "open", Closed = "closed" }
 }
@@ -178,16 +194,24 @@ pub enum AccessError {
     WrongAccount,
     #[error("the file was written by a newer schema")]
     SchemaTooNew,
+    #[cfg(feature = "native")]
+    #[error("the paired v2 writer cannot preserve these owner controls or confirmed ends")]
+    UnsafeDowngrade,
     /// The ledger lacks requests the access file recorded, or holds more than it accounts for: one file was
     /// restored without the other. Nothing was admitted or changed; restore both from one restore point.
     #[error("the ledger and the access file disagree")]
     Unreconciled,
     #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[cfg(feature = "native")]
+    #[error(transparent)]
     Ledger(#[from] LedgerError),
+    #[cfg(feature = "native")]
     #[error(transparent)]
     Storage(#[from] rusqlite::Error),
 }
 
+#[cfg(feature = "native")]
 impl From<OpenError> for AccessError {
     fn from(e: OpenError) -> AccessError {
         match e {
@@ -199,6 +223,7 @@ impl From<OpenError> for AccessError {
     }
 }
 
+#[cfg(feature = "native")]
 impl From<Overflow> for AccessError {
     fn from(e: Overflow) -> AccessError {
         AccessError::Ledger(e.into())
@@ -223,4 +248,9 @@ pub struct MemberSpend {
     pub active: bool,
     pub cap: Option<Amount>,
     pub spent: Amount,
+    /// Concurrent job limit; `None`: only plan limits apply.
+    pub jobs: Option<u32>,
+    /// Requests not yet settled, released or confirmed ended. Billing pending does not end a job.
+    pub running: u32,
+    pub may_burst: bool,
 }

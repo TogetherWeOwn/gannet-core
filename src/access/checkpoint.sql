@@ -1,0 +1,2 @@
+CREATE TABLE checkpoint(id INTEGER PRIMARY KEY CHECK(id=1), stamp BLOB NOT NULL) STRICT;
+INSERT INTO checkpoint VALUES(1,zeroblob(32));

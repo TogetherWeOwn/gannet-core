@@ -1,0 +1,6 @@
+/target
+/build
+/build-lossy
+/node_modules
+/.wrangler
+/.test-run

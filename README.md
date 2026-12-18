@@ -194,14 +194,19 @@ Keep each account’s ledger and access file on the same durable local filesyste
 The account writer requires SQLite DELETE journals and FULL synchronization or
 stronger. One transaction writes a fresh shared checkpoint with each access
 journal entry, including permission edits and spend reservations. Ledger-only
-operations leave the checkpoint alone. The writer compares both copies before
-reconciling receipts. A mismatch or a version 1 preview access file requires
-verified recovery. Never invent a checkpoint for an existing file.
+operations leave the checkpoint alone. Native access v3 adds job limits, burst
+grants and confirmed ends. Opening an existing paired v2 account verifies the
+account, checkpoints, member and spend layouts and receipts before upgrading.
+The format change and both checkpoint updates commit together. Preview v1 and
+the unpaired preview also labeled v2 require verified recovery. Never invent a
+checkpoint or relabel a file. The single-file Worker has its own upgrade path.
 
-Pause writers and save both closed files together. For rollback, the previous
-ledger release can read and write the unchanged version 1 financial records.
-Keep access offline and preserve the version 2 access file. Resume with the
-paired writer and reconcile outstanding work, including any intervening refunds.
-The old preview access writer cannot open version 2. A matching pair proves
-consistency only. Verify the backup and replay subsequent durable events,
-including membership changes, before reopening service after a restore.
+Pause writers and save both closed files together. To return to the paired v2
+writer, run `Accounts::downgrade` with v3 before starting v2. Any stored job
+limit, burst grant or confirmed end blocks this step, including on inactive
+members or closed requests. On refusal keep v3 or take access offline. With
+access offline, keep its file intact and use only the v1 ledger for financial
+operations. Resume with the matching writer to reconcile intervening refunds.
+Never serve with a preview writer. A matching pair proves consistency only.
+Verify the backup, replay later durable events including membership changes,
+and verify a single active writer before resuming service.

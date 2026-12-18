@@ -1,0 +1,256 @@
+// Starts, kills and restarts `wrangler dev --local`, and speaks to it on both paths:
+// "proxy" is wrangler's public dev port, "direct" is the entry socket of the workerd
+// process that runs the Worker and the Durable Object.
+import { spawn, execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { now } from './provider.mjs';
+
+export const ROOT = path.resolve(import.meta.dirname, '..');
+const WRANGLER = path.join(ROOT, 'node_modules/.bin/wrangler');
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/// This run's system signing key. Lives only in this process and the runtime's
+/// environment; `run.mjs` fails if it appears in anything written to --out.
+export const SYSTEM_KEY = crypto.randomBytes(32).toString('hex');
+
+export class Runtime {
+  constructor({ name, config, persist, port, vars, logDir }) {
+    Object.assign(this, { name, config, persist, port, vars, logDir, starts: 0 });
+  }
+
+  async start() {
+    this.starts += 1;
+    const log = fs.openSync(path.join(this.logDir, `${this.name}-wrangler-${this.starts}.log`), 'w');
+    const args = ['dev', '--local', '--config', this.config, '--ip', '127.0.0.1', '--port', String(this.port),
+      '--inspector-port', String(this.port + 1000), '--persist-to', this.persist, '--log-level', 'warn',
+      ...Object.entries(this.vars).flatMap(([k, v]) => ['--var', `${k}:${v}`])];
+    const t0 = now();
+    this.child = spawn(WRANGLER, args, {
+      cwd: ROOT, detached: true, stdio: ['ignore', log, log],
+      env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CLOUDFLARE_API_TOKEN: '', CLOUDFLARE_ACCOUNT_ID: '' },
+    });
+    while (now() - t0 < 20_000) {
+      const ok = await get(`http://127.0.0.1:${this.port}/healthz`).catch(() => null);
+      const direct = ok?.status === 200 ? await this.findDirect() : null;
+      if (direct !== null) {
+        this.mode = JSON.parse(ok.text).mode;
+        this.direct = direct;
+        this.ready_ms = now() - t0;
+        return this;
+      }
+      await sleep(100);
+    }
+    throw new Error(`${this.name}: wrangler dev did not become ready on both proxy and direct sockets`);
+  }
+
+  async findDirect() {
+    const pids = execFileSync('ps', ['-eo', 'pid=,pgid=']).toString().split('\n')
+      .map((l) => l.trim().split(/\s+/)).filter(([, g]) => g === String(this.child.pid)).map(([p]) => p);
+    const ports = new Set();
+    for (const line of execFileSync('ss', ['-ltnpH']).toString().split('\n')) {
+      const m = line.match(/127\.0\.0\.1:(\d+)\s/);
+      const owners = [...line.matchAll(/pid=(\d+)/g)].map((x) => x[1]);
+      if (m && owners.some((p) => pids.includes(p)) && Number(m[1]) !== this.port && Number(m[1]) !== this.port + 1000) ports.add(Number(m[1]));
+    }
+    for (const p of ports) {
+      const r = await get(`http://127.0.0.1:${p}/healthz`, 500).catch(() => null);
+      if (r?.status === 200 && r.text.includes('"ok":true')) return p;
+    }
+    return null;
+  }
+
+  /// SIGKILL of the whole process group: both workerd processes and wrangler.
+  kill() {
+    try { process.kill(-this.child.pid, 'SIGKILL'); } catch {}
+    this.killed_at = now();
+  }
+
+  async restart() {
+    this.kill();
+    await sleep(300);
+    return this.start();
+  }
+
+  base(route) {
+    return `http://127.0.0.1:${route === 'proxy' ? this.port : this.direct}`;
+  }
+
+  /// The account's SQLite file as wrangler persisted it, opened read-only outside the
+  /// runtime with BigInt reads: an independent view of what was stored.
+  sqliteFiles() {
+    const dir = path.join(this.persist, 'v3', 'do');
+    if (!fs.existsSync(dir)) return [];
+    return fs.readdirSync(dir, { recursive: true }).filter((f) => f.endsWith('.sqlite')).map((f) => path.join(dir, f));
+  }
+
+  persisted(sql, ...params) {
+    const rows = [];
+    for (const f of this.sqliteFiles()) {
+      const db = new DatabaseSync(f, { readOnly: true, readBigInts: true });
+      try {
+        rows.push(...db.prepare(sql).all(...params));
+      } catch (e) {
+        if (!String(e).includes('no such table')) throw e;
+      } finally {
+        db.close();
+      }
+    }
+    return rows;
+  }
+}
+
+export function get(url, timeout = 2000) {
+  return request('GET', url, {}, null, timeout);
+}
+
+export function request(method, url, headers, body, timeout = 30000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers, timeout, agent: false }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => (text += c));
+      res.on('end', () => resolve({ status: res.statusCode, text, headers: res.headers }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
+const withJson = (r) => {
+  let json = null;
+  try { json = JSON.parse(r.text); } catch {}
+  return { ...r, json };
+};
+const text = (body) => (body == null ? null : typeof body === 'string' ? body : JSON.stringify(body));
+const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
+
+/// A signed `/system/<op>` call. `opts` can forge any part: key, time, nonce, signature.
+export async function system(base, op, account, body = {}, opts = {}) {
+  const payload = text(body) ?? '';
+  const at = String(opts.at ?? Date.now());
+  const nonce = opts.nonce ?? crypto.randomBytes(16).toString('hex');
+  const pathname = `/system/${op}`;
+  const message = ['gannet-system-v1', 'POST', pathname, opts.signedAccount ?? account, at, nonce, sha256(opts.signedBody ?? payload)].join('\n');
+  const signature = opts.signature ?? crypto.createHmac('sha256', opts.key ?? SYSTEM_KEY).update(message).digest('hex');
+  const headers = { 'content-type': 'application/json', 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature };
+  return withJson(await request('POST', base + pathname, headers, payload));
+}
+
+/// A `/v1` call with an API key, or with no `Authorization` header when `token` is null.
+export async function user(base, pathname, token, body, method = 'POST', extra = {}) {
+  const headers = { 'content-type': 'application/json', ...extra };
+  if (token != null) headers.authorization = `Bearer ${token}`;
+  return withJson(await request(method, base + pathname, headers, text(body)));
+}
+
+/// Each account's default key: the owner's, scope `all`. Tokens stay in memory only.
+const owners = new Map();
+
+/// Creates `account` through the system path with one owner and returns the owner's key.
+export async function provision(base, account, { kind = 'personal', owner = `o-${account}`.slice(0, 64), name = `Synthetic ${account}`, scope = 'all' } = {}) {
+  const created = await system(base, 'create', account, { kind, owner, name });
+  if (created.status !== 200) throw new Error(`create ${account}: ${created.status} ${created.text}`);
+  const issued = await system(base, 'keys/issue', account, { by: owner, scope });
+  if (issued.status !== 200) throw new Error(`issue ${account}: ${issued.status} ${issued.text}`);
+  owners.set(account, issued.json.token);
+  return issued.json.token;
+}
+
+export async function ownerToken(base, account) {
+  if (!owners.has(account)) await provision(base, account);
+  return owners.get(account);
+}
+
+/// The cases' door: `/system/*` signed, anything else with the account owner's key.
+/// An account is provisioned on first use.
+export async function call(base, pathname, account, body, method = 'POST') {
+  const token = await ownerToken(base, account);
+  if (pathname.startsWith('/system/')) return system(base, pathname.slice('/system/'.length), account, body ?? {});
+  return user(base, pathname, token, body, method);
+}
+
+/// One streamed chat request. Records each NDJSON line with its receive time. Can drop
+/// the socket after N chunks, cancel after N chunks, or read slowly. `opts.token`
+/// replaces the owner's key; `null` sends none.
+export async function chat(base, account, body, opts = {}) {
+  const token = opts.token !== undefined ? opts.token : await ownerToken(base, account);
+  const headers = { 'content-type': 'application/json', ...opts.headers };
+  if (token != null) headers.authorization = `Bearer ${token}`;
+  if (opts.scenario) headers['x-synthetic-scenario'] = JSON.stringify(opts.scenario);
+  if (opts.fault) headers['x-gannet-fault'] = opts.fault;
+  if (opts.clock != null) headers['x-gannet-clock-ms'] = String(opts.clock);
+  return new Promise((resolve, reject) => {
+    const out = { lines: [], chunks: 0, bytes: 0, sent_ts: now() };
+    const req = http.request(base + '/v1/chat', { method: 'POST', headers, agent: false }, (res) => {
+      out.status = res.statusCode;
+      out.headers = res.headers;
+      let buf = '';
+      const onLine = (raw) => {
+        const recv_ts = now();
+        let obj;
+        try { obj = JSON.parse(raw); } catch { obj = { unparsed: raw.slice(0, 200) }; }
+        if (obj.data && typeof obj.data === 'string' && obj.data.length > 64) obj.data = `<${obj.data.length} bytes>`;
+        out.lines.push({ recv_ts, ...obj });
+        if (obj.type === 'chunk') out.chunks += 1;
+        opts.onLine?.(obj, out);
+        if (opts.dropAfter != null && obj.type === 'chunk' && out.chunks === opts.dropAfter) {
+          out.dropped_ts = now();
+          res.destroy();
+          req.destroy();
+          resolve(out);
+        }
+      };
+      if (opts.readRate) {
+        res.pause();
+        const tick = 20;
+        const perTick = (opts.readRate * tick) / 1000;
+        const timer = setInterval(() => {
+          let budget = perTick;
+          while (budget > 0) {
+            const c = res.read();
+            if (!c) break;
+            if (c.length > budget) {
+              res.unshift(c.subarray(budget));
+              handle(c.subarray(0, budget));
+              budget = 0;
+            } else {
+              handle(c);
+              budget -= c.length;
+            }
+          }
+        }, tick);
+        res.on('end', () => clearInterval(timer));
+        res.on('close', () => clearInterval(timer));
+      } else {
+        res.on('data', (c) => handle(c));
+      }
+      function handle(c) {
+        out.bytes += c.length;
+        buf += c.toString('utf8');
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, i);
+          buf = buf.slice(i + 1);
+          if (raw) onLine(raw);
+        }
+      }
+      res.on('end', () => {
+        out.end_ts = now();
+        if (buf.trim()) onLine(buf);
+        if (String(res.headers['content-type']).includes('application/json')) out.body = out.lines[0];
+        resolve(out);
+      });
+      res.on('error', () => resolve(out));
+      res.on('close', () => resolve(out));
+    });
+    req.on('error', (e) => (out.dropped_ts ? resolve(out) : reject(e)));
+    req.end(JSON.stringify(body));
+  });
+}
