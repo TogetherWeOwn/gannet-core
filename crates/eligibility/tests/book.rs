@@ -1,0 +1,95 @@
+mod common;
+
+use std::collections::BTreeSet;
+
+use common::{
+    MODEL_A, MODEL_B, ai, codes, compute_pools, model, model_pool, pool, route, sale, world,
+};
+use gannet_eligibility::book::{SalesBook, Snapshot};
+use gannet_eligibility::evidence::{Basis, Evidence};
+use gannet_eligibility::supply::{ModelId, Pool, RouteCheck};
+use gannet_eligibility::tier::Tier;
+
+const SYN: Basis = Basis::Synthetic;
+
+fn noisy_world(reverse: bool) -> Snapshot {
+    let mut refuted = route("syn-route-b2", model(MODEL_A), SYN);
+    refuted
+        .evidence
+        .insert(RouteCheck::Region, Evidence::Refuted);
+    refuted.evidence.remove(&RouteCheck::Funding);
+    let mut costly = route("syn-route-b1", model(MODEL_A), SYN);
+    costly.cost_bp = Some(7_000);
+    let mut pools: Vec<Pool> = vec![
+        model_pool("syn-pool-a", "syn-up-a", ai(100, 10_000_000, 50), SYN),
+        pool(
+            "syn-pool-b",
+            "syn-up-b",
+            ai(100, 10_000_000, 50),
+            vec![costly, refuted],
+        ),
+        Pool {
+            upstream: None,
+            ..pool(
+                "syn-pool-x",
+                "syn-unused",
+                ai(100, 10_000_000, 0),
+                vec![route("syn-route-x", model(MODEL_B), SYN)],
+            )
+        },
+        pool(
+            "syn-pool-y",
+            "syn-up-y",
+            ai(100, 10_000_000, 50),
+            vec![route("syn-route-y", model(MODEL_B), SYN)],
+        ),
+    ];
+    pools.extend(compute_pools(SYN));
+    if reverse {
+        pools.reverse();
+        for p in &mut pools {
+            p.routes.reverse();
+        }
+    }
+    let mut snapshot = world(pools, SYN);
+    snapshot.catalog = if reverse {
+        [MODEL_B, MODEL_A]
+            .into_iter()
+            .map(|m| ModelId::parse(m).unwrap())
+            .collect()
+    } else {
+        [MODEL_A, MODEL_B]
+            .into_iter()
+            .map(|m| ModelId::parse(m).unwrap())
+            .collect()
+    };
+    snapshot
+}
+
+#[test]
+fn determinism_input_order_never_changes_the_decision_or_its_text() {
+    let forward = noisy_world(false);
+    let backward = noisy_world(true);
+    assert_eq!(forward.supply, backward.supply);
+
+    let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
+    let a = SalesBook::default().preview(&buyer, &forward, None);
+    let b = SalesBook::default().preview(&buyer, &backward, None);
+    assert_eq!(a, b);
+    assert_eq!(a.to_string(), b.to_string());
+    assert_eq!(
+        codes(&a),
+        BTreeSet::from([
+            "CAPACITY_SHORTFALL",
+            "POOL_CAPACITY_UNKNOWN",
+            "POOL_UPSTREAM_UNKNOWN",
+            "ROUTE_COST_ABOVE_SCREEN",
+            "ROUTE_EVIDENCE_MISSING",
+            "ROUTE_EVIDENCE_REFUTED",
+        ])
+    );
+    assert_eq!(
+        SalesBook::default().status(&forward),
+        SalesBook::default().status(&backward)
+    );
+}
