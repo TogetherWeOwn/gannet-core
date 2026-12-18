@@ -1,12 +1,27 @@
 use std::fmt;
 
-use crate::evidence::Gap;
-use crate::money::Overflow;
+use crate::book::ContractId;
+use crate::evidence::{Basis, Gap};
+use crate::launch::LaunchCheck;
+use crate::money::{Overflow, Usd};
 use crate::quantity::Resource;
 use crate::supply::{PoolId, RouteCheck, RouteId, Service, UpstreamId};
+use crate::tier::{Feature, Tier};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reason {
+    LaunchCheckMissing {
+        check: LaunchCheck,
+    },
+    LaunchCheckRefuted {
+        check: LaunchCheck,
+    },
+    FeatureEvidenceMissing {
+        feature: Feature,
+    },
+    FeatureEvidenceRefuted {
+        feature: Feature,
+    },
     RouteEvidenceMissing {
         route: RouteId,
         check: RouteCheck,
@@ -38,10 +53,67 @@ pub enum Reason {
         required: u64,
         available: u64,
     },
+    CatalogEmpty,
+    CashShortfall {
+        shortfall: Usd,
+    },
+    StressMarginInsufficient {
+        deficit: Usd,
+    },
+    ProjectionExcludesTier {
+        tier: Tier,
+    },
+    NotAnIncrease {
+        contract: ContractId,
+    },
     ArithmeticOverflow,
+    EvidenceNotLiveGrade {
+        weakest: Basis,
+    },
+    LiveAuthorityAbsent,
+    LiveAuthorityExcludesTier {
+        tier: Tier,
+    },
 }
 
 impl Reason {
+    pub const CODES: [&'static str; 20] = [
+        "LAUNCH_CHECK_MISSING",
+        "LAUNCH_CHECK_REFUTED",
+        "FEATURE_EVIDENCE_MISSING",
+        "FEATURE_EVIDENCE_REFUTED",
+        "ROUTE_EVIDENCE_MISSING",
+        "ROUTE_EVIDENCE_REFUTED",
+        "ROUTE_COST_UNKNOWN",
+        "ROUTE_COST_ABOVE_SCREEN",
+        "POOL_UPSTREAM_UNKNOWN",
+        "POOL_CAPACITY_UNKNOWN",
+        "CAPACITY_SHORTFALL",
+        "CATALOG_EMPTY",
+        "CASH_SHORTFALL",
+        "STRESS_MARGIN_INSUFFICIENT",
+        "PROJECTION_EXCLUDES_TIER",
+        "NOT_AN_INCREASE",
+        "ARITHMETIC_OVERFLOW",
+        "EVIDENCE_NOT_LIVE_GRADE",
+        "LIVE_AUTHORITY_ABSENT",
+        "LIVE_AUTHORITY_EXCLUDES_TIER",
+    ];
+
+    pub(crate) fn launch_gap(check: LaunchCheck, gap: Gap) -> Reason {
+        match gap {
+            Gap::Missing => Reason::LaunchCheckMissing { check },
+            Gap::Refuted => Reason::LaunchCheckRefuted { check },
+        }
+    }
+
+    pub(crate) fn feature_gap(feature: Feature, gap: Gap) -> Reason {
+        match gap {
+            Gap::Missing => Reason::FeatureEvidenceMissing { feature },
+            Gap::Refuted => Reason::FeatureEvidenceRefuted { feature },
+        }
+    }
+
     pub(crate) fn route_gap(route: RouteId, check: RouteCheck, gap: Gap) -> Reason {
         match gap {
             Gap::Missing => Reason::RouteEvidenceMissing { route, check },
@@ -49,18 +121,30 @@ impl Reason {
         }
     }
 
-    /// Stable machine-readable code.
+    /// Stable machine-readable code, one of `Reason::CODES`.
     pub fn code(&self) -> &'static str {
-        match self {
-            Reason::RouteEvidenceMissing { .. } => "ROUTE_EVIDENCE_MISSING",
-            Reason::RouteEvidenceRefuted { .. } => "ROUTE_EVIDENCE_REFUTED",
-            Reason::RouteCostUnknown { .. } => "ROUTE_COST_UNKNOWN",
-            Reason::RouteCostAboveScreen { .. } => "ROUTE_COST_ABOVE_SCREEN",
-            Reason::PoolUpstreamUnknown { .. } => "POOL_UPSTREAM_UNKNOWN",
-            Reason::PoolCapacityUnknown { .. } => "POOL_CAPACITY_UNKNOWN",
-            Reason::CapacityShortfall { .. } => "CAPACITY_SHORTFALL",
-            Reason::ArithmeticOverflow => "ARITHMETIC_OVERFLOW",
-        }
+        Reason::CODES[match self {
+            Reason::LaunchCheckMissing { .. } => 0,
+            Reason::LaunchCheckRefuted { .. } => 1,
+            Reason::FeatureEvidenceMissing { .. } => 2,
+            Reason::FeatureEvidenceRefuted { .. } => 3,
+            Reason::RouteEvidenceMissing { .. } => 4,
+            Reason::RouteEvidenceRefuted { .. } => 5,
+            Reason::RouteCostUnknown { .. } => 6,
+            Reason::RouteCostAboveScreen { .. } => 7,
+            Reason::PoolUpstreamUnknown { .. } => 8,
+            Reason::PoolCapacityUnknown { .. } => 9,
+            Reason::CapacityShortfall { .. } => 10,
+            Reason::CatalogEmpty => 11,
+            Reason::CashShortfall { .. } => 12,
+            Reason::StressMarginInsufficient { .. } => 13,
+            Reason::ProjectionExcludesTier { .. } => 14,
+            Reason::NotAnIncrease { .. } => 15,
+            Reason::ArithmeticOverflow => 16,
+            Reason::EvidenceNotLiveGrade { .. } => 17,
+            Reason::LiveAuthorityAbsent => 18,
+            Reason::LiveAuthorityExcludesTier { .. } => 19,
+        }]
     }
 }
 
@@ -74,6 +158,13 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code())?;
         match self {
+            Reason::LaunchCheckMissing { check } | Reason::LaunchCheckRefuted { check } => {
+                write!(f, " check={}", check.name())
+            }
+            Reason::FeatureEvidenceMissing { feature }
+            | Reason::FeatureEvidenceRefuted { feature } => {
+                write!(f, " feature={}", feature.name())
+            }
             Reason::RouteEvidenceMissing { route, check }
             | Reason::RouteEvidenceRefuted { route, check } => {
                 write!(f, " route={route} check={}", check.name())
@@ -100,7 +191,17 @@ impl fmt::Display for Reason {
                     resource.name()
                 )
             }
-            Reason::ArithmeticOverflow => Ok(()),
+            Reason::CashShortfall { shortfall } => write!(f, " shortfall={shortfall}"),
+            Reason::StressMarginInsufficient { deficit } => write!(f, " deficit={deficit}"),
+            Reason::ProjectionExcludesTier { tier }
+            | Reason::LiveAuthorityExcludesTier { tier } => {
+                write!(f, " tier={tier}")
+            }
+            Reason::NotAnIncrease { contract } => write!(f, " contract={contract}"),
+            Reason::EvidenceNotLiveGrade { weakest } => write!(f, " weakest={}", weakest.name()),
+            Reason::CatalogEmpty | Reason::ArithmeticOverflow | Reason::LiveAuthorityAbsent => {
+                Ok(())
+            }
         }
     }
 }

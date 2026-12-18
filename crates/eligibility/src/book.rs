@@ -1,0 +1,298 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::cash::{self, CashPosition};
+use crate::evidence::{self, Basis, Evidence, Gap};
+use crate::launch::LaunchCheck;
+use crate::money::{Overflow, Usd};
+use crate::projection::Projection;
+use crate::quantity::Quantities;
+use crate::reason::Reason;
+use crate::supply::{ModelId, Service, Supply};
+use crate::tier::{Contract, Feature, Seats, Tier};
+
+id!(ContractId);
+
+/// A new contract, or an increase to an existing one under the same id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sale {
+    pub contract: ContractId,
+    pub tier: Tier,
+    pub seats: Seats,
+}
+
+/// Everything a decision may consult. Absent evidence is missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub catalog: BTreeSet<ModelId>,
+    pub supply: Supply,
+    pub launch: BTreeMap<LaunchCheck, Evidence>,
+    pub features: BTreeMap<Feature, Evidence>,
+    pub cash: CashPosition,
+    pub projection: Projection,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAuthority {
+    pub decision: String,
+    pub tiers: BTreeSet<Tier>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Held {
+        reasons: Vec<Reason>,
+    },
+    /// Every rule passes on the evidence given, but the sale is not permitted.
+    Qualified {
+        weakest: Basis,
+        withheld: Vec<Reason>,
+    },
+    Authorized,
+}
+
+impl fmt::Display for Decision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (word, reasons) = match self {
+            Decision::Held { reasons } => ("HELD", reasons.as_slice()),
+            Decision::Qualified { withheld, .. } => ("QUALIFIED", withheld.as_slice()),
+            Decision::Authorized => ("AUTHORIZED", [].as_slice()),
+        };
+        f.write_str(word)?;
+        for reason in reasons {
+            write!(f, "\n{reason}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupplyStatus {
+    pub pause: Vec<Reason>,
+    pub burst_headroom: BTreeMap<Service, Quantities>,
+}
+
+/// Accepted contracts. Nothing reduces or removes one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SalesBook {
+    contracts: BTreeMap<ContractId, Contract>,
+}
+
+impl SalesBook {
+    pub fn new(existing: BTreeMap<ContractId, Contract>) -> SalesBook {
+        SalesBook {
+            contracts: existing,
+        }
+    }
+
+    pub fn contracts(&self) -> &BTreeMap<ContractId, Contract> {
+        &self.contracts
+    }
+
+    pub fn demand(&self) -> Result<Quantities, Overflow> {
+        demand(self.contracts.values())
+    }
+
+    /// Evaluates every gate without short circuit. Pure.
+    pub fn preview(
+        &self,
+        sale: &Sale,
+        snapshot: &Snapshot,
+        authority: Option<&LiveAuthority>,
+    ) -> Decision {
+        let contract = Contract {
+            tier: sale.tier,
+            seats: sale.seats,
+        };
+        let replaced = self.contracts.get(&sale.contract);
+        let mut gate = Gate::default();
+
+        if let Some(old) = replaced
+            && !is_increase(old, &contract)
+        {
+            gate.reasons.push(Reason::NotAnIncrease {
+                contract: sale.contract.clone(),
+            });
+        }
+        for &check in LaunchCheck::required(sale.tier.phase()) {
+            gate.evidence(snapshot.launch.get(&check), |gap| {
+                Reason::launch_gap(check, gap)
+            });
+        }
+        for feature in sale.tier.features() {
+            gate.evidence(snapshot.features.get(&feature), |gap| {
+                Reason::feature_gap(feature, gap)
+            });
+        }
+
+        let others = self
+            .contracts
+            .iter()
+            .filter(|(id, _)| **id != sale.contract)
+            .map(|(_, c)| c);
+        gate.supply(snapshot, demand(others.chain([&contract])));
+
+        gate.hold(
+            added_credit(&contract, replaced)
+                .and_then(|credit| cash::shortfall(&snapshot.cash, credit))
+                .map(|gap| gap.map(|shortfall| Reason::CashShortfall { shortfall })),
+        );
+        gate.consulted.push(snapshot.cash.basis);
+
+        if !snapshot.projection.includes(sale.tier) {
+            gate.reasons
+                .push(Reason::ProjectionExcludesTier { tier: sale.tier });
+        }
+        gate.hold(
+            snapshot
+                .projection
+                .margin()
+                .and_then(|margin| margin.deficit())
+                .map(|gap| gap.map(|deficit| Reason::StressMarginInsufficient { deficit })),
+        );
+        gate.consulted.push(snapshot.projection.basis);
+
+        gate.decide(sale.tier, authority)
+    }
+
+    /// Re-evaluates against the current book and records the contract only when authorized.
+    pub fn commit(
+        &mut self,
+        sale: &Sale,
+        snapshot: &Snapshot,
+        authority: Option<&LiveAuthority>,
+    ) -> Decision {
+        let decision = self.preview(sale, snapshot, authority);
+        if decision == Decision::Authorized {
+            let contract = Contract {
+                tier: sale.tier,
+                seats: sale.seats,
+            };
+            self.contracts.insert(sale.contract.clone(), contract);
+        }
+        decision
+    }
+
+    /// Assesses the existing book only. Any pause reason drops every burst headroom to zero.
+    pub fn status(&self, snapshot: &Snapshot) -> SupplyStatus {
+        let mut gate = Gate::default();
+        let headroom = gate.supply(snapshot, self.demand());
+        gate.reasons.sort();
+        gate.reasons.dedup();
+        let burst_headroom = if gate.reasons.is_empty() {
+            headroom
+        } else {
+            headroom
+                .into_keys()
+                .map(|service| (service, Quantities::ZERO))
+                .collect()
+        };
+        SupplyStatus {
+            pause: gate.reasons,
+            burst_headroom,
+        }
+    }
+}
+
+fn demand<'a>(contracts: impl IntoIterator<Item = &'a Contract>) -> Result<Quantities, Overflow> {
+    contracts
+        .into_iter()
+        .try_fold(Quantities::ZERO, |sum, contract| {
+            sum.checked_add(&contract.entitlement()?)
+        })
+}
+
+/// A higher tier with at least as many seats, or the same tier with more seats.
+fn is_increase(old: &Contract, new: &Contract) -> bool {
+    new.tier >= old.tier && new.seats >= old.seats && new != old
+}
+
+fn added_credit(contract: &Contract, replaced: Option<&Contract>) -> Result<Usd, Overflow> {
+    let credit = contract.credit()?;
+    match replaced {
+        None => Ok(credit),
+        Some(old) => Ok(credit.checked_sub(old.credit()?).unwrap_or(Usd::ZERO)),
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    reasons: Vec<Reason>,
+    consulted: Vec<Basis>,
+}
+
+impl Gate {
+    fn evidence(&mut self, evidence: Option<&Evidence>, on_gap: impl FnOnce(Gap) -> Reason) {
+        match evidence::verify(evidence) {
+            Ok(basis) => self.consulted.push(basis),
+            Err(gap) => self.reasons.push(on_gap(gap)),
+        }
+    }
+
+    fn hold(&mut self, outcome: Result<Option<Reason>, Overflow>) {
+        match outcome {
+            Ok(reason) => self.reasons.extend(reason),
+            Err(overflow) => self.reasons.push(overflow.into()),
+        }
+    }
+
+    /// Every offered model must carry the whole AI demand alone. Compute carries compute.
+    fn supply(
+        &mut self,
+        snapshot: &Snapshot,
+        demand: Result<Quantities, Overflow>,
+    ) -> BTreeMap<Service, Quantities> {
+        if snapshot.catalog.is_empty() {
+            self.reasons.push(Reason::CatalogEmpty);
+        }
+        let services = snapshot
+            .catalog
+            .iter()
+            .cloned()
+            .map(Service::Model)
+            .chain([Service::Compute]);
+        let mut headroom = BTreeMap::new();
+        for service in services {
+            let room = match demand.and_then(|d| snapshot.supply.assess(&service, &d)) {
+                Ok(assessment) => {
+                    self.reasons.extend(assessment.reasons);
+                    self.consulted.extend(assessment.consulted);
+                    assessment.burst_headroom
+                }
+                Err(overflow) => {
+                    self.reasons.push(overflow.into());
+                    Quantities::ZERO
+                }
+            };
+            headroom.insert(service, room);
+        }
+        headroom
+    }
+
+    fn decide(mut self, tier: Tier, authority: Option<&LiveAuthority>) -> Decision {
+        self.reasons.sort();
+        self.reasons.dedup();
+        if !self.reasons.is_empty() {
+            return Decision::Held {
+                reasons: self.reasons,
+            };
+        }
+        let weakest = self.consulted.into_iter().min().unwrap_or(Basis::Synthetic);
+        let mut withheld = Vec::new();
+        if !weakest.is_live_grade() {
+            withheld.push(Reason::EvidenceNotLiveGrade { weakest });
+        }
+        match authority.filter(|a| !a.decision.trim().is_empty()) {
+            None => withheld.push(Reason::LiveAuthorityAbsent),
+            Some(a) if !a.tiers.contains(&tier) => {
+                withheld.push(Reason::LiveAuthorityExcludesTier { tier })
+            }
+            Some(_) => {}
+        }
+        if withheld.is_empty() {
+            Decision::Authorized
+        } else {
+            Decision::Qualified { weakest, withheld }
+        }
+    }
+}

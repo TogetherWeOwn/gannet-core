@@ -1,6 +1,6 @@
 mod common;
 
-use common::{MODEL_A, ai, model, pool, route, upstream};
+use common::{MODEL_A, ai, model, model_pool, pool, route, upstream};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::quantity::{Quantities, Resource};
 use gannet_eligibility::reason::Reason;
@@ -30,19 +30,10 @@ fn reasons(pools: Vec<Pool>, demand: Quantities) -> Vec<Reason> {
         .reasons
 }
 
-fn model_pool(id: &str, up: &str, capacity: Quantities) -> Pool {
-    pool(
-        id,
-        up,
-        capacity,
-        vec![route(&format!("{id}-route"), model(MODEL_A), SYN)],
-    )
-}
-
 #[test]
 fn t16_duplicate_pool_ids_are_rejected() {
     let pools = vec![
-        model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1)),
+        model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1), SYN),
         pool("syn-pool-a", "syn-up-b", ai(1, 1, 1), vec![]),
     ];
     assert_eq!(
@@ -54,7 +45,7 @@ fn t16_duplicate_pool_ids_are_rejected() {
 #[test]
 fn t16_duplicate_route_ids_are_rejected_across_pools() {
     let pools = vec![
-        model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1)),
+        model_pool("syn-pool-a", "syn-up-a", ai(1, 1, 1), SYN),
         pool(
             "syn-pool-b",
             "syn-up-b",
@@ -74,8 +65,8 @@ fn t07_exactly_the_reserved_requirement_passes_and_one_less_fails() {
     let demand = ai(110, 11_000_000, 40);
     let exact = ai(138, 13_750_000, 50);
     let both = vec![
-        model_pool("syn-pool-a", "syn-up-a", exact),
-        model_pool("syn-pool-b", "syn-up-b", exact),
+        model_pool("syn-pool-a", "syn-up-a", exact, SYN),
+        model_pool("syn-pool-b", "syn-up-b", exact, SYN),
     ];
     assert_eq!(reasons(both, demand), []);
 
@@ -87,8 +78,8 @@ fn t07_exactly_the_reserved_requirement_passes_and_one_less_fails() {
         let mut short = exact;
         short[resource] -= 1;
         let pools = vec![
-            model_pool("syn-pool-a", "syn-up-a", short),
-            model_pool("syn-pool-b", "syn-up-b", exact),
+            model_pool("syn-pool-a", "syn-up-a", short, SYN),
+            model_pool("syn-pool-b", "syn-up-b", exact, SYN),
         ];
         assert_eq!(
             reasons(pools, demand),
@@ -117,13 +108,13 @@ fn t05_two_routes_in_one_pool_count_its_capacity_once() {
     };
     let enough = vec![
         shared(ai(7, 625_000, 3)),
-        model_pool("syn-pool-b", "syn-up-b", ai(100, 10_000_000, 50)),
+        model_pool("syn-pool-b", "syn-up-b", ai(100, 10_000_000, 50), SYN),
     ];
     assert_eq!(reasons(enough, usd20_single_seat()), []);
 
     let half = vec![
         shared(ai(4, 400_000, 2)),
-        model_pool("syn-pool-b", "syn-up-b", ai(100, 10_000_000, 50)),
+        model_pool("syn-pool-b", "syn-up-b", ai(100, 10_000_000, 50), SYN),
     ];
     assert_eq!(
         reasons(half, usd20_single_seat()),
@@ -144,9 +135,9 @@ fn t05_two_routes_in_one_pool_count_its_capacity_once() {
 fn t05_two_pools_behind_one_upstream_fail_together() {
     let pools = |second_upstream| {
         vec![
-            model_pool("syn-pool-a1", "syn-up-a", ai(7, 625_000, 3)),
-            model_pool("syn-pool-a2", second_upstream, ai(7, 625_000, 3)),
-            model_pool("syn-pool-b", "syn-up-b", ai(4, 400_000, 2)),
+            model_pool("syn-pool-a1", "syn-up-a", ai(7, 625_000, 3), SYN),
+            model_pool("syn-pool-a2", second_upstream, ai(7, 625_000, 3), SYN),
+            model_pool("syn-pool-b", "syn-up-b", ai(4, 400_000, 2), SYN),
         ]
     };
     assert_eq!(reasons(pools("syn-up-c"), usd20_single_seat()), []);
@@ -177,10 +168,10 @@ fn lone_group_shortfalls() -> Vec<Reason> {
 fn t05_an_unknown_upstream_excludes_the_pool() {
     let pools = |up| {
         vec![
-            model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3)),
+            model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
             Pool {
                 upstream: up,
-                ..model_pool("syn-pool-b", "unused", ai(7, 625_000, 3))
+                ..model_pool("syn-pool-b", "unused", ai(7, 625_000, 3), SYN)
             },
         ]
     };
@@ -200,8 +191,8 @@ fn t05_an_unknown_upstream_excludes_the_pool() {
 fn t05_zero_streams_capacity_excludes_the_pool() {
     let pools = |streams| {
         vec![
-            model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3)),
-            model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, streams)),
+            model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
+            model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, streams), SYN),
         ]
     };
     assert_eq!(reasons(pools(3), usd20_single_seat()), []);
@@ -217,9 +208,12 @@ fn t05_zero_streams_capacity_excludes_the_pool() {
 #[test]
 fn t10_cost_screen_admits_60_percent_and_rejects_more_or_unknown() {
     let pools = |cost_bp| {
-        let mut b = model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, 3));
+        let mut b = model_pool("syn-pool-b", "syn-up-b", ai(7, 625_000, 3), SYN);
         b.routes[0].cost_bp = cost_bp;
-        vec![model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3)), b]
+        vec![
+            model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), SYN),
+            b,
+        ]
     };
     let route_b = RouteId::new("syn-pool-b-route");
     assert_eq!(reasons(pools(Some(6_000)), usd20_single_seat()), []);
