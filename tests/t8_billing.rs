@@ -1,7 +1,7 @@
 use gannet_core::access::UserId;
 use gannet_core::billing::{
-    Action, Billing, Context, Error, Event, Notification, Owner, Purchase, State, TERM_MS, View,
-    wallet,
+    Action, Billing, Context, Error, Event, Notification, Owner, Purchase, State, StripeLink,
+    TERM_MS, View, wallet,
 };
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::Amount;
@@ -60,18 +60,38 @@ impl Account {
     }
 
     fn event(&mut self, delivery: &str, event: Event) -> Result<View, Error> {
+        self.deliver(None, delivery, event)
+    }
+
+    fn deliver(
+        &mut self,
+        link: Option<&StripeLink>,
+        delivery: &str,
+        event: Event,
+    ) -> Result<View, Error> {
         let before = serde_json::to_vec(&self.book).unwrap();
-        let result = self.book.notify(
-            &self.ctx,
-            Notification {
-                delivery: delivery.into(),
-                event,
-                clock_ms: None,
-                account: self.ctx.account.clone(),
-                currency: "USD".into(),
-                price_version: PRICE_VERSION.into(),
-            },
-        );
+        let input = Notification {
+            delivery: delivery.into(),
+            event,
+            clock_ms: None,
+            account: self.ctx.account.clone(),
+            currency: "USD".into(),
+            price_version: PRICE_VERSION.into(),
+        };
+        let result = match link {
+            Some(link) => self.book.notify_stripe(&self.ctx, link.clone(), input),
+            None => self.book.notify(&self.ctx, input),
+        };
+        match &result {
+            Ok(view) => self.save(view),
+            Err(_) => assert_eq!(before, serde_json::to_vec(&self.book).unwrap()),
+        }
+        result
+    }
+
+    fn register(&mut self, link: &StripeLink) -> Result<View, Error> {
+        let before = serde_json::to_vec(&self.book).unwrap();
+        let result = self.book.register_stripe(&self.ctx, link.clone());
         match &result {
             Ok(view) => self.save(view),
             Err(_) => assert_eq!(before, serde_json::to_vec(&self.book).unwrap()),
@@ -384,4 +404,271 @@ fn reload_uses_strict_threshold_serial_attempts_and_a_calendar_month_cap() {
         }
         assert_eq!(a.event("stop", trigger("f")).unwrap_err(), Error::Disabled);
     }
+}
+
+fn stripe_topup(key: &str) -> StripeLink {
+    StripeLink {
+        sandbox: "acct_test".into(),
+        account: AccountId::parse("acct_fixture").unwrap(),
+        key: key.into(),
+        customer: "cus_fixture".into(),
+        checkout: format!("cs_test_{key}"),
+        invoice: format!("in_{key}"),
+        line: format!("il_{key}"),
+        intent: format!("pi_{key}"),
+        charge: format!("ch_{key}"),
+        subscription: None,
+        price: None,
+        tier: None,
+        quantity: 1,
+        amount: money(20000),
+    }
+}
+
+fn payment(link: &StripeLink, fee: u64, settled: bool) -> Event {
+    Event::Paid {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        amount: link.amount,
+        fee: money(fee),
+        settled,
+    }
+}
+
+#[test]
+fn stripe_reopens_one_order_across_checkout_payment_settlement_and_refund() {
+    let mut a = Account::new();
+    let link = stripe_topup("wallet");
+    a.checkout(
+        "wallet",
+        Purchase::Topup {
+            amount: money(20000),
+        },
+        20000,
+        20400,
+        0,
+    );
+    assert!(!a.book.has_stripe_links());
+    let paid = payment(&link, 610, false);
+    assert_eq!(
+        a.deliver(Some(&link), "evt_paid", paid.clone())
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let registration = a.register(&link).unwrap();
+    assert_eq!(a.register(&link).unwrap().stock, registration.stock);
+    assert_eq!(a.book.stripe_link_count(), 1);
+    let checkout = a
+        .deliver(
+            Some(&link),
+            "evt_checkout",
+            Event::Pending {
+                key: link.key.clone(),
+            },
+        )
+        .unwrap();
+    assert_eq!((checkout.wallet, checkout.liability), (money(0), money(0)));
+    assert_eq!(
+        a.event("evt_paid", paid.clone()).unwrap_err(),
+        Error::Conflict
+    );
+    let first = a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    let retry = a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    assert_eq!(first.stock, retry.stock);
+    assert_eq!(retry.wallet, money(20400));
+    assert_eq!(a.book.report().unwrap().pending_net, money(19390));
+    let available = payment(&link, 610, true);
+    let repeated = a
+        .deliver(Some(&link), "evt_paid", available.clone())
+        .unwrap();
+    assert_eq!(repeated.stock, first.stock);
+    assert!(!repeated.invoices[0].settled);
+    assert_eq!(
+        a.deliver(Some(&link), "evt_paid", payment(&link, 611, true))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    a.deliver(Some(&link), "evt_available", available).unwrap();
+    let stale = a.deliver(Some(&link), "evt_late", paid.clone()).unwrap();
+    assert!(stale.invoices[0].settled);
+    assert_eq!(
+        (stale.wallet, stale.liability),
+        (money(20400), money(20400))
+    );
+    let report = a.book.report().unwrap();
+    assert_eq!(
+        (report.gross, report.fees, report.pending_net),
+        (money(20000), money(610), money(0))
+    );
+    let refund = Event::Refund {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: "re_return".into(),
+        amount: link.amount,
+    };
+    for delivery in ["evt_refund1", "evt_refund2"] {
+        let v = a.deliver(Some(&link), delivery, refund.clone()).unwrap();
+        assert_eq!((v.wallet, v.liability), (money(0), money(0)));
+    }
+    let final_view = a.deliver(Some(&link), "evt_last", paid).unwrap();
+    assert_eq!(final_view.invoices[0].state, State::Refunded);
+    assert_eq!(final_view.wallet, money(0));
+    assert_eq!(a.book.report().unwrap().net_pico, -6_100_000_000_000);
+    assert_eq!(a.register(&link).unwrap().stock, final_view.stock);
+}
+
+#[test]
+fn stripe_rejects_rebinding_and_other_routes_cannot_claim_its_intent() {
+    let mut a = Account::new();
+    let link = stripe_topup("first");
+    let other = stripe_topup("second");
+    for key in ["first", "second"] {
+        a.checkout(
+            key,
+            Purchase::Topup {
+                amount: money(20000),
+            },
+            20000,
+            20400,
+            0,
+        );
+    }
+    a.register(&link).unwrap();
+    let wrong = StripeLink {
+        invoice: "in_changed".into(),
+        ..link.clone()
+    };
+    assert_eq!(a.register(&wrong).unwrap_err(), Error::Conflict);
+    assert_eq!(
+        a.deliver(Some(&wrong), "evt_wrong", payment(&link, 610, false))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        a.deliver(Some(&link), "evt_wrong", payment(&other, 610, false))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        a.deliver(Some(&link), "evt_wrong", paid("first", 20000, 610))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let mut reject = |edit: fn(&mut StripeLink, &StripeLink)| {
+        let mut changed = other.clone();
+        edit(&mut changed, &link);
+        assert_eq!(a.register(&changed).unwrap_err(), Error::Conflict);
+    };
+    reject(|b, a| b.checkout.clone_from(&a.checkout));
+    reject(|b, a| b.invoice.clone_from(&a.invoice));
+    reject(|b, a| b.line.clone_from(&a.line));
+    reject(|b, a| b.intent.clone_from(&a.intent));
+    reject(|b, a| b.charge.clone_from(&a.charge));
+    reject(|b, _| b.customer = "cus_other".into());
+    reject(|b, _| b.sandbox = "acct_changed".into());
+    reject(|b, _| b.account = AccountId::parse("another").unwrap());
+    reject(|b, _| b.quantity = 2);
+    reject(|b, _| b.amount = money(1));
+    let collision = StripeLink {
+        intent: link.intent.clone(),
+        ..other.clone()
+    };
+    assert_eq!(
+        a.event("collision", payment(&collision, 610, true))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(a.book.report().unwrap().gross, money(0));
+    assert_eq!(a.register(&other).unwrap().wallet, money(0));
+}
+
+#[test]
+fn stripe_rejects_wrong_plan_or_quantity_and_late_seat_stays_in_review() {
+    let mut a = Account::new();
+    a.ctx.members = 2;
+    a.checkout(
+        "seats",
+        Purchase::Subscribe {
+            tier: Usd100,
+            seats: 1,
+        },
+        20000,
+        21000,
+        0,
+    );
+    let link = StripeLink {
+        tier: Some(Usd100),
+        price: Some("price_team".into()),
+        quantity: 2,
+        subscription: Some("sub_team".into()),
+        ..stripe_topup("seats")
+    };
+    let mut reject = |edit: fn(&mut StripeLink)| {
+        let mut changed = link.clone();
+        edit(&mut changed);
+        assert!(a.register(&changed).is_err());
+    };
+    reject(|s| s.tier = Some(Usd20));
+    reject(|s| s.quantity = 1);
+    reject(|s| s.price = None);
+    reject(|s| s.checkout = "cs_live_forbidden".into());
+    reject(|s| s.line.clear());
+    a.register(&link).unwrap();
+    a.ctx.now_ms += 1_800_000;
+    for delivery in ["evt_late1", "evt_late2"] {
+        let late = a
+            .deliver(Some(&link), delivery, payment(&link, 610, true))
+            .unwrap();
+        assert!(late.review && late.tier.is_none());
+        assert_eq!((late.stock.units, late.monthly), (0, money(0)));
+    }
+    assert_eq!(a.book.report().unwrap().suspense_pico, 200_000_000_000_000);
+}
+
+#[test]
+fn stripe_addition_must_reference_the_paid_subscription_and_grants_once() {
+    let mut a = Account::new();
+    let subscription = StripeLink {
+        tier: Some(Usd100),
+        price: Some("price_team".into()),
+        subscription: Some("sub_team".into()),
+        amount: money(10000),
+        ..stripe_topup("first")
+    };
+    a.checkout(
+        "first",
+        Purchase::Subscribe {
+            tier: Usd100,
+            seats: 1,
+        },
+        10000,
+        10500,
+        0,
+    );
+    a.register(&subscription).unwrap();
+    a.deliver(
+        Some(&subscription),
+        "evt_first",
+        payment(&subscription, 320, true),
+    )
+    .unwrap();
+    a.ctx.now_ms += TERM_MS / 2;
+    a.checkout("second", Purchase::AddSeats { seats: 1 }, 5000, 5250, 0);
+    let mut addon = StripeLink {
+        tier: subscription.tier,
+        price: subscription.price,
+        subscription: Some("sub_unrelated".into()),
+        amount: money(5000),
+        ..stripe_topup("second")
+    };
+    assert_eq!(a.register(&addon).unwrap_err(), Error::Conflict);
+    addon.subscription = subscription.subscription;
+    a.register(&addon).unwrap();
+    for delivery in ["evt_add", "evt_add_again"] {
+        let v = a
+            .deliver(Some(&addon), delivery, payment(&addon, 175, true))
+            .unwrap();
+        assert_eq!((v.monthly, v.seats, v.stock.units), (money(15750), 2, 2));
+    }
+    assert_eq!(a.book.report().unwrap().gross, money(15000));
 }

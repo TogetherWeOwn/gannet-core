@@ -1,0 +1,161 @@
+// Private in-process gateway. The only processor binding is a read-only record map.
+import assert from 'node:assert/strict';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { cpSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+
+const build = resolve(import.meta.dirname, '../build');
+const hash = body => createHash('sha256').update(body).digest('hex');
+const hmac = (key, body) => createHmac('sha256', key).update(body).digest('hex');
+const random = () => randomBytes(32).toString('hex');
+const base = 'https://billing.internal';
+const path = '/webhooks/stripe/test/v1';
+const events = [
+  'checkout.session.completed', 'checkout.session.expired', 'checkout.session.async_payment_succeeded',
+  'checkout.session.async_payment_failed', 'customer.subscription.created', 'customer.subscription.updated',
+  'customer.subscription.deleted', 'invoice.finalized', 'invoice.paid', 'invoice.payment_failed',
+  'invoice.voided', 'invoice.marked_uncollectible', 'payment_intent.processing', 'payment_intent.succeeded',
+  'payment_intent.payment_failed', 'payment_intent.canceled', 'charge.updated', 'charge.refunded',
+  'refund.created', 'refund.updated', 'refund.failed', 'charge.dispute.created', 'charge.dispute.closed',
+  'balance.available',
+];
+
+export function runtime(plans, accounts) {
+  const root = mkdtempSync(join(tmpdir(), 'gannet-m7-'));
+  const storage = join(root, 'storage');
+  const backup = join(root, 'checkpoint');
+  const systemKey = random(), ownerKey = random(), signing = 'whsec_' + random(), previous = 'whsec_' + random();
+  const config = {
+    sandbox: 'acct_gannet_fixture', destination: 'we_test',
+    customers: Object.fromEntries(accounts.map(account => ['cus_' + account, account])),
+    prices: Object.fromEntries(plans.map(tier => [tier, 'price_' + tier])),
+  };
+  const records = new Map([
+    ['account', { object: 'account', id: config.sandbox }],
+    ['webhook_endpoints/we_test', {
+      object: 'webhook_endpoint', id: 'we_test', api_version: '2025-02-24.acacia', status: 'enabled',
+      livemode: false, url: base + path, enabled_events: events,
+    }],
+  ]);
+  let reads = 0, egress = 0, mf, core;
+  async function lookup(request) {
+    reads++;
+    const url = new URL(request.url);
+    if (url.origin !== 'https://stripe-test.internal' || request.method !== 'GET' || url.search ||
+        !url.pathname.startsWith('/v1/') || request.headers.has('authorization')) {
+      egress++;
+      return new Response(null, { status: 403 });
+    }
+    const value = records.get(url.pathname.slice(4));
+    return typeof value === 'number' ? new Response(null, { status: value })
+      : value ? Response.json(value) : new Response(null, { status: 404 });
+  }
+  async function start() {
+    mf = new Miniflare(convertV4MiniflareOptions({
+      host: '127.0.0.1', port: 0, cf: false, resourcePersistencePath: storage,
+      workers: [{
+        name: 'gannet-gateway', compatibilityDate: '2026-12-01',
+        modulesRoot: build, modules: [
+          { type: 'ESModule', path: join(build, 'index.js') },
+          { type: 'CompiledWasm', path: join(build, 'index_bg.wasm') },
+        ],
+        durableObjects: { ACCOUNT: { className: 'Account', useSQLite: true }, CAPACITY: { className: 'Capacity', useSQLite: true } },
+        bindings: {
+          GANNET_MODE: 'synthetic', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
+          STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
+        },
+        serviceBindings: { STRIPE_TEST_API: lookup },
+        outboundService: () => { egress++; throw new Error('Unexpected egress'); },
+      }],
+    }));
+    await mf.ready;
+    core = await mf.getWorker('gannet-gateway');
+  }
+  async function stop() {
+    await mf?.dispose();
+    mf = core = undefined;
+  }
+  async function reopen(mode, target) {
+    await stop();
+    if (mode === 'save') cpSync(storage, backup, { recursive: true });
+    if (mode === 'restore') {
+      rmSync(storage, { recursive: true });
+      cpSync(backup, storage, { recursive: true });
+    }
+    if (mode === 'damage') {
+      let changed = 0;
+      for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+        const db = new DatabaseSync(join(storage, file));
+        try {
+          if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='access_account'").get() &&
+              db.prepare('SELECT account FROM access_account').get()?.account === target) {
+            changed += db.prepare("DELETE FROM gateway_meta WHERE k='stripe_links'").run().changes;
+          }
+        } finally { db.close(); }
+      }
+      assert.equal(changed, 1);
+    }
+    await start();
+  }
+  async function close() {
+    try { await stop(); } finally { rmSync(root, { recursive: true, force: true }); }
+    assert.equal(egress, 0);
+    console.log('M7 private cleanup removed temporary SQLite and checkpoints, external calls=0');
+  }
+  async function system(account, op, data = {}, status = 200) {
+    const target = '/system/' + op;
+    const at = String(Date.now()), nonce = randomUUID(), body = JSON.stringify(data);
+    const signature = hmac(systemKey, ['gannet-system-v1', 'POST', target, account, at, nonce, hash(body)].join('\n'));
+    const r = await core.fetch(base + target, {
+      method: 'POST', body,
+      headers: { 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature },
+    });
+    assert.equal(r.status, status, op + ' expected ' + status + ' got ' + r.status);
+    return r.json();
+  }
+  function owner(account, makeOwner) {
+    const by = 'owner', ticket = random();
+    const env = {
+      GANNET_ACCESS: JSON.stringify({ [hash(ticket)]: { user: by, expires: Date.now() + 900000, accounts: [{ id: account, generation: '0' }] } }),
+      GANNET_BILLING_KEY: ownerKey,
+      GANNET_BILLING: {
+        async fetch(req) {
+          assert.equal(req.url, base + '/system/billing/owner');
+          return core.fetch(req.url, { method: req.method, headers: Object.fromEntries(req.headers), body: await req.text() });
+        },
+      },
+    };
+    return makeOwner({ env, session: ticket + '.' + account, account, by });
+  }
+  function publish(sale) {
+    for (const [prefix, name] of Object.entries({
+      'checkout/sessions': 'session', invoices: 'invoice', subscriptions: 'subscription', customers: 'customer',
+      payment_intents: 'intent', charges: 'charge', balance_transactions: 'balance', refunds: 'refund',
+    })) {
+      const row = sale[name];
+      if (row) records.set(prefix + '/' + row.id, row);
+    }
+  }
+  async function send(event, expected = 200, options = {}) {
+    const key = 'events/' + event.id;
+    if (!records.has(key)) records.set(key, structuredClone(event));
+    const t = Math.floor(Date.now() / 1000) + (options.offset ?? 0);
+    const raw = options.raw ?? JSON.stringify(event, null, 2) + '\n';
+    const signature = hmac(options.rotate ? previous : signing, t + '.' + raw);
+    const header = 't=' + t + ',v1=' + '0'.repeat(64) + ',v1=' + signature + (options.extra ?? '');
+    const before = reads;
+    const r = await core.fetch(base + path, {
+      method: 'POST', body: options.change ? raw.trim() : raw,
+      headers: { 'content-type': 'application/json', 'stripe-signature': header },
+    });
+    assert.equal(r.status, expected, event.type + ' expected ' + expected + ' got ' + r.status);
+    if (expected === 401 || expected === 400) assert.equal(reads, before);
+    if (options.drop) { await r.body?.cancel(); return; }
+    if (expected === 200) assert.deepEqual(await r.json(), { received: true });
+    else await r.text();
+  }
+  return { start, reopen, close, system, owner, publish, send, records };
+}

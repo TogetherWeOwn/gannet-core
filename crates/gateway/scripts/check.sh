@@ -11,4 +11,5 @@ cargo test --locked --lib
 worker-build --release
 worker-build --release -d build-lossy -- --features lossy-control
 [ -x node_modules/.bin/wrangler ] || npm ci
+node test/stripe.mjs
 node test/run.mjs "$@"

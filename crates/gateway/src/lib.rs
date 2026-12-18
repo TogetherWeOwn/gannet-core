@@ -19,6 +19,7 @@ mod inventory;
 mod ledger;
 pub mod limits;
 mod relay;
+mod stripe;
 mod system;
 
 use std::time::Duration;
@@ -83,6 +84,7 @@ const SYNTHETIC_OPS: &[&str] = &[
     "capacity/revoke",
     "billing/owner",
     "billing/event",
+    "billing/stripe-link",
     "billing/report",
     "capacity/inventory",
 ];
@@ -245,6 +247,9 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
     if path == "/healthz" {
         return json(200, &serde_json::json!({ "ok": true, "mode": exact::MODE }));
     }
+    if path == stripe::PATH {
+        return stripe::receive(req, env).await;
+    }
     if let Some(op) = path.strip_prefix("/system/") {
         return system(req, env, op).await;
     }
@@ -383,7 +388,10 @@ async fn system(mut req: Request, env: Env, op: &str) -> worker::Result<Response
     if op == "capacity/inventory" && gate.account.as_str() != inventory::POT {
         return error(404, "no_route");
     }
-    if matches!(op, "billing/owner" | "billing/event") {
+    if matches!(
+        op,
+        "billing/owner" | "billing/event" | "billing/stripe-link"
+    ) {
         return inventory::dispatch(gate, op, body).await;
     }
     if op == "reconcile" {

@@ -15,6 +15,7 @@ use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
 use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
+const LINKED: &str = "2+billing-v2";
 
 pub fn clock(now: i64, controlled: bool, at: Option<i64>) -> Result<i64, Fail> {
     match at {
@@ -33,6 +34,7 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         latest: Option<String>,
         revisions: String,
         stop_at: Option<String>,
+        links: Option<String>,
     }
     let row: Row = sql
         .exec(
@@ -40,6 +42,7 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
                     (SELECT v FROM gateway_meta WHERE k = 'billing') AS billing,
                     (SELECT v FROM gateway_meta WHERE k = 'billing_post') AS posting,
                     (SELECT v FROM gateway_meta WHERE k = 'billing_stop') AS stop_at,
+                    (SELECT v FROM gateway_meta WHERE k = 'stripe_links') AS links,
                     (SELECT CAST(COUNT(*) AS TEXT) FROM gateway_meta WHERE k GLOB 'billing *') AS revisions,
                     (SELECT event_key FROM entry WHERE event_key GLOB 'billing *'
                      ORDER BY seq DESC LIMIT 1) AS latest",
@@ -52,13 +55,19 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
     }
     match (row.version.as_deref(), row.billing) {
         (Some(SCHEMA_VERSION), None)
-            if row.posting.is_none() && row.stop_at.is_none() && row.revisions == "0" =>
+            if row.posting.is_none()
+                && row.stop_at.is_none()
+                && row.links.is_none()
+                && row.revisions == "0" =>
         {
             Ok(None)
         }
-        (Some(VERSION), Some(data)) => {
+        (Some(version @ (VERSION | LINKED)), Some(data)) => {
             let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
+            let linked = book.has_stripe_links();
             if book.revision() == 0
+                || linked != (version == LINKED)
+                || row.links != linked.then(|| book.stripe_link_count().to_string())
                 || row.revisions != book.revision().to_string()
                 || row.stop_at != Some(book.stop_at().to_string())
                 || row.posting.is_some_and(|key| {
@@ -199,9 +208,18 @@ pub fn apply(
             access::set_allowance(sql, false, Amount::ZERO)?;
         }
     }
+    let version = if book.has_stripe_links() {
+        sql.exec(
+            "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('stripe_links', ?1)",
+            vec![book.stripe_link_count().to_string().into()],
+        )?;
+        LINKED
+    } else {
+        VERSION
+    };
     sql.exec(
         "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('schema', ?1), ('billing', ?2), ('billing_stop', ?3)",
-        vec![VERSION.into(), serde_json::to_string(&book)?.into(), book.stop_at().to_string().into()],
+        vec![version.into(), serde_json::to_string(&book)?.into(), book.stop_at().to_string().into()],
     )?;
     Ok(view)
 }

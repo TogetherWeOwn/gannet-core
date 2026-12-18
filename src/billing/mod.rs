@@ -3,6 +3,7 @@
 //! Only a previously quoted purchase can become paid. Delivery IDs never grant funds.
 mod notifications;
 mod pricing;
+mod processor;
 pub mod wallet;
 
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ use crate::receipt::{AccountId, Balance};
 
 pub use notifications::{Event, Notification, Report};
 pub use pricing::{Purchase, Quote};
+pub use processor::StripeLink;
 
 const CENT: u64 = 10_000_000_000;
 pub const TERM_MS: i64 = 30 * 86_400_000;
@@ -178,6 +180,8 @@ struct Order {
     purchase: Purchase,
     quote: Quote,
     expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stripe: Option<StripeLink>,
     payment: Option<Payment>,
     settlement: Option<(String, Amount)>,
     generation: u64,
@@ -486,6 +490,7 @@ impl Billing {
                 purchase,
                 quote,
                 expires: ctx.now_ms.checked_add(CHECKOUT_MS).ok_or(Error::Overflow)?,
+                stripe: None,
                 payment: None,
                 settlement: None,
                 generation: self.generation,

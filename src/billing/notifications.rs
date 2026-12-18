@@ -6,7 +6,7 @@ use super::{
 };
 use crate::receipt::AccountId;
 
-/// A normalized fixture delivered over the signed synthetic system channel.
+/// A normalized fixture or a verified processor observation.
 /// No payment details or external processor credentials cross this boundary.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +53,18 @@ pub enum Event {
         key: String,
         end_ms: i64,
     },
+}
+
+impl Event {
+    pub(super) fn invoice(&self) -> Option<(&str, Option<&str>)> {
+        match self {
+            Self::Pending { key } | Self::Failed { key } => Some((key, None)),
+            Self::Paid { key, payment, .. }
+            | Self::Settled { key, payment, .. }
+            | Self::Refund { key, payment, .. } => Some((key, Some(payment))),
+            Self::Trigger { .. } | Self::Boundary { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -106,6 +118,15 @@ impl Billing {
     }
 
     pub fn notify(&mut self, ctx: &Context, input: Notification) -> Result<View, Error> {
+        if let Some((key, _)) = input.event.invoice()
+            && self.stripe_link(key).is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        self.reconcile(ctx, input)
+    }
+
+    pub(super) fn reconcile(&mut self, ctx: &Context, input: Notification) -> Result<View, Error> {
         if input.account != ctx.account
             || input.currency != "USD"
             || input.price_version != PRICE_VERSION
@@ -222,11 +243,15 @@ impl Billing {
     }
 
     // Require a bijection even when settlement or a refund precedes confirmation.
-    fn check_link(&self, key: &str, payment: &str) -> Result<(), Error> {
+    pub(super) fn check_link(&self, key: &str, payment: &str) -> Result<(), Error> {
         check_key(payment)?;
         let conflicts = |k: &str, p: &str| (k == key) != (p == payment);
         for (k, order) in &self.orders {
-            if order.payment.as_ref().is_some_and(|p| conflicts(k, &p.id))
+            if order
+                .stripe
+                .as_ref()
+                .is_some_and(|s| conflicts(k, &s.intent))
+                || order.payment.as_ref().is_some_and(|p| conflicts(k, &p.id))
                 || order
                     .settlement
                     .as_ref()

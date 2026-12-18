@@ -12,7 +12,7 @@ use gannet_core::access::{
     AccessError, AccountKind, ApiKey, DisplayName, KeyId, Role, Scope, UserId,
 };
 use gannet_core::api::from_wire;
-use gannet_core::billing::{Notification, Owner};
+use gannet_core::billing::{Notification, Owner, StripeLink};
 use gannet_core::catalog::{Catalog, Item, PRICE_VERSION, Usage};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
@@ -732,6 +732,39 @@ impl Account {
                     let reference = command.action.key().map(|key| format!("owner {key}"));
                     billing::apply(&sql, &ledger, id, at, preflight, reference, |book, ctx| {
                         book.owner(ctx, command)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            "billing/stripe-link" if crate::synthetic(&self.env) => {
+                let link: StripeLink = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_stripe_link"))?;
+                crate::stripe::check_route(&self.env, &link)?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("stripe {}", link.invoice));
+                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
+                        book.register_stripe(ctx, link)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            // These two operations have no system or bearer route. Only the
+            // receiver can read a registration or supply a verified delivery.
+            "stripe/link" if crate::synthetic(&self.env) => {
+                let key: String = from_wire(body.as_bytes())?;
+                let link = self.tx(move || {
+                    billing::load(&sql)?
+                        .and_then(|b| b.stripe_registration(&key))
+                        .ok_or(Fail::Http(409, "unlinked_purchase"))
+                })?;
+                Ok(json(200, &link)?)
+            }
+            "stripe/apply" if crate::synthetic(&self.env) => {
+                let (link, event): (StripeLink, Notification) = from_wire(body.as_bytes())?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("event {}", event.delivery));
+                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
+                        book.notify_stripe(ctx, link, event)
                     })
                 })?;
                 Ok(json(200, &view)?)

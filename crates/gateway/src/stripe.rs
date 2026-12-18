@@ -1,0 +1,607 @@
+//! Private test receiver. The only reader is an in-process service binding.
+//! No public URL, processor token, write API or network fallback exists here.
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures_util::StreamExt;
+use gannet_core::api::from_wire;
+use gannet_core::billing::{Event, Notification, StripeLink};
+use gannet_core::catalog::PRICE_VERSION;
+use gannet_core::money::Amount;
+use gannet_core::plan::TierId;
+use gannet_core::receipt::AccountId;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use worker::{Env, Fetcher, Method, Request, RequestInit, RequestRedirect, Response};
+
+use crate::account::Fail;
+use crate::{Gate, error, inventory, signing_key, synthetic, system};
+
+pub const PATH: &str = "/webhooks/stripe/test/v1";
+const VERSION: &str = "2025-02-24.acacia";
+const MAX_BODY: usize = 262_144;
+const CENT: u64 = 10_000_000_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    sandbox: String,
+    destination: String,
+    customers: BTreeMap<String, AccountId>,
+    prices: BTreeMap<TierId, String>,
+}
+
+fn id(value: &str, prefix: &str) -> bool {
+    value.len() <= 96
+        && value.strip_prefix(prefix).is_some_and(|s| {
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+}
+
+impl Config {
+    fn read(env: &Env) -> Option<Self> {
+        let config: Self =
+            from_wire(env.var("STRIPE_TEST_CONFIG").ok()?.to_string().as_bytes()).ok()?;
+        (synthetic(env)
+            && id(&config.sandbox, "acct_")
+            && id(&config.destination, "we_")
+            && config.prices.len() == 6
+            && config.prices.values().all(|p| id(p, "price_"))
+            && config.prices.values().collect::<BTreeSet<_>>().len() == 6
+            && !config.customers.is_empty()
+            && config.customers.keys().all(|c| id(c, "cus_"))
+            && config.customers.values().collect::<BTreeSet<_>>().len() == config.customers.len())
+        .then_some(config)
+    }
+
+    fn accepts(&self, link: &StripeLink) -> bool {
+        link.sandbox == self.sandbox
+            && self.customers.get(&link.customer) == Some(&link.account)
+            && link.tier.and_then(|t| self.prices.get(&t)) == link.price.as_ref()
+    }
+}
+
+pub fn check_route(env: &Env, link: &StripeLink) -> Result<(), Fail> {
+    if !Config::read(env).is_some_and(|cfg| cfg.accepts(link)) {
+        return Err(Fail::Http(409, "wrong_stripe_route"));
+    }
+    Ok(())
+}
+
+// The timestamp and the exact UTF-8 bytes after the dot are authenticated.
+// Accept multiple v1 signatures during rotation but never two timestamps.
+fn signed(header: &str, body: &str, now: u64, keys: &[String]) -> bool {
+    let mut time = None;
+    let mut signatures = Vec::new();
+    for field in header.split(',') {
+        let Some((kind, value)) = field.trim().split_once('=') else {
+            return false;
+        };
+        match kind {
+            "t" => {
+                if time.replace(value).is_some() {
+                    return false;
+                }
+            }
+            "v1" if value.len() == 64 => signatures.push(value),
+            _ => {}
+        }
+    }
+    let Some(timestamp) = time else { return false };
+    let Ok(seconds) = timestamp.parse::<u64>() else {
+        return false;
+    };
+    if !timestamp.bytes().all(|b| b.is_ascii_digit()) || now.abs_diff(seconds) > 300 {
+        return false;
+    }
+    let message = format!("{timestamp}.{body}");
+    keys.iter().any(|key| {
+        signatures
+            .iter()
+            .any(|s| system::verify(key.as_bytes(), &message, s))
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Reject {
+    Disabled,
+    Signature,
+    Malformed,
+    Mismatch,
+    Unavailable,
+}
+
+type Check<T> = Result<T, Reject>;
+
+fn require(condition: bool) -> Check<()> {
+    condition.then_some(()).ok_or(Reject::Mismatch)
+}
+
+async fn read_body(req: &mut Request) -> Check<String> {
+    let mut stream = req.stream().map_err(|_| Reject::Malformed)?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| Reject::Malformed)?;
+        if chunk.len() > MAX_BODY - bytes.len() {
+            return Err(Reject::Malformed);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| Reject::Malformed)
+}
+
+pub async fn receive(mut req: Request, env: Env) -> worker::Result<Response> {
+    let result = match handle(&mut req, env).await {
+        Ok(()) => crate::json(200, &json!({"received":true})),
+        Err(Reject::Disabled) => error(404, "no_route"),
+        Err(Reject::Signature) => error(401, "invalid_signature"),
+        Err(Reject::Malformed) => error(400, "invalid_event"),
+        Err(Reject::Mismatch) => error(409, "reconcile_purchase"),
+        Err(Reject::Unavailable) => error(503, "retry_delivery"),
+    };
+    let mut response = result?;
+    response.headers_mut().set("cache-control", "no-store")?;
+    Ok(response)
+}
+
+struct Api(Fetcher);
+
+impl Api {
+    async fn get(&self, path: &str) -> Check<Value> {
+        let mut init = RequestInit::new();
+        init.with_redirect(RequestRedirect::Manual);
+        let mut response = self
+            .0
+            .fetch(
+                format!("https://stripe-test.internal/v1/{path}"),
+                Some(init),
+            )
+            .await
+            .map_err(|_| Reject::Unavailable)?;
+        match response.status_code() {
+            200 => {}
+            404 => return Err(Reject::Mismatch),
+            _ => return Err(Reject::Unavailable),
+        }
+        let bytes = response.bytes().await.map_err(|_| Reject::Unavailable)?;
+        require(bytes.len() <= MAX_BODY)?;
+        from_wire(&bytes).map_err(|_| Reject::Mismatch)
+    }
+
+    async fn object(&self, path: &str, kind: &str, key: &str) -> Check<Value> {
+        let record = self.get(&format!("{path}/{key}")).await?;
+        fields(&record, json!({"object":kind,"id":key,"livemode":false}))?;
+        Ok(record)
+    }
+}
+
+fn fields(record: &Value, expected: Value) -> Check<()> {
+    let fields = expected.as_object().ok_or(Reject::Mismatch)?;
+    require(
+        fields
+            .iter()
+            .all(|(name, value)| record.get(name) == Some(value)),
+    )
+}
+
+fn name<'a>(value: &'a Value, prefix: &str) -> Check<&'a str> {
+    value
+        .as_str()
+        .filter(|v| id(v, prefix))
+        .ok_or(Reject::Mismatch)
+}
+
+fn amount(cents: u64) -> Check<Amount> {
+    Amount::from_pico(cents.checked_mul(CENT).ok_or(Reject::Mismatch)?)
+        .map_err(|_| Reject::Mismatch)
+}
+
+async fn handle(req: &mut Request, env: Env) -> Check<()> {
+    if req.method() != Method::Post || req.url().map_err(|_| Reject::Malformed)?.query().is_some() {
+        return Err(Reject::Disabled);
+    }
+    let config = Config::read(&env).ok_or(Reject::Disabled)?;
+    let api = Api(env
+        .service("STRIPE_TEST_API")
+        .map_err(|_| Reject::Disabled)?);
+    let primary = signing_key(&env, "STRIPE_TEST_KEY").ok_or(Reject::Disabled)?;
+    let mut keys = vec![primary];
+    keys.extend(signing_key(&env, "STRIPE_TEST_PREVIOUS_KEY"));
+    if keys.iter().any(|k| {
+        !k.starts_with("whsec_")
+            || ["SYSTEM_KEY", "BILLING_OWNER_KEY", "WEB_KEY"]
+                .iter()
+                .any(|role| signing_key(&env, role).as_ref() == Some(k))
+    }) {
+        return Err(Reject::Disabled);
+    }
+    let header = req
+        .headers()
+        .get("stripe-signature")
+        .ok()
+        .flatten()
+        .ok_or(Reject::Signature)?;
+    let body = read_body(req).await?;
+    if !signed(
+        &header,
+        &body,
+        worker::Date::now().as_millis() / 1000,
+        &keys,
+    ) {
+        return Err(Reject::Signature);
+    }
+    let event: Value = from_wire(body.as_bytes()).map_err(|_| Reject::Malformed)?;
+    fields(
+        &event,
+        json!({"object":"event","account":config.sandbox,"api_version":VERSION,"livemode":false}),
+    )?;
+    let event_id = name(&event["id"], "evt_")?;
+    let kind = event["type"].as_str().ok_or(Reject::Malformed)?;
+    let snapshot = &event["data"]["object"];
+    require(snapshot["livemode"] == false)?;
+    let account = api.get("account").await?;
+    fields(&account, json!({"object":"account","id":config.sandbox}))?;
+    let endpoint = api
+        .object("webhook_endpoints", "webhook_endpoint", &config.destination)
+        .await?;
+    fields(
+        &endpoint,
+        json!({"api_version":VERSION,"status":"enabled","url":format!("https://billing.internal{PATH}")}),
+    )?;
+    require(
+        endpoint["enabled_events"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|k| k == kind)),
+    )?;
+    require(api.object("events", "event", event_id).await? == event)?;
+    let metadata = &snapshot["metadata"];
+    let account: AccountId =
+        serde_json::from_value(metadata["gannet_account"].clone()).map_err(|_| Reject::Mismatch)?;
+    let key = metadata["gannet_order"].as_str().ok_or(Reject::Mismatch)?;
+    let stub = env
+        .durable_object("ACCOUNT")
+        .and_then(|ns| ns.get_by_name(account.as_str()))
+        .map_err(|_| Reject::Unavailable)?;
+    let gate = Gate {
+        env,
+        stub,
+        account,
+        authorization: None,
+    };
+    let (link, returned): (StripeLink, Amount) =
+        gate.call("stripe/link", &key).await.map_err(|e| {
+            if e.status >= 500 {
+                Reject::Unavailable
+            } else {
+                Reject::Mismatch
+            }
+        })?;
+    require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
+    let Some(change) = reconcile(&api, &link, kind, snapshot, returned).await? else {
+        return Ok(());
+    };
+    let delivery = Notification {
+        account: link.account.clone(),
+        currency: "USD".into(),
+        price_version: PRICE_VERSION.into(),
+        delivery: event_id.to_owned(),
+        event: change,
+        clock_ms: None,
+    };
+    let input = serde_json::to_string(&(link, delivery)).map_err(|_| Reject::Malformed)?;
+    let response = inventory::dispatch(gate, "stripe/apply", input)
+        .await
+        .map_err(|_| Reject::Unavailable)?;
+    if response.status_code() >= 500 {
+        return Err(Reject::Unavailable);
+    }
+    require(response.status_code() == 200)
+}
+
+fn metadata(record: &Value, link: &StripeLink) -> Check<()> {
+    fields(
+        &record["metadata"],
+        json!({
+            "gannet_account":link.account, "gannet_order":link.key, "price_version":PRICE_VERSION
+        }),
+    )
+}
+
+fn single(list: &Value) -> Check<&Value> {
+    fields(list, json!({"object":"list","has_more":false}))?;
+    match list["data"].as_array().map(Vec::as_slice) {
+        Some([row]) => Ok(row),
+        _ => Err(Reject::Mismatch),
+    }
+}
+
+fn price(item: &Value, link: &StripeLink) -> Check<()> {
+    match &link.price {
+        Some(key) => fields(
+            &item["price"],
+            json!({
+                "object":"price", "id":key, "type":"recurring", "livemode":false, "currency":"usd"
+            }),
+        ),
+        None => require(item.get("price") == Some(&Value::Null)),
+    }
+}
+
+fn invoice_line(invoice: &Value, link: &StripeLink, cents: u64) -> Check<()> {
+    let line = single(&invoice["lines"])?;
+    fields(
+        line,
+        json!({
+            "object":"line_item","id":link.line,"invoice":link.invoice,
+            "quantity":link.quantity,"subscription":link.subscription,
+            "currency":"usd","amount":cents,"livemode":false
+        }),
+    )?;
+    metadata(line, link)?;
+    price(line, link)
+}
+
+async fn validate_purchase(api: &Api, link: &StripeLink, cents: u64) -> Check<Value> {
+    let customer = api.object("customers", "customer", &link.customer).await?;
+    require(customer["metadata"]["gannet_account"] == link.account.as_str())?;
+    let session = api
+        .object("checkout/sessions", "checkout.session", &link.checkout)
+        .await?;
+    metadata(&session, link)?;
+    fields(
+        &session,
+        json!({
+            "customer":link.customer,"client_reference_id":link.key,"currency":"usd",
+            "invoice":link.invoice,"payment_intent":link.intent,"subscription":link.subscription,
+            "amount_total":cents,"mode":if link.tier.is_some() {"subscription"} else {"payment"}
+        }),
+    )?;
+    if let Some(sub) = &link.subscription {
+        let subscription = api.object("subscriptions", "subscription", sub).await?;
+        fields(
+            &subscription,
+            json!({"customer":link.customer,"currency":"usd"}),
+        )?;
+        let item = single(&subscription["items"])?;
+        fields(
+            item,
+            json!({"object":"subscription_item","quantity":link.quantity}),
+        )?;
+        price(item, link)?;
+    }
+    Ok(session)
+}
+
+async fn refund_event(
+    api: &Api,
+    link: &StripeLink,
+    refund_id: &str,
+    refunded: u64,
+) -> Check<Event> {
+    let refund = api.object("refunds", "refund", refund_id).await?;
+    metadata(&refund, link)?;
+    fields(
+        &refund,
+        json!({"payment_intent":link.intent,"charge":link.charge,
+        "currency":"usd","status":"succeeded"}),
+    )?;
+    let cents = refund["amount"].as_u64().ok_or(Reject::Mismatch)?;
+    require(cents > 0 && cents <= refunded)?;
+    let transaction = name(&refund["balance_transaction"], "txn_")?;
+    let reversal = api
+        .object("balance_transactions", "balance_transaction", transaction)
+        .await?;
+    let debit = -i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
+    fields(
+        &reversal,
+        json!({"type":"refund","currency":"usd","source":refund_id,
+        "amount":debit,"fee":0,"net":debit}),
+    )?;
+    Ok(Event::Refund {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: refund_id.to_owned(),
+        amount: amount(cents)?,
+    })
+}
+
+async fn reconcile(
+    api: &Api,
+    link: &StripeLink,
+    kind: &str,
+    snapshot: &Value,
+    returned: Amount,
+) -> Check<Option<Event>> {
+    metadata(snapshot, link)?;
+    let cents = link.amount.pico() / CENT;
+    require(amount(cents)? == link.amount)?;
+    let session = validate_purchase(api, link, cents).await?;
+    // Receipt of a session or lifecycle notification never settles an invoice.
+    let key = link.key.clone();
+    match kind {
+        "checkout.session.completed"
+        | "checkout.session.async_payment_succeeded"
+        | "checkout.session.async_payment_failed"
+        | "checkout.session.expired" => {
+            fields(
+                snapshot,
+                json!({"object":"checkout.session","id":link.checkout,
+                "customer":link.customer,"invoice":link.invoice,"client_reference_id":key}),
+            )?;
+            return Ok(None);
+        }
+        "customer.subscription.created"
+        | "customer.subscription.updated"
+        | "customer.subscription.deleted" => {
+            require(link.subscription.is_some())?;
+            fields(
+                snapshot,
+                json!({"object":"subscription","id":link.subscription,"customer":link.customer}),
+            )?;
+            return Ok(None);
+        }
+        "invoice.paid"
+        | "invoice.payment_failed"
+        | "invoice.finalized"
+        | "invoice.voided"
+        | "invoice.marked_uncollectible" => {
+            fields(
+                snapshot,
+                json!({"object":"invoice","id":link.invoice,"currency":"usd",
+                "customer":link.customer,"payment_intent":link.intent,"amount_due":cents}),
+            )?;
+            invoice_line(snapshot, link, cents)?;
+        }
+        "payment_intent.succeeded"
+        | "payment_intent.processing"
+        | "payment_intent.payment_failed"
+        | "payment_intent.canceled" => {
+            fields(
+                snapshot,
+                json!({"object":"payment_intent","id":link.intent,
+                "invoice":link.invoice,"customer":link.customer,"currency":"usd","amount":cents}),
+            )?;
+        }
+        "charge.updated" | "charge.refunded" => {
+            fields(
+                snapshot,
+                json!({"object":"charge","id":link.charge,"currency":"usd","amount":cents,
+                "invoice":link.invoice,"customer":link.customer,"payment_intent":link.intent}),
+            )?;
+        }
+        "refund.created" | "refund.updated" | "refund.failed" => {
+            fields(
+                snapshot,
+                json!({"object":"refund","currency":"usd","charge":link.charge,"payment_intent":link.intent}),
+            )?;
+        }
+        // Unmapped disputes and aggregate balance notifications need separate
+        // evidence. They cannot select a purchase or initiate a grant.
+        _ => return Err(Reject::Mismatch),
+    }
+    let invoice = api.object("invoices", "invoice", &link.invoice).await?;
+    metadata(&invoice, link)?;
+    invoice_line(&invoice, link, cents)?;
+    fields(
+        &invoice,
+        json!({"customer":link.customer, "currency":"usd", "total":cents,
+        "amount_due":cents,"payment_intent":link.intent,"subscription":link.subscription}),
+    )?;
+    let intent = api
+        .object("payment_intents", "payment_intent", &link.intent)
+        .await?;
+    metadata(&intent, link)?;
+    fields(
+        &intent,
+        json!({"customer":link.customer,"currency":"usd","invoice":link.invoice,"amount":cents}),
+    )?;
+    match kind {
+        "invoice.finalized" | "payment_intent.processing" => return Ok(None),
+        "invoice.voided"
+        | "invoice.marked_uncollectible"
+        | "invoice.payment_failed"
+        | "payment_intent.payment_failed"
+        | "payment_intent.canceled" => {
+            fields(&invoice, json!({"paid":false,"amount_paid":0}))?;
+            require(
+                matches!(
+                    invoice["status"].as_str(),
+                    Some("open" | "void" | "uncollectible")
+                ) && matches!(
+                    intent["status"].as_str(),
+                    Some("requires_payment_method" | "canceled")
+                ) && intent["amount_received"] == 0,
+            )?;
+            return Ok(Some(Event::Failed { key }));
+        }
+        "invoice.paid" => fields(
+            snapshot,
+            json!({"paid":true,"status":"paid","amount_paid":cents,"charge":link.charge}),
+        )?,
+        "payment_intent.succeeded" => fields(
+            snapshot,
+            json!({"status":"succeeded","amount_received":cents,"latest_charge":link.charge}),
+        )?,
+        _ => {}
+    }
+    fields(
+        &session,
+        json!({"status":"complete","payment_status":"paid"}),
+    )?;
+    fields(
+        &invoice,
+        json!({"paid":true,"status":"paid","charge":link.charge,"amount_paid":cents,"amount_remaining":0}),
+    )?;
+    fields(
+        &intent,
+        json!({"status":"succeeded","latest_charge":link.charge,"amount_received":cents}),
+    )?;
+    paid_event(api, link, kind, snapshot, cents, returned)
+        .await
+        .map(Some)
+}
+
+async fn paid_event(
+    api: &Api,
+    link: &StripeLink,
+    kind: &str,
+    snapshot: &Value,
+    cents: u64,
+    returned: Amount,
+) -> Check<Event> {
+    let charge = api.object("charges", "charge", &link.charge).await?;
+    metadata(&charge, link)?;
+    fields(
+        &charge,
+        json!({"invoice":link.invoice,"customer":link.customer,
+        "payment_intent":link.intent,"currency":"usd","amount":cents,"amount_captured":cents,
+        "status":"succeeded","paid":true,"captured":true}),
+    )?;
+    let txn = name(&charge["balance_transaction"], "txn_")?;
+    let balance = api
+        .object("balance_transactions", "balance_transaction", txn)
+        .await?;
+    fields(
+        &balance,
+        json!({"source":link.charge,"type":"charge","currency":"usd","amount":cents}),
+    )?;
+    let fee = balance["fee"].as_u64().ok_or(Reject::Mismatch)?;
+    require(fee <= cents && balance["net"] == cents - fee)?;
+    let settled = match balance["status"].as_str() {
+        Some("pending") => false,
+        Some("available") => true,
+        _ => return Err(Reject::Mismatch),
+    };
+    let refunded = charge["amount_refunded"].as_u64().ok_or(Reject::Mismatch)?;
+    require(refunded <= cents && charge["refunded"] == (refunded == cents))?;
+    let key = link.key.clone();
+    let payment = link.intent.clone();
+    match kind {
+        "refund.created" | "refund.updated" => {
+            refund_event(api, link, name(&snapshot["id"], "re_")?, refunded).await
+        }
+        "charge.refunded" => {
+            let item = single(&charge["refunds"])?;
+            refund_event(api, link, name(&item["id"], "re_")?, refunded).await
+        }
+        "charge.updated" => {
+            require(settled)?;
+            Ok(Event::Settled {
+                key,
+                payment,
+                net: amount(cents - fee)?,
+            })
+        }
+        "invoice.paid" | "payment_intent.succeeded" => {
+            // A paid snapshot taken before a return cannot issue fresh credit.
+            require(amount(refunded)? == returned)?;
+            Ok(Event::Paid {
+                key,
+                payment,
+                amount: link.amount,
+                fee: amount(fee)?,
+                settled,
+            })
+        }
+        _ => Err(Reject::Mismatch),
+    }
+}

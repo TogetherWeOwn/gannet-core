@@ -1,0 +1,179 @@
+use serde::{Deserialize, Serialize};
+
+use super::{
+    AccountId, Amount, Billing, Context, Error, Event, Notification, Purchase, State, TierId, View,
+    check_key,
+};
+
+/// The trusted checkout record. Only the system can register it, before any
+/// processor payment. A webhook must independently match the entire record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StripeLink {
+    pub sandbox: String,
+    pub account: AccountId,
+    pub key: String,
+    pub customer: String,
+    pub checkout: String,
+    pub invoice: String,
+    pub line: String,
+    pub intent: String,
+    pub charge: String,
+    pub subscription: Option<String>,
+    pub price: Option<String>,
+    pub tier: Option<TierId>,
+    pub quantity: u64,
+    pub amount: Amount,
+}
+
+fn object_id(id: &str, prefix: &str) -> Result<(), Error> {
+    check_key(id)?;
+    if id
+        .strip_prefix(prefix)
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        Ok(())
+    } else {
+        Err(Error::Invalid)
+    }
+}
+
+impl StripeLink {
+    fn validate(&self) -> Result<(), Error> {
+        check_key(&self.key)?;
+        object_id(&self.sandbox, "acct_")?;
+        object_id(&self.customer, "cus_")?;
+        object_id(&self.checkout, "cs_test_")?;
+        object_id(&self.invoice, "in_")?;
+        object_id(&self.line, "il_")?;
+        object_id(&self.intent, "pi_")?;
+        object_id(&self.charge, "ch_")?;
+        match (&self.price, &self.subscription, self.tier) {
+            (Some(price), Some(subscription), Some(_)) => {
+                object_id(price, "price_")?;
+                object_id(subscription, "sub_")
+            }
+            (None, None, None) => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+impl Billing {
+    pub fn stripe_link(&self, key: &str) -> Option<&StripeLink> {
+        self.orders.get(key)?.stripe.as_ref()
+    }
+
+    pub fn stripe_registration(&self, key: &str) -> Option<(StripeLink, Amount)> {
+        let order = self.orders.get(key)?;
+        Some((order.stripe.clone()?, order.invoice.refund))
+    }
+
+    pub fn has_stripe_links(&self) -> bool {
+        self.orders.values().any(|o| o.stripe.is_some())
+    }
+
+    pub fn stripe_link_count(&self) -> usize {
+        self.orders.values().filter(|o| o.stripe.is_some()).count()
+    }
+
+    pub fn register_stripe(&mut self, ctx: &Context, link: StripeLink) -> Result<View, Error> {
+        link.validate()?;
+        if link.account != ctx.account {
+            return Err(Error::Conflict);
+        }
+        let order = self.orders.get(&link.key).ok_or(Error::NotFound)?;
+        if let Some(previous) = &order.stripe {
+            return if *previous == link {
+                self.view(ctx, None)
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        if order.invoice.state != State::Pending
+            || order.invoice.refund != Amount::ZERO
+            || order.settlement.is_some()
+            || order.payment.is_some()
+            || order.quote.due != link.amount
+        {
+            return Err(Error::Conflict);
+        }
+        let (tier, quantity) = match order.purchase {
+            Purchase::Topup { .. } | Purchase::Reload { .. } => (None, 1),
+            Purchase::Subscribe { tier, seats } => (Some(tier), seats),
+            Purchase::AddSeats { seats } => {
+                (Some(self.subscription.ok_or(Error::Invalid)?.tier), seats)
+            }
+            Purchase::Upgrade { tier } | Purchase::Renew { tier } => {
+                (Some(tier), self.subscription.ok_or(Error::Invalid)?.seats)
+            }
+            Purchase::RemoveSeats { .. } => return Err(Error::Invalid),
+        };
+        if (link.tier, link.quantity) != (tier, quantity) {
+            return Err(Error::Conflict);
+        }
+        self.check_link(&link.key, &link.intent)?;
+        let initial = matches!(order.purchase, Purchase::Subscribe { .. });
+        for existing in self.orders.values().filter_map(|o| o.stripe.as_ref()) {
+            if existing.customer != link.customer
+                || existing.sandbox != link.sandbox
+                || existing.checkout == link.checkout
+                || existing.invoice == link.invoice
+                || existing.line == link.line
+                || existing.charge == link.charge
+                || (initial && existing.subscription == link.subscription)
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        if tier.is_some() && !initial {
+            // Generation advances after each successful plan change. A later
+            // cancellation and resubscription cannot revive an earlier ID.
+            let current = self
+                .orders
+                .values()
+                .filter(|o| {
+                    o.invoice.state == State::Paid
+                        && matches!(o.purchase, Purchase::Subscribe { .. })
+                })
+                .max_by_key(|o| o.generation)
+                .and_then(|o| o.stripe.as_ref())
+                .ok_or(Error::Conflict)?;
+            if current.subscription != link.subscription {
+                return Err(Error::Conflict);
+            }
+        }
+        let mut next = self.clone();
+        let target = next.orders.get_mut(&link.key).ok_or(Error::NotFound)?;
+        target.stripe = Some(link);
+        self.commit(next, ctx)
+    }
+
+    pub fn notify_stripe(
+        &mut self,
+        ctx: &Context,
+        link: StripeLink,
+        mut input: Notification,
+    ) -> Result<View, Error> {
+        let (key, payment) = input.event.invoice().ok_or(Error::Invalid)?;
+        if link.account != ctx.account
+            || link.key != key
+            || payment.is_some_and(|id| id != link.intent)
+            || self.stripe_link(key) != Some(&link)
+        {
+            return Err(Error::Conflict);
+        }
+        // The API balance may have settled since the first delivery. Replay
+        // the original flag only. All other fields must still match exactly.
+        if let (
+            Some(Event::Paid {
+                settled: original, ..
+            }),
+            Event::Paid { settled, .. },
+        ) = (self.deliveries.get(&input.delivery), &mut input.event)
+        {
+            *settled = *original;
+        }
+        self.reconcile(ctx, input)
+    }
+}
