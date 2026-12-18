@@ -1804,6 +1804,29 @@ fn a_ledger_without_a_correction_the_access_file_recorded_fails_closed_and_chang
 }
 
 #[test]
+fn matching_balances_do_not_excuse_missing_released_receipts() {
+    let t = TestStore::new("matching_balances_do_not_excuse_missing_released_receipts");
+    let store = accounts(&t);
+    let name = "team-released";
+    let mut a = team(&store, name, "own", &["mia"], monthly(CENT));
+    let k = key(&mut a, "mia", Scope::All);
+    a.hold(&k, &req("mine"), &model_hold(CENT)).unwrap();
+    a.release(&req("mine"), &evt("free"), ReleaseReason::NotDispatched)
+        .unwrap();
+    drop(a);
+    let db = rusqlite::Connection::open(t.file(name)).unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM entry WHERE kind IN ('hold','release')", [])
+            .unwrap(),
+        2
+    );
+    drop(db);
+    let before = files(&t, name);
+    unreconciled(id(store.open(&acct(name))));
+    assert_eq!(files(&t, name), before);
+}
+
+#[test]
 fn matching_checkpoints_do_not_excuse_missing_receipts() {
     let t = TestStore::new("matching_checkpoints_do_not_excuse_missing_receipts");
     let store = accounts(&t);
