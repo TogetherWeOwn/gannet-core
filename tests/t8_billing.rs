@@ -69,6 +69,20 @@ impl Account {
         delivery: &str,
         event: Event,
     ) -> Result<View, Error> {
+        let returned = match &event {
+            Event::Refund { amount, .. } => *amount,
+            _ => self.book.report().unwrap().refunds,
+        };
+        self.observe(link, delivery, event, returned)
+    }
+
+    fn observe(
+        &mut self,
+        link: Option<&StripeLink>,
+        delivery: &str,
+        event: Event,
+        returned: Amount,
+    ) -> Result<View, Error> {
         let before = serde_json::to_vec(&self.book).unwrap();
         let input = Notification {
             delivery: delivery.into(),
@@ -79,7 +93,9 @@ impl Account {
             price_version: PRICE_VERSION.into(),
         };
         let result = match link {
-            Some(link) => self.book.notify_stripe(&self.ctx, link.clone(), input),
+            Some(link) => self
+                .book
+                .notify_stripe(&self.ctx, link.clone(), input, returned),
             None => self.book.notify(&self.ctx, input),
         };
         match &result {
@@ -671,4 +687,55 @@ fn stripe_addition_must_reference_the_paid_subscription_and_grants_once() {
         assert_eq!((v.monthly, v.seats, v.stock.units), (money(15750), 2, 2));
     }
     assert_eq!(a.book.report().unwrap().gross, money(15000));
+}
+
+#[test]
+fn stripe_refund_total_is_rechecked_in_the_writer() {
+    let mut a = Account::new();
+    let link = stripe_topup("wallet");
+    a.checkout(
+        "wallet",
+        Purchase::Topup {
+            amount: money(20000),
+        },
+        20000,
+        20400,
+        0,
+    );
+    a.register(&link).unwrap();
+    let paid = payment(&link, 610, true);
+    assert_eq!(
+        a.observe(Some(&link), "evt_paid", paid.clone(), money(10000))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let refund = |id: &str| Event::Refund {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: id.to_owned(),
+        amount: money(10000),
+    };
+    for id in ["evt_a", "evt_retry"] {
+        a.observe(Some(&link), id, refund("re_a"), money(10000))
+            .unwrap();
+    }
+    assert_eq!(
+        a.observe(Some(&link), "evt_b", refund("re_b"), money(10000))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(a.book.report().unwrap().refunds, money(10000));
+    assert_eq!(
+        a.observe(Some(&link), "evt_paid", paid.clone(), money(0))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    a.observe(Some(&link), "evt_b", refund("re_b"), money(20000))
+        .unwrap();
+    let view = a
+        .observe(Some(&link), "evt_paid", paid, money(20000))
+        .unwrap();
+    assert_eq!(view.invoices[0].state, State::Refunded);
+    assert_eq!((view.wallet, view.liability), (money(0), money(0)));
+    assert_eq!(a.book.report().unwrap().net_pico, -6_100_000_000_000);
 }

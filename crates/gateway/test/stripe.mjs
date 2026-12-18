@@ -61,6 +61,7 @@ async function begin(rt, row, makeOwner) {
     assert.deepEqual([cash.gross, cash.fees, cash.refunds, cash.net_pico, cash.pending_net, cash.suspense_pico],
       [usd(gross), usd(fee), usd(refund), pico(gross - fee - refund), usd(settled ? 0 : gross - fee), '0']);
     assert.equal(l.entries.length, state === 'refunded' && row.tag !== 'early' ? 2 : Number(credit > 0));
+    assert.equal(v.burst_enabled, false);
     assert.equal(v.invoices.length, 1);
     const [invoice] = v.invoices;
     assert.deepEqual([invoice.key, invoice.state, invoice.due, invoice.settled, invoice.refund],
@@ -88,6 +89,10 @@ async function refusals(rt, c) {
   await register({ ...s.link, amount: usd(1) }, 409);
   await register();
   await register({ ...s.link, intent: 'pi_wrong' }, 409);
+  await rt.system(c.account, 'billing/event', {
+    delivery: 'evt_normalized', account: c.account, currency: 'USD', price_version: '2026-12-18',
+    event: { op: 'paid', key: s.link.key, payment: s.link.intent, settled: true, amount: s.link.amount, fee: usd(c.row.fee) },
+  }, 409);
   const controls = [
     ['account', { id: 'acct_elsewhere' }],
     ['webhook_endpoints/we_test', { status: 'disabled' }],
@@ -95,6 +100,8 @@ async function refusals(rt, c) {
     ['customers/' + s.customer.id, { metadata: {} }],
     ['checkout/sessions/' + s.session.id, { invoice: null }],
     ['subscriptions/' + s.subscription.id, { customer: 'cus_other' }],
+    ['subscriptions/' + s.subscription.id, { latest_invoice: 'in_other' }],
+    ['checkout/sessions/' + s.session.id, { payment_intent: 'pi_other' }],
     ['invoices/' + s.invoice.id, { amount_paid: s.link.quantity }],
     ['invoices/' + s.invoice.id, { lines: { ...s.invoice.lines, has_more: true } }],
     ['invoices/' + s.invoice.id, { lines: { ...s.invoice.lines, data: [{ ...s.invoice.lines.data[0], price: null }] } }],
@@ -116,6 +123,7 @@ async function refusals(rt, c) {
 async function pay(rt, c) {
   const { sale: s, compare, register, row } = c;
   await register();
+  rt.records.set('events/' + s.event.id, { ...structuredClone(s.event), pending_webhooks: 1 });
   await rt.send(notice(s, 'checkout.session.completed', 'checkout'), 200, { rotate: true });
   if (row.tier) await rt.send(notice(s, 'customer.subscription.updated', 'subscription'));
   await compare('pending');
@@ -140,6 +148,60 @@ async function refund(rt, c, early) {
   await rt.send(s.event);
   await compare('refunded', true);
   console.log('M7 ' + row.tag + ' refund expected/actual liability=0/0 net_pico=' + pico(-row.fee) + ' late paid=0');
+}
+
+// Only the internal scheduler can open a reload or advance the term. The
+// processor path must still confirm each paid or failed invoice independently.
+async function closeTerm(rt, { account, call, row, sale }) {
+  const view = () => call({ op: 'view' });
+  const schedule = (event, status) => rt.system(account, 'billing/event', {
+    delivery: randomUUID(), account, event, currency: 'USD', price_version: '2026-12-18', clock_ms: event.end_ms,
+  }, status);
+  const configure = async () => call({ op: 'configure', key: randomUUID(), amount: usd(wallet.cents),
+    cap: usd(wallet.cents) }, (await view()).revision);
+  async function attempt(index) {
+    const key = randomUUID();
+    await schedule({ op: 'trigger', key });
+    const refill = makeSale({ ...wallet, account, key, tag: row.tag + '_reload' + index });
+    rt.publish(refill);
+    await rt.system(account, 'billing/stripe-link', refill.link);
+    return refill;
+  }
+  await configure();
+  for (let i = 1; i <= 3; i++) {
+    const failed = await attempt(i);
+    Object.assign(failed.session, { payment_status: 'unpaid' });
+    Object.assign(failed.invoice, { paid: false, status: 'open', amount_paid: 0, amount_remaining: wallet.cents });
+    Object.assign(failed.intent, { status: 'requires_payment_method', amount_received: 0 });
+    await rt.send(notice(failed, 'invoice.payment_failed', 'failed' + i));
+    await rt.send(notice(failed, 'payment_intent.payment_failed', 'retry' + i));
+    const v = await view();
+    assert.deepEqual([v.wallet, v.reload.spent, v.reload.declines, v.reload.enabled], [usd(0), usd(0), i, i < 3]);
+    assert.equal((await rt.system(account, 'billing/report')).gross, usd(row.cents));
+  }
+  assert.equal((await schedule({ op: 'trigger', key: randomUUID() }, 409)).error, 'reload_disabled');
+  await configure();
+  const refill = await attempt(4);
+  refill.balance.status = 'available';
+  await rt.send(refill.event);
+  await rt.send(notice(refill, 'payment_intent.succeeded', 'refill'));
+  const paid = await view();
+  assert.deepEqual([paid.reload.spent, paid.reload.cap, paid.wallet, paid.monthly, paid.liability],
+    [usd(wallet.cents), usd(wallet.cents), usd(wallet.grant), usd(row.grant), usd(row.grant + wallet.grant)]);
+  const end = { op: 'boundary', key: randomUUID(), end_ms: paid.renew_at_ms };
+  await schedule(end);
+  await schedule(end);
+  await rt.send(sale.event);
+  await rt.send(refill.event);
+  const v = await view();
+  assert.deepEqual([v.tier, v.monthly, v.wallet, v.liability, v.reload.enabled], [null, usd(0), usd(wallet.grant), usd(wallet.grant), false]);
+  const l = await rt.system(account, 'ledger/state');
+  assert.deepEqual([l.balance.monthly, l.balance.wallet, l.entries.length], [v.monthly, v.wallet, 3]);
+  const report = await rt.system(account, 'billing/report');
+  const gross = row.cents + wallet.cents, fees = row.fee + wallet.fee;
+  assert.deepEqual([report.gross, report.fees, report.net_pico, report.pending_net, report.suspense_pico],
+    [usd(gross), usd(fees), pico(gross - fees), usd(0), '0']);
+  console.log('M7 ' + row.tier + ' declines=3 cap=200 after cancellation monthly/wallet expected=0/204 actual=' + v.monthly + '/' + v.wallet);
 }
 
 export async function runPaired(makeOwner) {
@@ -180,6 +242,8 @@ export async function runPaired(makeOwner) {
     const stock = await rt.system('billing', 'capacity/inventory', { seats: 6 });
     assert.equal(stock.reserved, 6);
     console.log('M7 reopened replay and cancellation expected/actual reserved=6/6 one grant per payment');
+    for (const c of paid.filter(c => c.row.tier)) await closeTerm(rt, c);
+    assert.equal((await rt.system('billing', 'capacity/inventory', { seats: 6 })).reserved, 0);
     await refund(rt, paid.find(c => c.row.tag === 'wallet'), false);
     const early = await begin(rt, cases.at(-1), makeOwner);
     await early.register();

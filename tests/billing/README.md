@@ -2,6 +2,8 @@
 
 The scenario uses synthetic USD only. The private [receiver](../../crates/gateway/src/stripe.rs) accepts signed fictional Stripe snapshots through an in-process service binding. No external delivery is configured. No checkout calls a processor. The server requires synthetic mode, a private owner signing key different from the system signing key, and a provisioned fictional account. The shared seat pool starts empty.
 
+See the [private paired procedure](stripe.md) for controlled API records, signature checks and linked storage recovery.
+
 ## Checks on a changed revision
 
 The existing private workflow runs both jobs. The commands below identify the checks in that workflow.
@@ -26,7 +28,7 @@ The existing private workflow runs both jobs. The commands below identify the ch
 
 Inside one account transaction the Worker stores the billing snapshot, reference for each revision, spend cutoff, plan change and exact ledger deltas. A space in the adjustment key excludes collisions with client event keys. The gateway keeps the shared capacity claim until an equal or newer account revision reconciles it. A timeout alone never gives that unit to someone else. A stuck provisional claim needs the same checkout or a later account revision.
 
-Before a rollback, pause writers and retain every account and pool together. Unmanaged schema 2 accounts still work. A managed account marks itself `2+billing-v1`. The previous Worker refuses this marker. Do not remove it. The hosted drill saves a pre-billing copy, posts a payment, checks downgrade refusal, restores the copy, replays the payment twice, damages only the copied checkpoint and checks refusal. It removes the scratch copy and resumes the intact writer. No native paired schema changed. The previous rc.4 receipt reader and the native paired rollback checks remain in the base suite.
+Before a rollback, pause writers and retain every account and pool together. Unmanaged schema 2 accounts still work. A managed account marks itself `2+billing-v1` until the first private processor registration advances it to `2+billing-v2`. The previous Worker refuses this marker. Do not remove it. The hosted drill saves a pre-billing copy, posts a payment, checks downgrade refusal, restores the copy, replays the payment twice, damages only the copied checkpoint and checks refusal. It removes the scratch copy and resumes the intact writer. No native paired schema changed. The previous rc.4 receipt reader and the native paired rollback checks remain in the base suite.
 
 ## Limits of this evidence
 

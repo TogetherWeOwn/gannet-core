@@ -754,17 +754,18 @@ impl Account {
                 let key: String = from_wire(body.as_bytes())?;
                 let link = self.tx(move || {
                     billing::load(&sql)?
-                        .and_then(|b| b.stripe_registration(&key))
+                        .and_then(|b| b.stripe_link(&key).cloned())
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;
                 Ok(json(200, &link)?)
             }
             "stripe/apply" if crate::synthetic(&self.env) => {
-                let (link, event): (StripeLink, Notification) = from_wire(body.as_bytes())?;
+                let (link, event, returned): (StripeLink, Notification, Amount) =
+                    from_wire(body.as_bytes())?;
                 let view = self.tx(move || {
                     let reference = Some(format!("event {}", event.delivery));
                     billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
-                        book.notify_stripe(ctx, link, event)
+                        book.notify_stripe(ctx, link, event, returned)
                     })
                 })?;
                 Ok(json(200, &view)?)

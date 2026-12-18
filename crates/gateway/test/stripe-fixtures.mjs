@@ -22,7 +22,7 @@ export function makeSale({ account, key, tier = null, quantity = 1, cents, fee, 
     session: {
       ...purchase, object: 'checkout.session', id: link.checkout, mode: tier ? 'subscription' : 'payment',
       status: 'complete', payment_status: 'paid', amount_total: cents, client_reference_id: key,
-      subscription: link.subscription, metadata: metadata(),
+      subscription: link.subscription, payment_intent: tier ? null : link.intent, metadata: metadata(),
     },
     invoice: {
       ...usd, object: 'invoice', id: link.invoice, customer: link.customer, subscription: link.subscription,

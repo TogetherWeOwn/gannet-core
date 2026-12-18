@@ -64,11 +64,6 @@ impl Billing {
         self.orders.get(key)?.stripe.as_ref()
     }
 
-    pub fn stripe_registration(&self, key: &str) -> Option<(StripeLink, Amount)> {
-        let order = self.orders.get(key)?;
-        Some((order.stripe.clone()?, order.invoice.refund))
-    }
-
     pub fn has_stripe_links(&self) -> bool {
         self.orders.values().any(|o| o.stripe.is_some())
     }
@@ -154,12 +149,28 @@ impl Billing {
         ctx: &Context,
         link: StripeLink,
         mut input: Notification,
+        charge_refunded: Amount,
     ) -> Result<View, Error> {
         let (key, payment) = input.event.invoice().ok_or(Error::Invalid)?;
         if link.account != ctx.account
             || link.key != key
             || payment.is_some_and(|id| id != link.intent)
             || self.stripe_link(key) != Some(&link)
+        {
+            return Err(Error::Conflict);
+        }
+        // Recheck the processor total inside the writer. Two individually
+        // plausible refunds must not debit more than the charge has returned.
+        let prior = self.orders.get(key).ok_or(Error::NotFound)?.invoice.refund;
+        let reconciled = match &input.event {
+            Event::Refund { refund, amount, .. } if !self.refunds.contains_key(refund) => {
+                prior.checked_add(*amount)?
+            }
+            _ => prior,
+        };
+        if charge_refunded > link.amount
+            || reconciled > charge_refunded
+            || (reconciled != charge_refunded && !matches!(input.event, Event::Refund { .. }))
         {
             return Err(Error::Conflict);
         }

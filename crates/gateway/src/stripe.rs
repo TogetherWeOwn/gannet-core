@@ -76,14 +76,12 @@ fn signed(header: &str, body: &str, now: u64, keys: &[String]) -> bool {
         let Some((kind, value)) = field.trim().split_once('=') else {
             return false;
         };
-        match kind {
-            "t" => {
-                if time.replace(value).is_some() {
-                    return false;
-                }
+        if kind == "t" {
+            if time.replace(value).is_some() {
+                return false;
             }
-            "v1" if value.len() == 64 => signatures.push(value),
-            _ => {}
+        } else if kind == "v1" && value.len() == 64 {
+            signatures.push(value);
         }
     }
     let Some(timestamp) = time else { return false };
@@ -252,11 +250,20 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
             .as_array()
             .is_some_and(|v| v.iter().any(|k| k == kind)),
     )?;
-    require(api.object("events", "event", event_id).await? == event)?;
+    // Delivery counters can change while a retry is in flight. Compare the
+    // immutable snapshot and identity instead of mutable transport fields.
+    let recorded = api.object("events", "event", event_id).await?;
+    let created = event["created"].as_u64().ok_or(Reject::Mismatch)?;
+    fields(
+        &recorded,
+        json!({"account":config.sandbox,"api_version":VERSION,"type":kind,"created":created}),
+    )?;
+    require(recorded["data"]["object"] == *snapshot)?;
     let metadata = &snapshot["metadata"];
     let account: AccountId =
         serde_json::from_value(metadata["gannet_account"].clone()).map_err(|_| Reject::Mismatch)?;
     let key = metadata["gannet_order"].as_str().ok_or(Reject::Mismatch)?;
+    require(config.customers.values().any(|id| id == &account))?;
     let stub = env
         .durable_object("ACCOUNT")
         .and_then(|ns| ns.get_by_name(account.as_str()))
@@ -267,16 +274,15 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         account,
         authorization: None,
     };
-    let (link, returned): (StripeLink, Amount) =
-        gate.call("stripe/link", &key).await.map_err(|e| {
-            if e.status >= 500 {
-                Reject::Unavailable
-            } else {
-                Reject::Mismatch
-            }
-        })?;
+    let link: StripeLink = gate.call("stripe/link", &key).await.map_err(|e| {
+        if e.status >= 500 {
+            Reject::Unavailable
+        } else {
+            Reject::Mismatch
+        }
+    })?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
-    let Some(change) = reconcile(&api, &link, kind, snapshot, returned).await? else {
+    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot).await? else {
         return Ok(());
     };
     let delivery = Notification {
@@ -287,7 +293,8 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         event: change,
         clock_ms: None,
     };
-    let input = serde_json::to_string(&(link, delivery)).map_err(|_| Reject::Malformed)?;
+    let input =
+        serde_json::to_string(&(link, delivery, returned)).map_err(|_| Reject::Malformed)?;
     let response = inventory::dispatch(gate, "stripe/apply", input)
         .await
         .map_err(|_| Reject::Unavailable)?;
@@ -351,16 +358,22 @@ async fn validate_purchase(api: &Api, link: &StripeLink, cents: u64) -> Check<Va
         &session,
         json!({
             "customer":link.customer,"client_reference_id":link.key,"currency":"usd",
-            "invoice":link.invoice,"payment_intent":link.intent,"subscription":link.subscription,
+            "invoice":link.invoice,"subscription":link.subscription,
             "amount_total":cents,"mode":if link.tier.is_some() {"subscription"} else {"payment"}
         }),
+    )?;
+    // A subscription session can leave the intent on the invoice only.
+    require(
+        session["payment_intent"] == link.intent
+            || (link.subscription.is_some() && session.get("payment_intent") == Some(&Value::Null)),
     )?;
     if let Some(sub) = &link.subscription {
         let subscription = api.object("subscriptions", "subscription", sub).await?;
         fields(
             &subscription,
-            json!({"customer":link.customer,"currency":"usd"}),
+            json!({"customer":link.customer,"currency":"usd","latest_invoice":link.invoice}),
         )?;
+        metadata(&subscription, link)?;
         let item = single(&subscription["items"])?;
         fields(
             item,
@@ -374,10 +387,16 @@ async fn validate_purchase(api: &Api, link: &StripeLink, cents: u64) -> Check<Va
 async fn refund_event(
     api: &Api,
     link: &StripeLink,
-    refund_id: &str,
+    snapshot: &Value,
     refunded: u64,
 ) -> Check<Event> {
+    let refund_id = name(&snapshot["id"], "re_")?;
     let refund = api.object("refunds", "refund", refund_id).await?;
+    fields(
+        snapshot,
+        json!({"object":"refund","amount":refund["amount"],"currency":"usd",
+        "charge":link.charge,"payment_intent":link.intent,"livemode":false}),
+    )?;
     metadata(&refund, link)?;
     fields(
         &refund,
@@ -409,8 +428,7 @@ async fn reconcile(
     link: &StripeLink,
     kind: &str,
     snapshot: &Value,
-    returned: Amount,
-) -> Check<Option<Event>> {
+) -> Check<Option<(Event, Amount)>> {
     metadata(snapshot, link)?;
     let cents = link.amount.pico() / CENT;
     require(amount(cents)? == link.amount)?;
@@ -511,7 +529,7 @@ async fn reconcile(
                     Some("requires_payment_method" | "canceled")
                 ) && intent["amount_received"] == 0,
             )?;
-            return Ok(Some(Event::Failed { key }));
+            return Ok(Some((Event::Failed { key }, Amount::ZERO)));
         }
         "invoice.paid" => fields(
             snapshot,
@@ -535,9 +553,7 @@ async fn reconcile(
         &intent,
         json!({"status":"succeeded","latest_charge":link.charge,"amount_received":cents}),
     )?;
-    paid_event(api, link, kind, snapshot, cents, returned)
-        .await
-        .map(Some)
+    paid_event(api, link, kind, snapshot, cents).await.map(Some)
 }
 
 async fn paid_event(
@@ -546,8 +562,7 @@ async fn paid_event(
     kind: &str,
     snapshot: &Value,
     cents: u64,
-    returned: Amount,
-) -> Check<Event> {
+) -> Check<(Event, Amount)> {
     let charge = api.object("charges", "charge", &link.charge).await?;
     metadata(&charge, link)?;
     fields(
@@ -575,13 +590,11 @@ async fn paid_event(
     require(refunded <= cents && charge["refunded"] == (refunded == cents))?;
     let key = link.key.clone();
     let payment = link.intent.clone();
-    match kind {
-        "refund.created" | "refund.updated" => {
-            refund_event(api, link, name(&snapshot["id"], "re_")?, refunded).await
-        }
+    let change = match kind {
+        "refund.created" | "refund.updated" => refund_event(api, link, snapshot, refunded).await,
         "charge.refunded" => {
             let item = single(&charge["refunds"])?;
-            refund_event(api, link, name(&item["id"], "re_")?, refunded).await
+            refund_event(api, link, item, refunded).await
         }
         "charge.updated" => {
             require(settled)?;
@@ -591,17 +604,14 @@ async fn paid_event(
                 net: amount(cents - fee)?,
             })
         }
-        "invoice.paid" | "payment_intent.succeeded" => {
-            // A paid snapshot taken before a return cannot issue fresh credit.
-            require(amount(refunded)? == returned)?;
-            Ok(Event::Paid {
-                key,
-                payment,
-                amount: link.amount,
-                fee: amount(fee)?,
-                settled,
-            })
-        }
+        "invoice.paid" | "payment_intent.succeeded" => Ok(Event::Paid {
+            key,
+            payment,
+            amount: link.amount,
+            fee: amount(fee)?,
+            settled,
+        }),
         _ => Err(Reject::Mismatch),
-    }
+    }?;
+    Ok((change, amount(refunded)?))
 }

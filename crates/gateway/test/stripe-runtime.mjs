@@ -64,7 +64,7 @@ export function runtime(plans, accounts) {
         ],
         durableObjects: { ACCOUNT: { className: 'Account', useSQLite: true }, CAPACITY: { className: 'Capacity', useSQLite: true } },
         bindings: {
-          GANNET_MODE: 'synthetic', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
+          GANNET_MODE: 'synthetic', CLOCK: 'controlled', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
           STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
         },
         serviceBindings: { STRIPE_TEST_API: lookup },
