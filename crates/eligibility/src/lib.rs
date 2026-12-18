@@ -20,6 +20,11 @@ macro_rules! id {
     };
 }
 
+#[cfg(test)]
+extern crate self as gannet_eligibility;
+#[cfg(test)]
+mod tests;
+
 pub mod book;
 pub mod cash;
 pub mod evidence;
