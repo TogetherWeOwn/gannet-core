@@ -169,6 +169,21 @@ fn identical_team_names_race_without_crossing_tenants() {
     .unwrap();
     drop((a, b));
 
+    let acme = DisplayName::parse("Acme Robotics").unwrap();
+    for (owner, kind) in [("bob", AccountKind::Team), ("ann", AccountKind::Personal)] {
+        let takeover = accounts.create(&acct("team-acme-a"), kind, &user(owner), &acme);
+        assert!(
+            matches!(takeover, Err(AccessError::Conflict)),
+            "{:?}",
+            takeover.err()
+        );
+    }
+    drop(
+        accounts
+            .create(&acct("team-acme-a"), AccountKind::Team, &user("ann"), &acme)
+            .unwrap(),
+    );
+
     const ROUNDS: usize = 4;
     let barrier = Arc::new(Barrier::new(8));
     let race = |account: &'static str, request: String, key: ApiKey| {
