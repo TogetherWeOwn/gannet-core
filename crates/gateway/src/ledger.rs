@@ -1,0 +1,642 @@
+//! The M1 ledger on Durable Object SQLite: the same `src/schema.sql`, entry rows,
+//! fingerprints and receipt v1 JSON as `gannet_core::ledger`, with every integer
+//! crossing the JS binding through `crate::exact`. Callers wrap each operation in one
+//! `transactionSync`. Two deliberate differences from the native ledger:
+//!
+//! - A hold may reserve a burst surcharge that only the wallet pays (workbook
+//!   "Overage": the base uses monthly credit then wallet, the surcharge uses the wallet).
+//! - `mark_pending` on a settled or released hold is an error, not the resolution.
+
+use gannet_core::catalog::{Catalog, Item, PriceError, Usage};
+use gannet_core::money::{Amount, Overflow};
+use gannet_core::receipt::{
+    AccountId, Balance, DenyReason, EventKey, PendingReason, Receipt, ReceiptContract,
+    ReleaseReason, RequestKey, Split, Status,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use worker::{SqlStorage, SqlStorageValue};
+
+use crate::exact::{self, int};
+use crate::limits::{self, Band};
+
+pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
+
+#[derive(Debug, thiserror::Error)]
+pub enum LedgerError {
+    #[error("the key was already used with a different payload")]
+    Conflict,
+    #[error("unknown request")]
+    UnknownRequest,
+    #[error("unknown price version")]
+    UnknownPriceVersion,
+    #[error("unknown item")]
+    UnknownItem,
+    #[error("usage does not match the held item")]
+    UsageMismatch,
+    #[error("usage exceeds the hold")]
+    UsageExceedsHold,
+    #[error("the hold is already settled or released")]
+    Resolved,
+    #[error("invalid request")]
+    InvalidRequest,
+    #[error("amount overflow")]
+    Overflow,
+    #[error("ledger invariant broken")]
+    Invariant,
+    #[error("the account file belongs to another account")]
+    WrongAccount,
+    #[error("storage: {0}")]
+    Storage(String),
+}
+
+impl From<worker::Error> for LedgerError {
+    fn from(e: worker::Error) -> LedgerError {
+        let text = e.to_string();
+        if text.contains("integer overflow") {
+            LedgerError::Overflow
+        } else {
+            LedgerError::Storage(text)
+        }
+    }
+}
+
+impl From<Overflow> for LedgerError {
+    fn from(_: Overflow) -> LedgerError {
+        LedgerError::Overflow
+    }
+}
+
+impl From<PriceError> for LedgerError {
+    fn from(e: PriceError) -> LedgerError {
+        match e {
+            PriceError::UnknownItem => LedgerError::UnknownItem,
+            PriceError::UsageMismatch => LedgerError::UsageMismatch,
+            PriceError::Overflow(_) => LedgerError::Overflow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Monthly,
+    Wallet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credit {
+    pub source: Source,
+    pub amount: Amount,
+}
+
+/// `max` is the whole reservation. `surcharge` is the part of it only the wallet may pay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    pub price_version: String,
+    pub item: Item,
+    pub max: Amount,
+    pub surcharge: Amount,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Credit,
+    Hold,
+    Deny,
+    Pending,
+    Settle,
+    Release,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Credit => "credit",
+            Kind::Hold => "hold",
+            Kind::Deny => "deny",
+            Kind::Pending => "pending",
+            Kind::Settle => "settle",
+            Kind::Release => "release",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Deltas {
+    monthly_available: i64,
+    monthly_held: i64,
+    wallet_available: i64,
+    wallet_held: i64,
+}
+
+struct Entry<'a> {
+    event_key: &'a str,
+    fingerprint: String,
+    kind: Kind,
+    hold_seq: Option<i64>,
+    deltas: Deltas,
+}
+
+struct Head {
+    request: RequestKey,
+    event: EventKey,
+    price_version: String,
+    item: Item,
+}
+
+enum Found {
+    Held {
+        seq: i64,
+        split: Split,
+        receipt: Receipt,
+    },
+    Denied(Receipt),
+}
+
+#[derive(Deserialize)]
+struct SeqRow {
+    #[serde(deserialize_with = "exact::de")]
+    seq: i64,
+}
+
+#[derive(Deserialize)]
+struct ExistingRow {
+    fingerprint: String,
+    receipt: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HoldRow {
+    #[serde(deserialize_with = "exact::de")]
+    seq: i64,
+    receipt: String,
+}
+
+#[derive(Deserialize)]
+struct ReceiptRow {
+    receipt: String,
+}
+
+#[derive(Deserialize)]
+struct SumRow {
+    #[serde(deserialize_with = "exact::de")]
+    monthly: i64,
+    #[serde(deserialize_with = "exact::de")]
+    monthly_held: i64,
+    #[serde(deserialize_with = "exact::de")]
+    wallet: i64,
+    #[serde(deserialize_with = "exact::de")]
+    wallet_held: i64,
+}
+
+#[derive(Deserialize)]
+struct AccountRow {
+    account: String,
+}
+
+#[derive(Clone)]
+pub struct Ledger {
+    sql: SqlStorage,
+    account: AccountId,
+    now_ms: i64,
+}
+
+impl Ledger {
+    /// Creates the M1 tables on first use and binds the file to one account.
+    pub fn open(sql: &SqlStorage, account: &AccountId, now_ms: i64) -> Result<Ledger, LedgerError> {
+        let rows: Vec<AccountRow> = sql
+            .exec("SELECT account FROM account WHERE id = 1", None)?
+            .to_array()?;
+        match rows.first() {
+            None => {
+                sql.exec(
+                    "INSERT INTO account (id, account) VALUES (1, ?1)",
+                    vec![account.as_str().into()],
+                )?;
+            }
+            Some(row) if row.account != account.as_str() => return Err(LedgerError::WrongAccount),
+            Some(_) => {}
+        }
+        Ok(Ledger {
+            sql: sql.clone(),
+            account: account.clone(),
+            now_ms,
+        })
+    }
+
+    pub fn credit(&self, event: &EventKey, credit: &Credit) -> Result<Balance, LedgerError> {
+        if credit.amount == Amount::ZERO {
+            return Err(LedgerError::InvalidRequest);
+        }
+        let amount = signed(credit.amount);
+        let deltas = match credit.source {
+            Source::Monthly => Deltas {
+                monthly_available: amount,
+                ..Deltas::default()
+            },
+            Source::Wallet => Deltas {
+                wallet_available: amount,
+                ..Deltas::default()
+            },
+        };
+        let entry = Entry {
+            event_key: event.as_str(),
+            fingerprint: fingerprint(
+                json!({ "op": "credit", "source": credit.source, "amount": credit.amount }),
+            ),
+            kind: Kind::Credit,
+            hold_seq: None,
+            deltas,
+        };
+        self.insert(&entry)?;
+        self.balance()
+    }
+
+    pub fn hold(&self, request: &RequestKey, hold: &Hold) -> Result<Receipt, LedgerError> {
+        if hold.max == Amount::ZERO || hold.surcharge > hold.max {
+            return Err(LedgerError::InvalidRequest);
+        }
+        let catalog =
+            Catalog::for_version(&hold.price_version).ok_or(LedgerError::UnknownPriceVersion)?;
+        if !catalog.has_item(&hold.item) {
+            return Err(LedgerError::UnknownItem);
+        }
+        let mut payload = json!({
+            "op": "hold",
+            "price_version": hold.price_version,
+            "item": hold.item,
+            "max": hold.max,
+        });
+        if hold.surcharge != Amount::ZERO {
+            payload["surcharge"] = json!(hold.surcharge);
+        }
+        let before = self.balance()?;
+        let base = hold
+            .max
+            .checked_sub(hold.surcharge)
+            .ok_or(LedgerError::Invariant)?;
+        let monthly = base.min(before.monthly);
+        let wallet = hold
+            .max
+            .checked_sub(monthly)
+            .ok_or(LedgerError::Invariant)?;
+        let (kind, deltas, status) = if hold.max > before.spendable || wallet > before.wallet {
+            let status = Status::Denied {
+                reason: DenyReason::InsufficientFunds,
+                required: hold.max,
+                spendable: before.spendable,
+            };
+            (Kind::Deny, Deltas::default(), status)
+        } else {
+            let deltas = Deltas {
+                monthly_available: -signed(monthly),
+                monthly_held: signed(monthly),
+                wallet_available: -signed(wallet),
+                wallet_held: signed(wallet),
+            };
+            let held = Split::new(monthly, wallet)?;
+            (Kind::Hold, deltas, Status::Held { held })
+        };
+        let entry = Entry {
+            event_key: request.as_str(),
+            fingerprint: fingerprint(payload),
+            kind,
+            hold_seq: None,
+            deltas,
+        };
+        let head = Head {
+            request: request.clone(),
+            event: request.into(),
+            price_version: hold.price_version.clone(),
+            item: hold.item.clone(),
+        };
+        self.record(&entry, head, status)
+    }
+
+    /// Charges the banded lines. The surcharge comes from the wallet hold, the base from
+    /// the monthly hold first.
+    pub fn settle(
+        &self,
+        request: &RequestKey,
+        event: &EventKey,
+        usage: &Usage,
+        band: Band,
+    ) -> Result<Receipt, LedgerError> {
+        let mut payload = json!({ "op": "settle", "request": request, "usage": usage });
+        if band != Band::Base {
+            payload["band"] = json!(band);
+        }
+        let (hold_seq, held, hold) = match self.find_hold(request)? {
+            Found::Denied(receipt) => return Ok(receipt),
+            Found::Held {
+                seq,
+                split,
+                receipt,
+            } => (seq, split, receipt),
+        };
+        let catalog = Catalog::for_version(&hold.price_version).ok_or(LedgerError::Invariant)?;
+        let (lines, base_total) = limits::price(catalog, &hold.item, usage, band)?;
+        let total = limits::total(&lines)?;
+        if total > held.total {
+            return Err(LedgerError::UsageExceedsHold);
+        }
+        let surcharge = total
+            .checked_sub(base_total)
+            .ok_or(LedgerError::Invariant)?;
+        let monthly = base_total.min(held.monthly);
+        let wallet = total.checked_sub(monthly).ok_or(LedgerError::Invariant)?;
+        if wallet > held.wallet || surcharge > wallet {
+            return Err(LedgerError::UsageExceedsHold);
+        }
+        let charged = Split::new(monthly, wallet)?;
+        let released = Split::new(
+            held.monthly
+                .checked_sub(monthly)
+                .ok_or(LedgerError::Invariant)?,
+            held.wallet
+                .checked_sub(wallet)
+                .ok_or(LedgerError::Invariant)?,
+        )?;
+        let entry = Entry {
+            event_key: event.as_str(),
+            fingerprint: fingerprint(payload),
+            kind: Kind::Settle,
+            hold_seq: Some(hold_seq),
+            deltas: Deltas {
+                monthly_available: signed(released.monthly),
+                monthly_held: -signed(held.monthly),
+                wallet_available: signed(released.wallet),
+                wallet_held: -signed(held.wallet),
+            },
+        };
+        let status = Status::Settled {
+            lines,
+            charged,
+            released,
+        };
+        self.record(&entry, head(hold, event), status)
+    }
+
+    pub fn release(
+        &self,
+        request: &RequestKey,
+        event: &EventKey,
+        reason: ReleaseReason,
+    ) -> Result<Receipt, LedgerError> {
+        let payload = json!({ "op": "release", "request": request, "reason": reason });
+        let (hold_seq, held, hold) = match self.find_hold(request)? {
+            Found::Denied(receipt) => return Ok(receipt),
+            Found::Held {
+                seq,
+                split,
+                receipt,
+            } => (seq, split, receipt),
+        };
+        let entry = Entry {
+            event_key: event.as_str(),
+            fingerprint: fingerprint(payload),
+            kind: Kind::Release,
+            hold_seq: Some(hold_seq),
+            deltas: Deltas {
+                monthly_available: signed(held.monthly),
+                monthly_held: -signed(held.monthly),
+                wallet_available: signed(held.wallet),
+                wallet_held: -signed(held.wallet),
+            },
+        };
+        let status = Status::Released {
+            reason,
+            released: held,
+        };
+        self.record(&entry, head(hold, event), status)
+    }
+
+    pub fn mark_pending(
+        &self,
+        request: &RequestKey,
+        event: &EventKey,
+        reason: PendingReason,
+    ) -> Result<Receipt, LedgerError> {
+        let payload = json!({ "op": "pending", "request": request, "reason": reason });
+        let (hold_seq, held, hold) = match self.find_hold(request)? {
+            Found::Denied(receipt) => return Ok(receipt),
+            Found::Held {
+                seq,
+                split,
+                receipt,
+            } => (seq, split, receipt),
+        };
+        if self.resolution(hold_seq, Kind::Settle)?.is_some() {
+            return Err(LedgerError::Resolved);
+        }
+        let entry = Entry {
+            event_key: event.as_str(),
+            fingerprint: fingerprint(payload),
+            kind: Kind::Pending,
+            hold_seq: Some(hold_seq),
+            deltas: Deltas::default(),
+        };
+        let status = Status::Pending {
+            reason,
+            disputed: held,
+        };
+        self.record(&entry, head(hold, event), status)
+    }
+
+    pub fn balance(&self) -> Result<Balance, LedgerError> {
+        let row: SumRow = self
+            .sql
+            .exec(
+                "SELECT CAST(COALESCE(SUM(monthly_available), 0) AS TEXT) AS monthly,
+                        CAST(COALESCE(SUM(monthly_held), 0) AS TEXT) AS monthly_held,
+                        CAST(COALESCE(SUM(wallet_available), 0) AS TEXT) AS wallet,
+                        CAST(COALESCE(SUM(wallet_held), 0) AS TEXT) AS wallet_held
+                 FROM entry",
+                None,
+            )?
+            .one()?;
+        let monthly = unsigned(row.monthly)?;
+        let wallet = unsigned(row.wallet)?;
+        Ok(Balance {
+            monthly,
+            wallet,
+            held: unsigned(row.monthly_held)?.checked_add(unsigned(row.wallet_held)?)?,
+            spendable: monthly.checked_add(wallet)?,
+        })
+    }
+
+    pub fn receipts(&self, request: &RequestKey) -> Result<Vec<Receipt>, LedgerError> {
+        let rows: Vec<ReceiptRow> = self
+            .sql
+            .exec(
+                "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
+                 SELECT receipt FROM entry, h
+                 WHERE receipt IS NOT NULL AND (entry.seq = h.seq OR entry.hold_seq = h.seq)
+                 ORDER BY entry.seq",
+                vec![request.as_str().into()],
+            )?
+            .to_array()?;
+        rows.iter().map(|r| parse(&r.receipt)).collect()
+    }
+
+    /// Raw receipt JSON exactly as stored, for byte comparisons.
+    pub fn receipt_json(&self, event: &EventKey) -> Result<Option<String>, LedgerError> {
+        let rows: Vec<ExistingRow> = self
+            .sql
+            .exec(
+                "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1",
+                vec![event.as_str().into()],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().next().and_then(|r| r.receipt))
+    }
+
+    fn record(
+        &self,
+        entry: &Entry<'_>,
+        head: Head,
+        status: Status,
+    ) -> Result<Receipt, LedgerError> {
+        let seq = match self.insert(entry)? {
+            Inserted::New(seq) => seq,
+            Inserted::Existing(receipt) => return parse(&receipt.ok_or(LedgerError::Invariant)?),
+        };
+        let receipt = Receipt {
+            contract: ReceiptContract::V1,
+            account: self.account.clone(),
+            request: head.request,
+            event: head.event,
+            sequence: u64::try_from(seq).map_err(|_| LedgerError::Invariant)?,
+            recorded_at_ms: self.now_ms,
+            price_version: head.price_version,
+            item: head.item,
+            status,
+            balance: self.balance()?,
+        };
+        let json = serde_json::to_string(&receipt).map_err(|_| LedgerError::Invariant)?;
+        self.sql.exec(
+            "UPDATE entry SET receipt = ?1 WHERE seq = ?2",
+            vec![json.into(), int(seq)],
+        )?;
+        Ok(receipt)
+    }
+
+    /// The unique indexes in schema.sql still guard every insert; these reads give the
+    /// replay answer without parsing SQLite error text.
+    fn insert(&self, entry: &Entry<'_>) -> Result<Inserted, LedgerError> {
+        let existing: Vec<ExistingRow> = self
+            .sql
+            .exec(
+                "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1 ORDER BY seq LIMIT 1",
+                vec![entry.event_key.into()],
+            )?
+            .to_array()?;
+        if let Some(row) = existing.into_iter().next() {
+            return if row.fingerprint == entry.fingerprint {
+                Ok(Inserted::Existing(row.receipt))
+            } else {
+                Err(LedgerError::Conflict)
+            };
+        }
+        if let Some(hold_seq) = entry.hold_seq
+            && let Some(receipt) = self.resolution(hold_seq, entry.kind)?
+        {
+            return Ok(Inserted::Existing(Some(receipt)));
+        }
+        let d = entry.deltas;
+        let row: SeqRow = self
+            .sql
+            .exec(
+                "INSERT INTO entry (event_key, fingerprint, kind, hold_seq, monthly_available, monthly_held, wallet_available, wallet_held, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 RETURNING CAST(seq AS TEXT) AS seq",
+                vec![
+                    entry.event_key.into(),
+                    entry.fingerprint.as_str().into(),
+                    entry.kind.as_str().into(),
+                    entry.hold_seq.map_or(SqlStorageValue::Null, int),
+                    int(d.monthly_available),
+                    int(d.monthly_held),
+                    int(d.wallet_available),
+                    int(d.wallet_held),
+                    int(self.now_ms),
+                ],
+            )?
+            .one()?;
+        Ok(Inserted::New(row.seq))
+    }
+
+    fn resolution(&self, hold_seq: i64, kind: Kind) -> Result<Option<String>, LedgerError> {
+        let kinds = match kind {
+            Kind::Pending => "kind = 'pending'",
+            _ => "kind IN ('settle', 'release')",
+        };
+        let rows: Vec<ReceiptRow> = self
+            .sql
+            .exec(
+                &format!(
+                    "SELECT receipt FROM entry WHERE hold_seq = ?1 AND {kinds} ORDER BY seq LIMIT 1"
+                ),
+                vec![int(hold_seq)],
+            )?
+            .to_array()?;
+        Ok(rows.into_iter().next().map(|r| r.receipt))
+    }
+
+    fn find_hold(&self, request: &RequestKey) -> Result<Found, LedgerError> {
+        let rows: Vec<HoldRow> = self
+            .sql
+            .exec(
+                "SELECT CAST(seq AS TEXT) AS seq, receipt FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1",
+                vec![request.as_str().into()],
+            )?
+            .to_array()?;
+        let row = rows.into_iter().next().ok_or(LedgerError::UnknownRequest)?;
+        let receipt = parse(&row.receipt)?;
+        match receipt.status {
+            Status::Held { held } => Ok(Found::Held {
+                seq: row.seq,
+                split: held,
+                receipt,
+            }),
+            Status::Denied { .. } => Ok(Found::Denied(receipt)),
+            _ => Err(LedgerError::Invariant),
+        }
+    }
+}
+
+enum Inserted {
+    New(i64),
+    Existing(Option<String>),
+}
+
+fn head(hold: Receipt, event: &EventKey) -> Head {
+    Head {
+        request: hold.request,
+        event: event.clone(),
+        price_version: hold.price_version,
+        item: hold.item,
+    }
+}
+
+fn parse(json: &str) -> Result<Receipt, LedgerError> {
+    serde_json::from_str(json).map_err(|_| LedgerError::Invariant)
+}
+
+fn fingerprint(payload: serde_json::Value) -> String {
+    let digest =
+        Sha256::digest(serde_json::to_vec(&payload).expect("a JSON value always serializes"));
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn signed(amount: Amount) -> i64 {
+    amount.pico() as i64
+}
+
+fn unsigned(sum: i64) -> Result<Amount, LedgerError> {
+    u64::try_from(sum)
+        .map(|pico| Amount::from_pico(pico).expect("an i64 fits an Amount"))
+        .map_err(|_| LedgerError::Invariant)
+}

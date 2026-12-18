@@ -6,13 +6,22 @@ rust-version = "1.98"
 publish = false
 
 [dependencies]
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 thiserror = "2"
+
+[features]
+default = ["native"]
+# The rusqlite ledger and the contract generator. crates/gateway builds without them for Workers.
+native = ["dep:rusqlite", "dep:tempfile"]
+
+[[bin]]
+name = "gannet-contract"
+required-features = ["native"]
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }
