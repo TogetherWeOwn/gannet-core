@@ -143,8 +143,9 @@ impl Route {
 /// One shared quota. Its capacity counts once however many routes reach it, and every
 /// pool behind the same upstream is lost together. A refuted check on any route to it
 /// excludes it for that service, because contradictory evidence about one quota fails closed.
-/// A blank upstream id counts as unknown. Each route's `Upstream` check carries the basis
-/// for the pool's failure group.
+/// A blank upstream id counts as unknown, and so does one that any route's `Upstream`
+/// check refutes, for every service. Each route's `Upstream` check carries the basis for
+/// the pool's failure group. Ids are compared exactly, so callers must canonicalize them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool {
     pub id: PoolId,
@@ -191,7 +192,13 @@ impl Supply {
         let mut by_id = BTreeMap::new();
         let mut route_ids = BTreeSet::new();
         for mut pool in pools {
-            pool.upstream = pool.upstream.filter(|u| !u.0.trim().is_empty());
+            let contradicted = pool
+                .routes
+                .iter()
+                .any(|r| r.evidence.get(&RouteCheck::Upstream) == Some(&Evidence::Refuted));
+            pool.upstream = pool
+                .upstream
+                .filter(|u| !contradicted && !u.0.trim().is_empty());
             for route in &pool.routes {
                 if !route_ids.insert(route.id.clone()) {
                     return Err(InputError::DuplicateRoute(route.id.clone()));

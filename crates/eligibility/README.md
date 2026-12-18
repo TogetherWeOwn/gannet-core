@@ -37,7 +37,7 @@ cargo test --offline
 | `ROUTE_EVIDENCE_REFUTED` | A route check is refuted, so the route and its whole pool are excluded for that service. |
 | `ROUTE_COST_UNKNOWN` | A route has no cost, so the route is excluded. |
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
-| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or a blank one, so the pool is excluded. |
+| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, a blank one, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
 | `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
@@ -58,3 +58,5 @@ Route and pool exclusion reasons appear only when the service also has a `CAPACI
 - M5 and M7 own durable storage and concurrency. `commit` is a single-writer check-then-act. Plan downgrades belong to plan changes in M7.
 - M9 supplies real supplier evidence. Every fixture here is synthetic. A fixture with a `SupplierWritten` or `Measured` basis is shape-only: it tests how live-grade evidence flows through a decision and says nothing about any supplier.
 - A live authority comes from an explicit decision outside this crate. `PilotResults` stands for M12 live evidence, so expansion tiers stay held until that evidence exists.
+- This crate reads no citations, files or research results. Evidence arrives as typed values, so the boundary that builds them from M9 must label research and simulation rows with those bases and leave a check absent when its citation is blank or unverifiable.
+- That boundary must also canonicalize ids and check each authority's decision against its approval record. This crate treats only whitespace-blank text as absent. It compares ids exactly, so `syn-up-a` and `SYN-UP-A` count as two failure groups, and it accepts any other decision text.

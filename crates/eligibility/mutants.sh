@@ -65,8 +65,11 @@ mutant "pool with unknown capacity counted" src/supply.rs \
 	'Some(upstream) if capacity_known && eligible_routes > 0 && !refuted =>' \
 	'Some(upstream) if eligible_routes > 0 && !refuted =>'
 mutant "a blank upstream id counts as a failure group" src/supply.rs \
-	'pool.upstream = pool.upstream.filter(|u| !u.0.trim().is_empty());' \
-	''
+	'.filter(|u| !contradicted && !u.0.trim().is_empty());' \
+	'.filter(|_| !contradicted);'
+mutant "a refuted upstream counts for other services" src/supply.rs \
+	'.filter(|u| !contradicted && !u.0.trim().is_empty());' \
+	'.filter(|u| !u.0.trim().is_empty());'
 mutant "upstream identity needs no evidence" src/supply.rs \
 	'for &check in RouteCheck::required(&self.service) {' \
 	'for &check in RouteCheck::required(&self.service).iter().filter(|c| **c != RouteCheck::Upstream) {'
