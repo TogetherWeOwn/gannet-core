@@ -83,6 +83,7 @@ enum SupplierLine {
         arguments: serde_json::Value,
     },
     Usage {
+        model: String,
         input: u64,
         output: u64,
         cached: u64,
@@ -279,26 +280,24 @@ impl Driver {
 
     async fn pump(&mut self, mut body: worker::ByteStream) -> End {
         let mut buf: Vec<u8> = Vec::new();
-        let mut settled = false;
-        loop {
-            let next = body.next().await;
-            let bytes = match next {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(_)) => return self.broken(settled),
-                None => {
-                    return if settled {
-                        End::Settled
-                    } else {
-                        End::Pending(PendingCause::MissingUsage)
-                    };
-                }
+        // A later record can contradict the first model. Stream output immediately,
+        // but defer the debit until clean EOF. Keep one example of each replay result.
+        let mut first: Option<SettleIn> = None;
+        let mut repeated = None;
+        let mut conflict = None;
+        while let Some(next) = body.next().await {
+            let Ok(bytes) = next else {
+                return self.broken();
             };
             buf.extend_from_slice(&bytes);
             while let Some(i) = buf.iter().position(|b| *b == b'\n') {
                 let raw: Vec<u8> = buf.drain(..=i).collect();
-                let Ok(parsed) = serde_json::from_slice::<SupplierLine>(&raw[..raw.len() - 1])
-                else {
+                if raw.iter().all(u8::is_ascii_whitespace) {
                     continue;
+                }
+                let Ok(parsed) = serde_json::from_slice::<SupplierLine>(&raw) else {
+                    self.shared.controller.abort();
+                    return self.broken();
                 };
                 match parsed {
                     SupplierLine::Chunk {
@@ -321,7 +320,7 @@ impl Driver {
                         if let Some(r) = &self.renew_on_chunks
                             && !r.renew().await
                         {
-                            return self.broken(settled);
+                            return self.broken();
                         }
                     }
                     SupplierLine::ToolCall {
@@ -343,64 +342,73 @@ impl Driver {
                         self.shared.forwarded.set(self.shared.forwarded.get() + 1);
                     }
                     SupplierLine::Usage {
+                        model,
                         input,
                         output,
                         cached,
                     } => {
+                        if model != self.route.model {
+                            return self.substituted(&model).await;
+                        }
                         let usage = Usage::Tokens {
                             input,
                             output,
                             cached,
                         };
-                        let settled_now: Result<Receipt, _> = self
-                            .gate
-                            .call(
-                                "settle",
-                                &SettleIn {
+                        match &first {
+                            Some(original) if usage == original.usage => repeated = Some(usage),
+                            Some(_) => conflict = Some(usage),
+                            None => {
+                                first = Some(SettleIn {
                                     request: self.request.clone(),
                                     epoch: self.epoch,
                                     attempt: self.attempt.clone(),
+                                    model,
                                     usage,
-                                },
-                            )
-                            .await;
-                        let out = match (settled, settled_now) {
-                            (false, Ok(receipt)) => {
-                                settled = true;
-                                serde_json::json!({ "type": "receipt", "receipt": receipt, "g_ts": now() })
+                                });
                             }
-                            (true, Ok(receipt)) => serde_json::json!({
-                                "type": "duplicate_usage", "result": "original_receipt",
-                                "sequence": receipt.sequence, "g_ts": now(),
-                            }),
-                            (true, Err(e)) => serde_json::json!({
-                                "type": "duplicate_usage", "result": "rejected",
-                                "status": e.status, "g_ts": now(),
-                            }),
-                            (false, Err(e)) if e.status == 409 => {
-                                self.shared.stop(&self.shared.lease_lost);
-                                return End::LeaseLost;
-                            }
-                            (false, Err(_)) => {
-                                self.shared.controller.abort();
-                                return End::Pending(PendingCause::StreamBroken);
-                            }
-                        };
-                        if !self.send(line(out)).await && !settled {
-                            return End::Pending(PendingCause::ClientGone);
                         }
                     }
                 }
             }
         }
+        if !buf.iter().all(u8::is_ascii_whitespace) || self.shared.controller.signal().aborted() {
+            return self.broken();
+        }
+        let Some(mut input) = first else {
+            return End::Pending(PendingCause::MissingUsage);
+        };
+        let receipt = match self.gate.call::<_, Receipt>("settle", &input).await {
+            Ok(r) => r,
+            Err(e) if e.status == 409 => {
+                self.shared.stop(&self.shared.lease_lost);
+                return End::LeaseLost;
+            }
+            Err(_) => return End::Pending(PendingCause::StreamBroken),
+        };
+        let out = serde_json::json!({ "type": "receipt", "receipt": receipt, "g_ts": now() });
+        self.send(line(out)).await;
+        for usage in [repeated, conflict].into_iter().flatten() {
+            input.usage = usage;
+            let out = match self.gate.call::<_, Receipt>("settle", &input).await {
+                Ok(r) => serde_json::json!({
+                    "type": "duplicate_usage", "result": "original_receipt",
+                    "sequence": r.sequence, "g_ts": now(),
+                }),
+                Err(e) => serde_json::json!({
+                    "type": "duplicate_usage", "result": "rejected",
+                    "status": e.status, "g_ts": now(),
+                }),
+            };
+            self.send(line(out)).await;
+        }
+        End::Settled
     }
 
-    fn broken(&self, settled: bool) -> End {
+    fn broken(&self) -> End {
         let s = &self.shared;
         if s.lease_lost.get() {
             End::LeaseLost
-        } else if settled {
-            End::Settled
         } else if s.client_gone.get() {
             End::Pending(PendingCause::ClientGone)
         } else if s.cancel.get() {

@@ -238,6 +238,7 @@ pub struct SettleIn {
     pub request: RequestKey,
     pub epoch: i64,
     pub attempt: String,
+    pub model: String,
     pub usage: Usage,
 }
 
@@ -284,7 +285,11 @@ pub struct RequestStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Evidence {
     /// The supplier's own final usage record for this attempt.
-    Completed { attempt: String, usage: Usage },
+    Completed {
+        attempt: String,
+        model: String,
+        usage: Usage,
+    },
     /// Every attempt: the supplier confirms it never started work.
     NotStarted,
     /// Every attempt that started: the supplier confirms it stopped, without a final usage
@@ -310,6 +315,7 @@ pub struct Reconciled {
 #[derive(Serialize, Deserialize)]
 pub struct PendingItem {
     pub request: RequestKey,
+    pub model: String,
     pub attempts: Vec<AttemptView>,
 }
 
@@ -870,6 +876,9 @@ impl Account {
                 }
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
+                    if request_row(&sql, &input.request)?.is_some() {
+                        return Err(Fail::Http(409, "chat_request"));
+                    }
                     let receipt =
                         ledger.settle(&input.request, &input.event, &input.usage, Band::Base)?;
                     spend_sync(&sql, &ledger, &input.request, now)?;
@@ -885,6 +894,9 @@ impl Account {
                 }
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
+                    if request_row(&sql, &input.request)?.is_some() {
+                        return Err(Fail::Http(409, "chat_request"));
+                    }
                     let receipt = ledger.release(
                         &input.request,
                         &input.event,
@@ -974,9 +986,14 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "reconcile/pending" => {
-                let rows: Vec<RequestKeyRow> = sql
+                #[derive(Deserialize)]
+                struct PendingRow {
+                    request: String,
+                    model: String,
+                }
+                let rows: Vec<PendingRow> = sql
                     .exec(
-                        "SELECT request FROM request WHERE state = 'pending' ORDER BY request",
+                        "SELECT request, model FROM request WHERE state = 'pending' ORDER BY request",
                         None,
                     )?
                     .to_array()?;
@@ -987,6 +1004,7 @@ impl Account {
                             .map_err(|_| Fail::Http(500, "invalid_request_key"))?;
                         Ok(PendingItem {
                             attempts: attempts(&sql, &request)?,
+                            model: r.model,
                             request,
                         })
                     })
@@ -1001,8 +1019,12 @@ impl Account {
             // ---- lease operations: only the chat path that won the reserve holds the epoch
             "attempt" => {
                 let input: AttemptIn = serde_json::from_str(body)?;
-                let attempt = self.tx(move || {
+                self.tx(move || {
                     let row = live(&sql, &input.request, input.epoch, now)?;
+                    // Cancellation and admission serialize here, including on failover.
+                    if row.cancel_requested != 0 {
+                        return release_unstarted(&sql, &ledger, &input.request, now, true);
+                    }
                     let attempt = format!("{}#{}", row.request, input.n);
                     sql.exec(
                         "INSERT INTO attempt (attempt, request, n, route, outcome) VALUES (?1, ?2, ?3, ?4, 'dispatched')",
@@ -1013,9 +1035,8 @@ impl Account {
                             input.route.as_str().into(),
                         ],
                     )?;
-                    Ok(attempt)
-                })?;
-                Ok(json(200, &serde_json::json!({ "attempt": attempt }))?)
+                    Ok(json(200, &serde_json::json!({ "attempt": attempt }))?)
+                })
             }
             "attempt/refused" => {
                 let input: AttemptRef = serde_json::from_str(body)?;
@@ -1027,21 +1048,11 @@ impl Account {
             }
             "release" => {
                 let input: Lease = serde_json::from_str(body)?;
-                let receipt = self.tx(move || {
-                    live(&sql, &input.request, input.epoch, now)?;
-                    if !all_refused(&sql, &input.request)? {
-                        return Err(Fail::Http(409, "work_may_have_started"));
-                    }
-                    let receipt = ledger.release(
-                        &input.request,
-                        &event("release", &input.request),
-                        ReleaseReason::NotDispatched,
-                    )?;
-                    set_state(&sql, &input.request, ReqState::Released, None)?;
-                    spend_sync(&sql, &ledger, &input.request, now)?;
-                    Ok(receipt)
-                })?;
-                Ok(json(200, &receipt)?)
+                self.tx(move || {
+                    let row = live(&sql, &input.request, input.epoch, now)?;
+                    let cancelled = row.cancel_requested != 0;
+                    release_unstarted(&sql, &ledger, &input.request, now, cancelled)
+                })
             }
             "renew" => {
                 let input: Lease = serde_json::from_str(body)?;
@@ -1070,22 +1081,31 @@ impl Account {
                 let receipt = self.tx(move || {
                     let row = request_row(&sql, &input.request)?
                         .ok_or(Fail::Http(404, "unknown_request"))?;
-                    let settle_event = event("settle", &input.request);
-                    if row.state == ReqState::Settled.as_str() && row.lease_epoch == input.epoch {
-                        return Ok(ledger.settle(
-                            &input.request,
-                            &settle_event,
-                            &input.usage,
-                            band_of(&row)?,
-                        )?);
+                    if input.model != row.model {
+                        return Err(Fail::Http(409, "model_mismatch"));
                     }
-                    live(&sql, &input.request, input.epoch, now)?;
+                    let settle_event = event("settle", &input.request);
+                    let replay =
+                        row.state == ReqState::Settled.as_str() && row.lease_epoch == input.epoch;
+                    if !replay {
+                        live(&sql, &input.request, input.epoch, now)?;
+                    }
+                    let expected = if replay { "completed" } else { "dispatched" };
+                    if !attempts(&sql, &input.request)?
+                        .iter()
+                        .any(|a| a.attempt == input.attempt && a.outcome == expected)
+                    {
+                        return Err(Fail::Http(409, "unknown_attempt"));
+                    }
                     let receipt = ledger.settle(
                         &input.request,
                         &settle_event,
                         &input.usage,
                         band_of(&row)?,
                     )?;
+                    if replay {
+                        return Ok(receipt);
+                    }
                     set_outcome(&sql, &input.attempt, "completed")?;
                     set_state(&sql, &input.request, ReqState::Settled, None)?;
                     spend_sync(&sql, &ledger, &input.request, now)?;
@@ -1320,6 +1340,88 @@ pub fn remember_nonce(sql: &SqlStorage, nonce: &str, now: i64) -> Result<(), Fai
     Ok(())
 }
 
+/// A wallet can pay part or all of the base. Recover the premium from the
+/// original settlement at its pinned catalog and band, including older rows.
+fn settled_premium(receipt: Receipt, band: Band) -> Result<Amount, LedgerError> {
+    use gannet_core::catalog::Meter;
+
+    let Status::Settled { lines, charged, .. } = receipt.status else {
+        return Err(LedgerError::Invariant);
+    };
+    let catalog = Catalog::for_version(&receipt.price_version).ok_or(LedgerError::Invariant)?;
+    let (mut input, mut output, mut cached) = (0, 0, 0);
+    for line in &lines {
+        let quantity = line.quantity.get();
+        match line.meter {
+            Meter::InputTokens => input = quantity,
+            Meter::OutputTokens => output = quantity,
+            Meter::CachedTokens => cached = quantity,
+            Meter::MachineSeconds => return Err(LedgerError::Invariant),
+        }
+    }
+    let usage = Usage::Tokens {
+        input,
+        output,
+        cached,
+    };
+    let (billed, base) = limits::price(catalog, &receipt.item, &usage, band)?;
+    let total = limits::total(&lines)?;
+    if billed != lines || total != charged.total {
+        return Err(LedgerError::Invariant);
+    }
+    total.checked_sub(base).ok_or(LedgerError::Invariant)
+}
+
+fn burst_used(sql: &SqlStorage, account: &AccountId) -> Result<Amount, Fail> {
+    #[derive(Deserialize)]
+    struct Burst {
+        request: RequestKey,
+        model: String,
+        state: String,
+        band: String,
+        #[serde(deserialize_with = "exact::de")]
+        reserved: i64,
+        receipt: Option<String>,
+    }
+    // Both live settlement and reconciliation resolve the same hold. A missing
+    // settlement must fail closed instead of disappearing from an inner join.
+    let rows: Vec<Burst> = sql
+        .exec(
+            "SELECT r.request, r.model, r.state, r.band, CAST(r.surcharge_max AS TEXT) AS reserved,
+                    e.receipt
+             FROM request r LEFT JOIN entry h ON h.event_key = r.request AND h.kind = 'hold'
+             LEFT JOIN entry e ON e.hold_seq = h.seq AND e.kind IN ('settle','release')
+             WHERE r.band != '1.00' AND r.state != 'released'",
+            None,
+        )?
+        .to_array()?;
+    let mut used = Amount::ZERO;
+    for row in rows {
+        let max = u64::try_from(row.reserved).map_err(|_| LedgerError::Invariant)?;
+        let premium = match row.receipt {
+            Some(json) if row.state == "settled" => {
+                let receipt: Receipt =
+                    serde_json::from_str(&json).map_err(|_| LedgerError::Invariant)?;
+                if &receipt.account != account
+                    || receipt.request != row.request
+                    || !matches!(&receipt.item, Item::Model { model } if model == &row.model)
+                {
+                    return Err(LedgerError::Invariant.into());
+                }
+                let band = Band::parse(&row.band).ok_or(LedgerError::Invariant)?;
+                settled_premium(receipt, band)?
+            }
+            None if row.state != "settled" => Amount::from_pico(max).map_err(LedgerError::from)?,
+            _ => return Err(LedgerError::Invariant.into()),
+        };
+        if premium.pico() > max {
+            return Err(LedgerError::Invariant.into());
+        }
+        used = used.checked_add(premium).map_err(LedgerError::from)?;
+    }
+    Ok(used)
+}
+
 /// Authenticates the key and refuses another member's request key before anything
 /// else; then the plan's limits, a burst's member permission, consent, wallet and cap
 /// (M4's order), the member and account caps, and the ledger hold.
@@ -1413,18 +1515,10 @@ fn reserve(
     let max = limits::total(&lines).map_err(LedgerError::from)?;
     let surcharge = max.checked_sub(base_max).ok_or(LedgerError::Invariant)?;
     if band != Band::Base {
-        let used: CountRow = sql
-            .exec(
-                "SELECT CAST(COALESCE(SUM(surcharge_max), 0) AS TEXT) AS n, '0' AS tokens, NULL AS oldest
-                 FROM request WHERE state != 'released'",
-                None,
-            )?
-            .one()?;
         let ask = BurstAsk {
             permitted: policy::may_burst(holder.role, holder.burst),
             allowance: plan.burst_enabled.then_some(plan.burst_cap),
-            used: Amount::from_pico(u64::try_from(used.n).map_err(|_| LedgerError::Invariant)?)
-                .map_err(LedgerError::from)?,
+            used: burst_used(sql, account)?,
             surcharge,
             wallet: ledger.balance()?.wallet,
             // Only the shared pot knows: it answers after the hold, and a refusal releases it.
@@ -1509,14 +1603,19 @@ fn reconcile(
             applied: false,
         })
     };
+    if let Evidence::Completed { model, .. } = &input.evidence
+        && model != &row.model
+    {
+        return Err(Fail::Http(409, "model_mismatch"));
+    }
     if state != ReqState::Pending {
         return resolved(state);
     }
     let receipt = match input.evidence {
-        Evidence::Completed { attempt, usage } => {
+        Evidence::Completed { attempt, usage, .. } => {
             let known = attempts(sql, &input.request)?
                 .into_iter()
-                .any(|a| a.attempt == attempt);
+                .any(|a| a.attempt == attempt && a.outcome == "uncertain");
             if !known {
                 return Err(Fail::Http(409, "unknown_attempt"));
             }
@@ -1646,6 +1745,30 @@ fn all_refused(sql: &SqlStorage, request: &RequestKey) -> Result<bool, Fail> {
         .all(|a| a.outcome == "refused"))
 }
 
+fn release_unstarted(
+    sql: &SqlStorage,
+    ledger: &Ledger,
+    request: &RequestKey,
+    now: i64,
+    cancelled: bool,
+) -> Result<Response, Fail> {
+    if !all_refused(sql, request)? {
+        return Err(Fail::Http(409, "work_may_have_started"));
+    }
+    let receipt = ledger.release(
+        request,
+        &event("release", request),
+        ReleaseReason::NotDispatched,
+    )?;
+    set_state(sql, request, ReqState::Released, None)?;
+    spend_sync(sql, ledger, request, now)?;
+    if cancelled {
+        let body = serde_json::json!({ "type": "cancelled", "receipt": receipt });
+        return Ok(json(409, &body)?);
+    }
+    Ok(json(200, &receipt)?)
+}
+
 fn attempts(sql: &SqlStorage, request: &RequestKey) -> Result<Vec<AttemptView>, Fail> {
     let rows: Vec<AttemptRow> = sql
         .exec(
@@ -1724,7 +1847,7 @@ fn plan(sql: &SqlStorage) -> Result<Plan, Fail> {
 fn request_row(sql: &SqlStorage, request: &RequestKey) -> Result<Option<RequestRow>, Fail> {
     let rows: Vec<RequestRow> = sql
         .exec(
-            "SELECT request, fingerprint, state, reason, band, CAST(lease_epoch AS TEXT) AS lease_epoch,
+            "SELECT request, fingerprint, model, state, reason, band, CAST(lease_epoch AS TEXT) AS lease_epoch,
                     CAST(lease_expires_ms AS TEXT) AS lease_expires_ms, CAST(cancel_requested AS TEXT) AS cancel_requested,
                     CAST(forwarded AS TEXT) AS forwarded, CAST(signal_aborted AS TEXT) AS signal_aborted
              FROM request WHERE request = ?1",
@@ -1857,6 +1980,7 @@ fn as_text_opt<S: serde::Serializer>(v: &Option<i64>, s: S) -> Result<S::Ok, S::
 struct RequestRow {
     request: String,
     fingerprint: String,
+    model: String,
     state: String,
     reason: Option<String>,
     band: String,

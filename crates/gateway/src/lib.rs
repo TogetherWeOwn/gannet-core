@@ -107,6 +107,14 @@ struct SupplierUsage {
     cached: u64,
 }
 
+#[derive(Deserialize)]
+struct SupplierEvidence {
+    attempt: String,
+    state: String,
+    model: Option<String>,
+    usage: Option<SupplierUsage>,
+}
+
 /// Fault switches for controls. Honored only in synthetic mode.
 #[derive(Clone, Copy, Default)]
 pub struct Faults {
@@ -451,11 +459,15 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
     }
     let request = input.request.clone();
     let first_byte_ms = var_i64(&gate.env, "FIRST_BYTE_TIMEOUT_MS", 10_000) as u64;
+    #[derive(Deserialize)]
+    struct Admitted {
+        attempt: String,
+    }
     // Only a definitive refusal permits one qualified replacement.
     for (i, route) in routes.iter().take(2).enumerate() {
         let n = i as i64 + 1;
         let attempt = match gate
-            .call::<_, serde_json::Value>(
+            .call::<_, Admitted>(
                 "attempt",
                 &AttemptIn {
                     request: request.clone(),
@@ -466,7 +478,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
             )
             .await
         {
-            Ok(v) => v["attempt"].as_str().unwrap_or_default().to_owned(),
+            Ok(v) => v.attempt,
             Err(e) => return passthrough(e),
         };
         let controller = web_sys::AbortController::new().map_err(worker::Error::from)?;
@@ -701,7 +713,11 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
         let mut no_work = 0;
         let mut stopped = 0;
         for a in &item.attempts {
-            let Some(route) = routes.iter().find(|r| r.id == a.route) else {
+            // A route ID can be reassigned while the request is pending.
+            let Some(route) = routes
+                .iter()
+                .find(|r| r.id == a.route && r.model == item.model)
+            else {
                 continue;
             };
             // Attempt IDs contain '#': unencoded, the supplier would be asked about the request.
@@ -714,40 +730,36 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             if resp.status_code() != 200 {
                 continue;
             }
-            let Ok(v) = resp
-                .text()
-                .await
-                .map(|t| serde_json::from_str::<serde_json::Value>(&t))
-            else {
+            let Ok(text) = resp.text().await else {
                 continue;
             };
-            let Ok(v) = v else { continue };
-            if v["attempt"].as_str() != Some(asked.as_str()) {
+            let Ok(v) = serde_json::from_str::<SupplierEvidence>(&text) else {
+                continue;
+            };
+            if v.attempt != asked {
                 continue;
             }
-            match v["state"].as_str() {
-                Some("completed") if v["model"].as_str() == Some(route.model.as_str()) => {
-                    if let Ok(u) = serde_json::from_value::<SupplierUsage>(v["usage"].clone()) {
-                        let usage = Usage::Tokens {
+            match (v.state.as_str(), v.model, v.usage) {
+                ("completed", Some(model), Some(u)) if model == item.model => {
+                    completed.push(Evidence::Completed {
+                        attempt: a.attempt.clone(),
+                        model,
+                        usage: Usage::Tokens {
                             input: u.input,
                             output: u.output,
                             cached: u.cached,
-                        };
-                        completed.push((a.attempt.clone(), usage));
-                    }
+                        },
+                    });
                 }
                 // A missing record can race an in-flight dispatch. Only an explicit
                 // non-start allows this attempt's reservation to be released.
-                Some("not_started") => no_work += 1,
-                Some("stopped") => stopped += 1,
+                ("not_started", _, _) => no_work += 1,
+                ("stopped", Some(model), _) if model == item.model => stopped += 1,
                 _ => {}
             }
         }
         let evidence = match (completed.len(), no_work, stopped) {
-            (1, _, _) => {
-                let (attempt, usage) = completed.remove(0);
-                Evidence::Completed { attempt, usage }
-            }
+            (1, n, 0) if n + 1 == item.attempts.len() => completed.remove(0),
             (0, n, 0) if n == item.attempts.len() => Evidence::NotStarted,
             // Every attempt that started has stopped: the job is over, its usage unknown.
             (0, n, s) if s > 0 && n + s == item.attempts.len() => Evidence::Ended,
