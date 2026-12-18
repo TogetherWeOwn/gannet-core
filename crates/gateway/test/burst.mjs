@@ -97,6 +97,95 @@ export async function chargedOnce(t, accts, calls, label) {
   t.check(`${label}: each admitted call settled once and the wallet paid only admitted surcharges`, bad.length === 0, bad.slice(0, 5));
 }
 
+// The 1.10 reservation for 10 in + 10 out includes 475,000 pico of premium.
+// At 2 in + 3 out the base is 1,330,000 and the premium is only 133,000.
+export async function t7_actual_premium(t) {
+  const T = 130_000_000;
+  const pot = t.acct('pot-premium');
+  await sizePot(t, pot);
+  const plan = { burst_enabled: true, burst_cap: '0.000000608000' };
+  const monthly = await seat(t, 'premium', plan);
+  const cash = t.acct('premium-wallet');
+  await fund(t, cash, 'wallet', '1.000000000000');
+  await setPlan(t, cash, plan);
+  for (const acct of [monthly, cash]) {
+    const base = await series(t, acct, 'base', 5, T, { pot, model: MODEL });
+    t.check('five base calls at catalog price', base.every(c => c.ok && c.band === '1.00' && c.receipt.charged.total === '0.000004750000'));
+  }
+  const small = { chunks: 1, usage: { input: 2, output: 3, cached: 0 } };
+  const first = await ask(t, monthly, 'small', T + 5, { pot, scenario: { '*': small } });
+  t.check('the first burst returns 342000 of its wallet reservation', first.extra && first.band === '1.10'
+    && first.receipt.charged.wallet === '0.000000133000' && first.receipt.released.wallet === '0.000000342000');
+
+  // Both contenders would fit separately, including the seventh call at 1.10.
+  const race = await Promise.all(['left', 'right'].map(id => ask(t, cash, id, T + 5,
+    { pot, scenario: { '*': { ...small, status: 503, on_close: 'finish' } } })));
+  const capped = c => c.status === 429 && c.body?.reason === 'burst_cap';
+  const pending = race.find(c => c.status === 502 && c.body?.type === 'pending');
+  t.check('one pending hold takes the last premium slot', pending && race.filter(capped).length === 1, race.map(brief));
+  if (!pending) return;
+  await t.rt.restart();
+  const blocked = await ask(t, cash, 'blocked', T + 6, { pot });
+  const before = await state(t, cash);
+  const spend = async acct => (await system(t.base(), 'spend', acct, { by: `o-${acct}` })).json;
+  const open = await spend(cash);
+  t.check('pending counts the entire hold for both account and member spend',
+    open.account_spent === '0.000028975000' && open.members[0].spent === open.account_spent && open.members[0].running === 1);
+  const denied = [race.find(capped)?.request, blocked.request];
+  t.check('the full reservation survives restart and neither refusal reaches the ledger or supplier',
+    capped(blocked) && denied.every(id => ledgerEntries(before, id).length === 0)
+    && supplierEvents(t, 0, cash, denied).length === 0 && before.balance.held === '0.000005225000'
+    && pico(before.balance.wallet) === 10n ** 12n - 23_750_000n - 5_225_000n
+    && ledgerEntries(before, pending.request).map(r => r.kind).join() === 'hold,pending');
+  const resolved = (await system(t.base(), 'reconcile', cash)).json;
+  const completed = resolved[0]?.result;
+  t.check('reconciliation charges the wallet for both the base and the premium once', resolved.length === 1
+    && completed?.applied && completed.receipt?.charged?.wallet === '0.000001463000'
+    && (await system(t.base(), 'reconcile', cash)).json.length === 0);
+  await t.rt.restart();
+
+  for (const [acct, id, receipt] of [[monthly, 'small', first.receipt], [cash, pending.request, completed?.receipt]]) {
+    const saved = await state(t, acct);
+    // Replay the old cap calculation read-only on the persisted rows.
+    const [old] = t.rt.persisted(`SELECT SUM(r.surcharge_max) AS used FROM request r, account a
+      WHERE a.account = ? AND r.state != 'released' GROUP BY a.account`, acct);
+    t.check('old maximum would require 950000 for the pair', old?.used === 475_000n && old.used + 475_000n === 950_000n);
+    t.check('saved settlement and spendable funds survive restart', receipt?.charged?.total === '0.000001463000'
+      && isDeepStrictEqual(receipt, JSON.parse(ledgerEntries(saved, id).at(-1).receipt))
+      && isDeepStrictEqual(receipt.balance, saved.balance) && saved.balance.held === ZERO);
+    await setPlan(t, acct, { ...plan, burst_cap: '0.000000607999' });
+    const over = await ask(t, acct, 'over', T + 7, { pot });
+    await setPlan(t, acct, plan);
+    const released = await ask(t, acct, 'no-spare', T + 8, { pot, fault: 'pot-down' });
+    const exact = await ask(t, acct, 'exact', T + 9, { pot });
+    const retry = await ask(t, acct, 'exact', T + 10, { pot });
+    const after = await state(t, acct);
+    const events = supplierEvents(t, 0, acct, [id, 'exact']);
+    t.check('one pico over is refused and a released reservation uses zero premium', capped(over)
+      && ledgerEntries(after, 'over').length === 0 && refusedForPot(released)
+      && ledgerEntries(after, 'no-spare').map(r => r.kind).join() === 'hold,release'
+      && supplierEvents(t, 0, acct, ['over', 'no-spare']).length === 0);
+    t.check('133000 charged plus 475000 reserved fits 608000 exactly with no duplicate payment or work',
+      exact.extra && exact.band === '1.10' && exact.receipt.charged.total === '0.000005225000'
+      && retry.body?.type === 'known' && isDeepStrictEqual(retry.body.receipts.at(-1), exact.receipt)
+      && [id, 'exact'].every(key => ledgerCount(after, 'settle', key) === 1)
+      && events.filter(e => e.ev === 'start').length === 2);
+    const basePaid = 23_750_000n + 1_330_000n + 4_750_000n;
+    const closed = await spend(acct);
+    t.check('account and member spend include only actual charges',
+      pico(closed.account_spent) === basePaid + 608_000n && closed.members[0].spent === closed.account_spent
+      && closed.members[0].running === 0);
+    t.check('the wallet covers exactly the premium and any unfunded base',
+      pico(after.balance.wallet) === 10n ** 12n - 608_000n - (acct === cash ? basePaid : 0n)
+      && pico(after.balance.monthly) === (acct === cash ? 0n : pico(X) - basePaid) && after.balance.held === ZERO
+      && pico(after.balance.spendable) === pico(after.balance.wallet) + pico(after.balance.monthly));
+    console.log(`premium ${t.route} ${JSON.stringify({ wallet_only: acct === cash, old_used: String(old?.used),
+      premium: first.receipt?.charged.wallet, returned: first.receipt?.released.wallet, cap: plan.burst_cap,
+      race: race.map(c => c.status), held: before.balance.held, first: receipt?.charged?.total,
+      over: over.body?.reason, exact: exact.status, wallet: after.balance.wallet, spent: closed.account_spent })}`);
+  }
+}
+
 /// The headline T10 case. Pool a is lost, so pool b alone carries the 50 rpm base and every
 /// burst. Eight seats each ask for their 5 base calls and 10 more on both models, then two
 /// more seats ask for their base. Only 37 extra calls may run and no base call may fail.

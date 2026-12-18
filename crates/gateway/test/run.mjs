@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import * as C from './cases.mjs';
+import { t6_cancel_admission } from './cancel.mjs';
+import { t6_model_proof } from './identity.mjs';
 import { storageCompatibility } from './compatibility.mjs';
 import * as T5 from './access.mjs';
 import * as T10 from './burst.mjs';
@@ -134,6 +136,9 @@ try {
     for (const name of PER_ROUTE.filter(want)) {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
+    }
+    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium]) {
+      if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);
     for (const name of T10_CASES.filter(want)) await runCase(exact, route, name, T10[name], provider);

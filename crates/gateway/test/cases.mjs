@@ -553,7 +553,7 @@ export async function t6_timeout_then_reconcile(t) {
   const rec = await call(t.base(), '/system/reconcile', acct, {});
   const mine = rec.json.find((x) => x.request === 'tmo-1');
   t.check('reconciliation settles from the supplier record', mine?.result?.applied === true && mine.result.receipt.charged.total === CHARGE, mine);
-  const again = await call(t.base(), '/system/reconcile/apply', acct, { request: 'tmo-1', evidence: { kind: 'completed', attempt: 'tmo-1#1', usage: { tokens: USAGE } } });
+  const again = await call(t.base(), '/system/reconcile/apply', acct, { request: 'tmo-1', evidence: { kind: 'completed', attempt: 'tmo-1#1', model: MODEL, usage: { tokens: USAGE } } });
   t.check('a second reconciliation changes nothing', again.json?.applied === false && JSON.stringify(again.json.receipt) === JSON.stringify(mine?.result?.receipt), again.json?.applied);
   const after = await status(t, acct, 'tmo-1');
   t.check('one debit after reconciliation', after.state === 'settled' && after.debited === CHARGE && after.balance.spendable === minus(X, CHARGE), after.balance);
@@ -681,7 +681,7 @@ export async function kill_writer_recover(t) {
   t.check('stale lease recovered after the writer died', s?.cause === 'lease_expired', { recovered_after_kill_ms: s ? now() - killed : null });
   pendingChecks(t, s, 'lease_expired', X);
   await until(() => t.provider.attempts.get(`${acct}/killw-1#1`)?.evidence().state === 'completed', 5000);
-  const late = await call(t.base(), '/system/settle', acct, { request: 'killw-1', epoch: 1, attempt: 'killw-1#1', usage: { tokens: USAGE } });
+  const late = await call(t.base(), '/system/settle', acct, { request: 'killw-1', epoch: 1, attempt: 'killw-1#1', model: MODEL, usage: { tokens: USAGE } });
   t.check('a completion under the dead writer’s lease is rejected', late.status === 409 && late.json?.error === 'stale_lease', late.text);
   const rec = await call(t.base(), '/system/reconcile', acct, {});
   const rec2 = await call(t.base(), '/system/reconcile', acct, {});

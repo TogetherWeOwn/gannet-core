@@ -3,7 +3,8 @@
 //
 // Scenario keys: reject, status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
 // tool_call_at, die_after, model, usage {input, output, cached}, usage_twice
-// ("same" | "different"), no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
+// ("same" | "different" | "truncated"), usage_model and duplicate_model (null omits the field),
+// no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
 // routes naming one key share a quota that accepts at most rpm calls per rolling 60 s.
 // stop_evidence: once the gateway closed an unfinished attempt, its evidence confirms the
 // stop (state "stopped") without a final usage record.
@@ -15,6 +16,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export function startProvider(port) {
   const log = [];
   const attempts = new Map();
+  const beforeResponse = new Map();
   const sockets = new WeakSet();
   const record = (ev) => log.push({ t: now(), ...ev });
   const pools = new Map();
@@ -71,6 +73,8 @@ export function startProvider(port) {
       }
     });
 
+    const pause = beforeResponse.get(attempt);
+    if (pause) await pause();
     if (s.hang_ms) await sleep(s.hang_ms);
     const full = !s.reject && s.pool && !admit(s.pool);
     if (s.reject || full) {
@@ -142,9 +146,11 @@ export function startProvider(port) {
     state.done = true;
     record({ ev: 'finish', route, attempt, usage });
     if (!s.no_usage) {
-      await write({ type: 'usage', ...usage });
-      if (s.usage_twice === 'same') await write({ type: 'usage', ...usage });
-      if (s.usage_twice === 'different') await write({ type: 'usage', ...usage, output: usage.output - 1 });
+      const event = (identity = model) => ({ type: 'usage', ...usage, model: identity ?? undefined });
+      await write(event(s.usage_model));
+      if (s.usage_twice === 'same') await write(event(s.duplicate_model));
+      if (s.usage_twice === 'different') await write({ ...event(s.duplicate_model), output: usage.output - 1 });
+      if (s.usage_twice === 'truncated' && !state.closed) return res.end('{"type":"usage","mod');
     }
     if (!state.closed) res.end();
   });
@@ -154,6 +160,7 @@ export function startProvider(port) {
         port: server.address().port,
         log,
         attempts,
+        beforeResponse,
         confirmNotStarted(id) {
           if (attempts.has(id) || !log.some((e) => e.attempt === id && e.ev === 'drop_before_start')) {
             throw new Error('no confirmed pre-start drop');
