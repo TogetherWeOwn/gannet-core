@@ -14,7 +14,7 @@ use gannet_eligibility::tier::{Feature, Tier};
 const LIVE: Basis = Basis::Measured;
 
 #[test]
-fn t14_synthetic_evidence_without_authority_qualifies_but_is_withheld() {
+fn authorization_synthetic_evidence_without_authority_qualifies_but_is_withheld() {
     let decision = SalesBook::default().preview(
         &sale("syn-buyer-1", Tier::Usd20, 1),
         &m9r_world(Basis::Synthetic),
@@ -35,7 +35,7 @@ fn t14_synthetic_evidence_without_authority_qualifies_but_is_withheld() {
 }
 
 #[test]
-fn t14_shape_only_live_grade_evidence_with_authority_is_authorized() {
+fn authorization_shape_only_live_grade_evidence_with_authority_is_authorized() {
     let covers = authority(&[Tier::Usd20, Tier::Usd100]);
     let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
     let book = SalesBook::default();
@@ -60,7 +60,7 @@ fn t14_shape_only_live_grade_evidence_with_authority_is_authorized() {
 }
 
 #[test]
-fn t14_a_tier_outside_the_authority_is_withheld() {
+fn authorization_a_tier_outside_the_authority_is_withheld() {
     let decision = SalesBook::default().preview(
         &sale("syn-buyer-1", Tier::Usd250, 1),
         &m9r_world(LIVE),
@@ -76,7 +76,7 @@ fn t14_a_tier_outside_the_authority_is_withheld() {
 }
 
 #[test]
-fn t14_a_blank_authority_decision_counts_as_absent() {
+fn authorization_a_blank_authority_decision_counts_as_absent() {
     let blank = LiveAuthority {
         decision: "  ".to_string(),
         ..authority(&[Tier::Usd20])
@@ -96,7 +96,7 @@ fn t14_a_blank_authority_decision_counts_as_absent() {
 }
 
 #[test]
-fn t14_research_or_simulation_anywhere_consulted_is_never_authorized() {
+fn authorization_research_or_simulation_anywhere_consulted_is_never_authorized() {
     let covers = authority(&Tier::ALL);
     let buyer = sale("syn-buyer-1", Tier::Usd100, 1);
     type Weaken = fn(&mut Snapshot, Basis);
@@ -142,7 +142,7 @@ fn t14_research_or_simulation_anywhere_consulted_is_never_authorized() {
 }
 
 #[test]
-fn t14_an_extra_research_pool_counted_for_the_model_blocks_authorization() {
+fn authorization_an_extra_research_pool_counted_for_the_model_blocks_authorization() {
     let mut pools = two_group_pools(ai(100, 10_000_000, 50), LIVE);
     pools.push(model_pool(
         "syn-pool-r",
@@ -169,7 +169,7 @@ fn t14_an_extra_research_pool_counted_for_the_model_blocks_authorization() {
 }
 
 #[test]
-fn t14_commit_records_only_authorized_sales() {
+fn authorization_commit_records_only_authorized_sales() {
     let existing = book(vec![singles("syn-existing", Tier::Usd20, 2)]);
     let covers = authority(&[Tier::Usd20, Tier::Usd100]);
     let buyer = sale("syn-buyer-1", Tier::Usd20, 1);

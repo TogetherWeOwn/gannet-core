@@ -15,7 +15,7 @@ const LIVE: Basis = Basis::Measured;
 const SYN: Basis = Basis::Synthetic;
 
 #[test]
-fn t15_the_second_of_two_previewed_buyers_is_held_at_commit() {
+fn t10_the_second_of_two_previewed_buyers_is_held_at_commit() {
     // Each group holds exactly one $20 seat plus its reserve: 7 / 625_000 / 3.
     let mut pools = vec![
         model_pool("syn-pool-a", "syn-up-a", ai(7, 625_000, 3), LIVE),
@@ -100,7 +100,7 @@ fn noisy_world(reverse: bool) -> Snapshot {
 }
 
 #[test]
-fn t17_input_order_never_changes_the_decision_or_its_text() {
+fn determinism_input_order_never_changes_the_decision_or_its_text() {
     let forward = noisy_world(false);
     let backward = noisy_world(true);
     assert_eq!(forward.supply, backward.supply);

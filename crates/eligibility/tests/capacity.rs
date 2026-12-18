@@ -3,8 +3,8 @@ mod common;
 use std::collections::BTreeSet;
 
 use common::{
-    MODEL_A, MODEL_B, ai, authority, book, compute_pools, held_reasons, model, model_pool, pool,
-    route, sale, singles, two_group_pools, world,
+    MODEL_A, MODEL_B, ai, authority, book, compute_pools, contract, held_reasons, model,
+    model_pool, pool, route, sale, singles, two_group_pools, world,
 };
 use gannet_eligibility::book::{Decision, SalesBook};
 use gannet_eligibility::evidence::Basis;
@@ -39,7 +39,7 @@ fn ai_of(q: Quantities) -> [u64; 3] {
 }
 
 #[test]
-fn t02_t10_book_demand_and_reserved_requirement() {
+fn t10_t10_book_demand_and_reserved_requirement() {
     let demand = t10_book().demand().unwrap();
     assert_eq!(ai_of(demand), [110, 11_000_000, 40]);
     assert_eq!(
@@ -49,13 +49,13 @@ fn t02_t10_book_demand_and_reserved_requirement() {
 }
 
 #[test]
-fn t02_exact_capacity_in_two_groups_does_not_pause() {
+fn t10_exact_capacity_in_two_groups_does_not_pause() {
     let status = t10_book().status(&world(two_group_pools(ai(138, 13_750_000, 50), SYN), SYN));
     assert_eq!(status.pause, []);
 }
 
 #[test]
-fn t02_one_less_in_either_group_pauses_with_exact_numbers() {
+fn t10_one_less_in_either_group_pauses_with_exact_numbers() {
     let exact = ai(138, 13_750_000, 50);
     for (resource, required) in AI.into_iter().zip([138, 13_750_000, 50]) {
         for (short_pool, other_up) in [("syn-pool-a", "syn-up-b"), ("syn-pool-b", "syn-up-a")] {
@@ -74,7 +74,7 @@ fn t02_one_less_in_either_group_pauses_with_exact_numbers() {
 }
 
 #[test]
-fn t02_a_further_usd20_sale_is_held() {
+fn t10_a_further_usd20_sale_is_held() {
     let decision = t10_book().preview(
         &sale("syn-buyer-1", Tier::Usd20, 1),
         &world(two_group_pools(ai(138, 13_750_000, 50), SYN), SYN),
@@ -87,7 +87,7 @@ fn t02_a_further_usd20_sale_is_held() {
 }
 
 #[test]
-fn t03_approved_mix_book_demand_and_reserved_requirement() {
+fn t10_approved_mix_book_demand_and_reserved_requirement() {
     let mix = book(vec![
         singles("syn-mix-20", Tier::Usd20, 25),
         singles("syn-mix-100", Tier::Usd100, 5),
@@ -129,7 +129,7 @@ fn three_groups(big: usize) -> Vec<Pool> {
 }
 
 #[test]
-fn t06_the_decision_names_the_group_whose_loss_causes_the_shortfall() {
+fn t10_the_decision_names_the_group_whose_loss_causes_the_shortfall() {
     let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
     let roomy = world(two_group_pools(ai(7, 625_000, 3), SYN), SYN);
     assert!(matches!(
@@ -151,7 +151,7 @@ fn t06_the_decision_names_the_group_whose_loss_causes_the_shortfall() {
 }
 
 #[test]
-fn t06_three_groups_with_room_for_any_loss_qualify() {
+fn t10_three_groups_with_room_for_any_loss_qualify() {
     let mut pools: Vec<_> = (1..=3)
         .map(|n| {
             model_pool(
@@ -172,7 +172,7 @@ fn t06_three_groups_with_room_for_any_loss_qualify() {
 }
 
 #[test]
-fn t08_a_supplier_downgrade_pauses_sales_and_keeps_every_contract() {
+fn t10_a_supplier_downgrade_pauses_sales_and_keeps_every_contract() {
     let accepted = t10_book();
     let before = accepted.contracts().clone();
     let fits = world(two_group_pools(ai(150, 15_000_000, 60), SYN), SYN);
@@ -225,7 +225,7 @@ fn t08_a_supplier_downgrade_pauses_sales_and_keeps_every_contract() {
 }
 
 #[test]
-fn t09_burst_headroom_is_worst_remaining_minus_required() {
+fn t10_burst_headroom_is_worst_remaining_minus_required() {
     let mut pools = two_group_pools(ai(150, 15_000_000, 60), SYN);
     pools[0].capacity = ai(200, 20_000_000, 80);
     let status = t10_book().status(&world(pools, SYN));
@@ -243,7 +243,7 @@ fn t09_burst_headroom_is_worst_remaining_minus_required() {
 }
 
 #[test]
-fn t09_accepting_a_base_sale_lowers_burst_headroom() {
+fn t10_accepting_a_base_sale_lowers_burst_headroom() {
     let live = Basis::Measured;
     let snapshot = world(two_group_pools(ai(150, 15_000_000, 60), live), live);
     let mut accepted = t10_book();
@@ -264,7 +264,7 @@ fn t09_accepting_a_base_sale_lowers_burst_headroom() {
 }
 
 #[test]
-fn t09_burst_headroom_is_zero_whenever_sales_pause() {
+fn t10_burst_headroom_is_zero_whenever_sales_pause() {
     let mut pools = two_group_pools(ai(200, 20_000_000, 80), SYN);
     pools[0].capacity[Resource::AiRequestsPerMinute] = 137;
     let status = t10_book().status(&world(pools, SYN));
@@ -295,7 +295,7 @@ fn t09_burst_headroom_is_zero_whenever_sales_pause() {
 }
 
 #[test]
-fn t05_no_eligible_pool_pauses_even_an_empty_book() {
+fn t10_no_eligible_pool_pauses_even_an_empty_book() {
     let status = SalesBook::default().status(&world(vec![], SYN));
     let services: BTreeSet<&Service> = held_services(&status.pause);
     assert_eq!(
@@ -342,4 +342,74 @@ fn d5_every_offered_model_must_carry_the_whole_ai_demand_alone() {
             if *service == model(MODEL_B)
     )));
     assert_eq!(reasons.len(), 2);
+}
+
+/// Two model groups and two compute groups, each sized exactly at the tier's reserved
+/// requirement. `short` takes one unit from the first pool that carries that resource.
+fn exact_pools(required: Quantities, short: Option<Resource>) -> Vec<Pool> {
+    let exact = Quantities(required.0.map(|q| q.max(1)));
+    let mut first_model = exact;
+    let mut first_compute = exact;
+    match short {
+        Some(r) if Resource::AI.contains(&r) => first_model[r] -= 1,
+        Some(r) => first_compute[r] -= 1,
+        None => {}
+    }
+    vec![
+        model_pool("syn-pool-a", "syn-up-a", first_model, SYN),
+        model_pool("syn-pool-b", "syn-up-b", exact, SYN),
+        pool(
+            "syn-pool-c1",
+            "syn-up-c1",
+            first_compute,
+            vec![route("syn-pool-c1-route", Service::Compute, SYN)],
+        ),
+        pool(
+            "syn-pool-c2",
+            "syn-up-c2",
+            exact,
+            vec![route("syn-pool-c2-route", Service::Compute, SYN)],
+        ),
+    ]
+}
+
+#[test]
+fn t10_every_tier_fits_exactly_reserved_supply_and_is_held_one_unit_short() {
+    for tier in Tier::ALL {
+        let required = contract(tier, 1)
+            .entitlement()
+            .unwrap()
+            .required_with_reserve()
+            .unwrap();
+        let buyer = sale("syn-buyer-1", tier, 1);
+        let preview = |short| {
+            SalesBook::default().preview(&buyer, &world(exact_pools(required, short), SYN), None)
+        };
+
+        assert!(
+            matches!(preview(None), Decision::Qualified { .. }),
+            "{tier}: {}",
+            preview(None)
+        );
+        for resource in Resource::ALL.into_iter().filter(|r| required[*r] > 0) {
+            let (service, lost) = if Resource::AI.contains(&resource) {
+                (model(MODEL_A), "syn-up-b")
+            } else {
+                (Service::Compute, "syn-up-c2")
+            };
+            let decision = preview(Some(resource));
+            assert_eq!(
+                held_reasons(&decision),
+                [Reason::CapacityShortfall {
+                    service,
+                    lost: Some(UpstreamId::new(lost)),
+                    resource,
+                    required: required[resource],
+                    available: required[resource] - 1,
+                }],
+                "{tier} short on {}",
+                resource.name()
+            );
+        }
+    }
 }

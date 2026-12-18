@@ -39,7 +39,7 @@ fn approved_mix() -> Projection {
 }
 
 #[test]
-fn t12_the_approved_mix_has_a_stressed_net_of_minus_41_06() {
+fn m13_the_approved_mix_has_a_stressed_net_of_minus_41_06() {
     let margin = approved_mix().margin().unwrap();
     assert_eq!(margin.revenue, cents(500_000));
     assert_eq!(margin.supply, cents(327_960));
@@ -49,7 +49,7 @@ fn t12_the_approved_mix_has_a_stressed_net_of_minus_41_06() {
 }
 
 #[test]
-fn t12_a_positive_stressed_net_has_no_deficit() {
+fn m13_a_positive_stressed_net_has_no_deficit() {
     let lean = Projection {
         fixed_cost: cents(50_000),
         ..approved_mix()
@@ -60,7 +60,7 @@ fn t12_a_positive_stressed_net_has_no_deficit() {
 }
 
 #[test]
-fn t12_an_exactly_zero_stressed_net_is_a_deficit_of_zero() {
+fn m13_an_exactly_zero_stressed_net_is_a_deficit_of_zero() {
     // One $20 seat: credit $20 costs $12, stressed $13.20, leaving $6.80 for fixed cost.
     let zero = Projection {
         basis: Basis::Synthetic,
@@ -74,7 +74,7 @@ fn t12_an_exactly_zero_stressed_net_is_a_deficit_of_zero() {
 }
 
 #[test]
-fn t12_includes_reports_whether_the_mix_holds_a_tier() {
+fn m13_includes_reports_whether_the_mix_holds_a_tier() {
     let projection = approved_mix();
     assert!(Tier::ALL.into_iter().all(|t| projection.includes(t)));
     let small = Projection {
@@ -92,7 +92,7 @@ fn preview_with(projection: Projection, tier: Tier) -> Decision {
 }
 
 #[test]
-fn t12_the_approved_mix_holds_a_sale_on_its_stress_margin() {
+fn m13_the_approved_mix_holds_a_sale_on_its_stress_margin() {
     assert_eq!(
         held_reasons(&preview_with(approved_mix(), Tier::Usd20)),
         [Reason::StressMarginInsufficient {
@@ -102,7 +102,7 @@ fn t12_the_approved_mix_holds_a_sale_on_its_stress_margin() {
 }
 
 #[test]
-fn t12_a_positive_stressed_net_lets_the_sale_qualify() {
+fn m13_a_positive_stressed_net_lets_the_sale_qualify() {
     let lean = Projection {
         fixed_cost: cents(50_000),
         ..approved_mix()
@@ -114,7 +114,7 @@ fn t12_a_positive_stressed_net_lets_the_sale_qualify() {
 }
 
 #[test]
-fn t12_an_exactly_zero_stressed_net_holds() {
+fn m13_an_exactly_zero_stressed_net_holds() {
     let zero = Projection {
         basis: Basis::Synthetic,
         mix: singles(Tier::Usd20, 1),
@@ -128,7 +128,7 @@ fn t12_an_exactly_zero_stressed_net_holds() {
 }
 
 #[test]
-fn t12_a_projection_without_the_sold_tier_holds() {
+fn m13_a_projection_without_the_sold_tier_holds() {
     let only_usd20 = Projection {
         basis: Basis::Synthetic,
         mix: singles(Tier::Usd20, 3),

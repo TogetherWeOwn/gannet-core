@@ -23,7 +23,7 @@ const APPROVED_SINGLE_SEAT: [(Tier, [u64; 8]); 6] = [
 ];
 
 #[test]
-fn t01_single_seat_entitlements_match_the_approved_table() {
+fn tiers_single_seat_entitlements_match_the_approved_table() {
     assert_eq!(Tier::ALL.len(), APPROVED_SINGLE_SEAT.len());
     for (tier, row) in APPROVED_SINGLE_SEAT {
         assert_eq!(entitlement(tier, 1), Quantities(row), "{tier}");
@@ -31,7 +31,7 @@ fn t01_single_seat_entitlements_match_the_approved_table() {
 }
 
 #[test]
-fn t01_single_seat_price_and_credit_match_the_approved_table() {
+fn tiers_single_seat_price_and_credit_match_the_approved_table() {
     let approved = [
         (Tier::Usd20, 2_000, 2_000),
         (Tier::Usd100, 10_000, 10_500),
@@ -48,7 +48,7 @@ fn t01_single_seat_price_and_credit_match_the_approved_table() {
 }
 
 #[test]
-fn t01_five_usd20_seats_pool_per_the_seats_sheet() {
+fn tiers_five_usd20_seats_pool_per_the_seats_sheet() {
     assert_eq!(
         entitlement(Tier::Usd20, 5),
         Quantities([9, 900_000, 3, 1, 1, 5, 14, 0])
@@ -56,7 +56,7 @@ fn t01_five_usd20_seats_pool_per_the_seats_sheet() {
 }
 
 #[test]
-fn t01_twenty_usd20_seats_cap_at_the_usd100_single_seat_row() {
+fn tiers_twenty_usd20_seats_cap_at_the_usd100_single_seat_row() {
     let twenty = entitlement(Tier::Usd20, 20);
     let usd100 = Quantities([15, 1_500_000, 5, 3, 2, 8, 24, 1]);
     for r in Resource::ALL {
@@ -72,7 +72,7 @@ fn t01_twenty_usd20_seats_cap_at_the_usd100_single_seat_row() {
 }
 
 #[test]
-fn t01_three_usd2000_seats_are_three_times_one() {
+fn tiers_three_usd2000_seats_are_three_times_one() {
     assert_eq!(
         entitlement(Tier::Usd2000, 3),
         Quantities([300, 30_000_000, 96, 72, 24, 180, 720, 48])
@@ -84,7 +84,7 @@ fn t01_three_usd2000_seats_are_three_times_one() {
 }
 
 #[test]
-fn t01_feature_matrix_matches_the_unlock_list() {
+fn tiers_feature_matrix_matches_the_unlock_list() {
     // Columns: large machines, named snapshots, extra large machines, event notifications,
     // usage export, network controls, scoped credentials, priority support.
     let approved: [(Tier, [bool; 8]); 6] = [
@@ -121,7 +121,7 @@ fn t01_feature_matrix_matches_the_unlock_list() {
 }
 
 #[test]
-fn t01_phases_split_initial_from_expansion() {
+fn tiers_phases_split_initial_from_expansion() {
     let initial: Vec<Tier> = Tier::ALL
         .into_iter()
         .filter(|t| t.phase() == Phase::Initial)
@@ -130,7 +130,7 @@ fn t01_phases_split_initial_from_expansion() {
 }
 
 #[test]
-fn t01_zero_seats_are_rejected() {
+fn tiers_zero_seats_are_rejected() {
     assert_eq!(Seats::new(0), Err(InvalidQuantity));
     assert_eq!(Seats::new(1).unwrap().get(), 1);
 }

@@ -8,7 +8,7 @@ use gannet_eligibility::reason::Reason;
 use gannet_eligibility::tier::Tier;
 
 #[test]
-fn t16_usd_beyond_the_i64_cap_is_rejected() {
+fn input_usd_beyond_the_i64_cap_is_rejected() {
     assert_eq!(
         Usd::from_cents(922_337_203).unwrap().pico(),
         9_223_372_030_000_000_000
@@ -21,7 +21,7 @@ fn t16_usd_beyond_the_i64_cap_is_rejected() {
 }
 
 #[test]
-fn t16_usd_displays_twelve_decimal_places() {
+fn input_usd_displays_twelve_decimal_places() {
     assert_eq!(
         Usd::from_cents(4_106).unwrap().to_string(),
         "$41.060000000000"
@@ -30,7 +30,7 @@ fn t16_usd_displays_twelve_decimal_places() {
 }
 
 #[test]
-fn t16_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
+fn input_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
     let huge = sale("syn-buyer-1", Tier::Usd2000, u32::MAX);
     let snapshot = m9r_world(Basis::Synthetic);
     let mut book = SalesBook::default();
@@ -41,7 +41,7 @@ fn t16_u32_max_seats_of_usd2000_hold_on_overflow_without_panic() {
 }
 
 #[test]
-fn t16_a_sale_under_an_existing_id_must_increase_it() {
+fn input_a_sale_under_an_existing_id_must_increase_it() {
     let id = ContractId::new("syn-contract-1");
     let existing = book(vec![vec![(id.clone(), contract(Tier::Usd100, 2))]]);
     let snapshot = world(
