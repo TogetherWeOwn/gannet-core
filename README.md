@@ -54,10 +54,13 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
+| 1.1.2-rc.1, unpublished candidate | `gannet-contract-1.1.2-rc.1.tgz` | `e267b4e0b3e76085870505b888eae94986026976a88a327f88b77dc82b22a890` | `sha512-ySRV4s48xBoLCFBDEeqOo6UIIbggY5q0ffi3BRclBoDF8911NrKKMN834Lym82uOxczQvEbzSqm87F6T2pen+g==` |
 | 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
 1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
+1.1.2-rc.1 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
+review releases its successor.
 
 The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
 `parseReceipt`, `parseReceipts`, `parseCatalog`, `parseQuote`, `parseError`, `createClient`,
@@ -68,8 +71,12 @@ field, an unknown enum value, money that is not a 12-decimal string of at most
 9223372.036854775807 and an integer that is not `Number.isSafeInteger`. The money pattern comes
 from `Amount::MAX` and accepts exactly what `Amount::parse` accepts, leading zeros included. Only
 fields the schema types as `Amount` are checked as money. Money stays the string that arrived. `createClient({ baseUrl, fetch })` has one method per
-operation and rejects with `ApiError` (status, code, message) or `ContractError`. `fixtures` holds
-the exact files of 1.1.1 and 1.0.0 by path. Nothing else imports it, so a bundler drops it from a
+operation and rejects with `ApiError` (status, code, message) or `ContractError`. The decoders read
+any valid document of their shape. The client also checks that the body answers its own request:
+`getQuote` resolves only to the quote for that tier and seat count, and `listReceipts` only to at
+least one receipt, each for that request, in ascending `sequence`. A request key of `.` or `..` is
+refused before fetching, because a URL resolves those segments away. `fixtures` holds the exact
+files of the current version and 1.0.0 by path. Nothing else imports it, so a bundler drops it from a
 production build.
 
 ### Vendor and pin it in the website
@@ -89,21 +96,21 @@ a tarball with any other bytes. `tests/node` here consumes the package the same 
 ```
 git checkout <commit>
 cargo run --locked --bin gannet-contract -- pack target/package
-(cd target/package && sha256sum -c ../../packages/gannet-contract-1.1.1.tgz.sha256)
+(cd target/package && sha256sum -c ../../packages/gannet-contract-<version>.tgz.sha256)
 ```
 
 `src/client.rs` writes the tarball itself, so the same commit gives the same bytes on any machine.
 Entries are in path order under `package/`, with mode 0644, uid and gid 0, mtime
 1985-10-26T08:15:00Z, ustar headers and a gzip header without a timestamp. `scripts/check.sh`
 rebuilds it, checks the committed hash and this table, and compares the unpacked files with
-`packages/contract`. CI then uploads it as the workflow artifact `gannet-contract-1.1.1`.
+`packages/contract`. CI then uploads it as the workflow artifact `gannet-contract-<version>`.
 
 ### Read the previous version
 
 1.0.0 is `contract/v1` as committed at `b14ab82`, kept byte for byte in `contract/releases/1.0.0`.
 Its `SHA256SUMS` hashes to `9a1718fb7742c62edd00c2759f689a739a36a9c93bb1849e448467cdd1f9431c`.
 The package carries the same files as `fixtures['1.0.0']`, for example
-`fixtures['1.0.0']['fixtures/held.json']`. The 1.1.1 decoders read them, and a 1.0.0 catalog has
+`fixtures['1.0.0']['fixtures/held.json']`. The decoders read them, and a 1.0.0 catalog has
 no `plans` or `burst`.
 
 ### Change the contract

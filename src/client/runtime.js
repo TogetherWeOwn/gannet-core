@@ -106,17 +106,24 @@ export const parseError = (text) => decode(text, ref('ErrorBody'));
 
 export function createClient({ baseUrl, fetch = globalThis.fetch }) {
   const base = String(baseUrl).replace(/\/+$/, '');
-  async function get(path, schema) {
+  // `answers` checks that a decoded body is the answer to this request. The decoders cannot: they
+  // read any valid document of their shape, whoever asked for it.
+  async function get(path, schema, answers) {
     const response = await fetch(base + path, { headers: { accept: 'application/json' } });
     const text = await response.text();
     try {
-      if (response.ok) return decode(text, schema);
-      throw new ApiError(response.status, decode(text, ref('ErrorBody')));
+      if (!response.ok) throw new ApiError(response.status, decode(text, ref('ErrorBody')));
+      const value = decode(text, schema);
+      answers?.(value);
+      return value;
     } catch (error) {
       if (error instanceof ContractError) error.status = response.status;
       throw error;
     }
   }
+  const expect = (holds, path, expected) => {
+    if (!holds) throw new ContractError(path, expected);
+  };
   return {
     async getCatalog() {
       return get('/v1/catalog', ref('Catalog'));
@@ -124,11 +131,23 @@ export function createClient({ baseUrl, fetch = globalThis.fetch }) {
     async getQuote(tier, seats) {
       check(ref('TierId'), tier, 'tier');
       check(ref('Seats'), seats, 'seats');
-      return get(`/v1/plans/${tier}/quote?seats=${seats}`, ref('Quote'));
+      return get(`/v1/plans/${tier}/quote?seats=${seats}`, ref('Quote'), (quote) => {
+        expect(quote.tier === tier, '$.tier', `${show(tier)}, the tier asked for`);
+        expect(quote.seats === seats, '$.seats', `${seats}, the seats asked for`);
+      });
     },
     async listReceipts(request) {
       check(ref('RequestKey'), request, 'request');
-      return get(`/v1/receipts/${encodeURIComponent(request)}`, ref('Receipts'));
+      // A URL resolves "." and ".." away, escaped or not, so no path can name these requests.
+      expect(request !== '.' && request !== '..', 'request', 'a request key other than "." or ".."');
+      return get(`/v1/receipts/${encodeURIComponent(request)}`, ref('Receipts'), (receipts) => {
+        expect(receipts.length > 0, '$', 'at least one receipt: a request without any is a 404');
+        receipts.forEach((receipt, i) => {
+          expect(receipt.request === request, `$[${i}].request`, `${show(request)}, the request asked for`);
+          const before = receipts[i - 1]?.sequence ?? -1;
+          expect(receipt.sequence > before, `$[${i}].sequence`, `more than ${before}: receipts come in sequence order`);
+        });
+      });
     },
   };
 }

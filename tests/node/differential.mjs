@@ -1,7 +1,7 @@
 // `cargo test` runs this with the path of a generated `@gannet/contract` module and the path of a
-// JSON list of `{ decoder, text }`. For each it prints `decoded`, the decoder's verdict, and, when an
-// endpoint returns that shape, `fetched`, the fetch client's: `null` when accepted, otherwise the
-// ContractError path (and the HTTP status for `fetched`).
+// JSON list of `{ decoder, text, call }`. For each it prints `decoded`, the decoder's verdict, and,
+// when `call` names the client method whose response the text is, `fetched`, the fetch client's:
+// `null` when accepted, otherwise the ContractError path (and the HTTP status for `fetched`).
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
@@ -15,12 +15,6 @@ const decoders = {
   quote: contract.parseQuote,
   error: contract.parseError,
 };
-const endpoints = {
-  receipts: [200, (client) => client.listReceipts('req-probe')],
-  catalog: [200, (client) => client.getCatalog()],
-  quote: [200, (client) => client.getQuote('usd20', 1)],
-  error: [404, (client) => client.listReceipts('req-probe')],
-};
 
 function rejection(error) {
   if (error instanceof ContractError) return error.status === undefined ? error.path : `${error.path} ${error.status}`;
@@ -28,7 +22,7 @@ function rejection(error) {
 }
 
 const verdicts = [];
-for (const { decoder, text } of JSON.parse(readFileSync(process.argv[3], 'utf8'))) {
+for (const { decoder, text, call } of JSON.parse(readFileSync(process.argv[3], 'utf8'))) {
   const verdict = {};
   try {
     decoders[decoder](text);
@@ -36,11 +30,12 @@ for (const { decoder, text } of JSON.parse(readFileSync(process.argv[3], 'utf8')
   } catch (error) {
     verdict.decoded = rejection(error);
   }
-  if (decoder in endpoints) {
-    const [status, call] = endpoints[decoder];
+  if (call !== null) {
+    const status = decoder === 'error' ? 404 : 200;
     const fetch = async () => ({ ok: status < 300, status, text: async () => text });
+    const [method, ...args] = call;
     try {
-      await call(createClient({ baseUrl: 'https://api.example.test', fetch }));
+      await createClient({ baseUrl: 'https://api.example.test', fetch })[method](...args);
       verdict.fetched = null;
     } catch (error) {
       verdict.fetched = error instanceof ApiError ? null : rejection(error);

@@ -436,7 +436,7 @@ fn openapi_component_schemas_are_the_published_schemas() {
 fn openapi_describes_three_reads_with_resolvable_refs() {
     let openapi = json(&committed()["openapi.json"]);
     assert_eq!(openapi["openapi"], "3.1.1");
-    assert_eq!(openapi["info"]["version"], "1.1.1");
+    assert_eq!(openapi["info"]["version"], "1.1.2-rc.1");
     assert!(openapi.get("security").is_none());
     let mut operations = Vec::new();
     for (path, item) in openapi["paths"].as_object().unwrap() {
@@ -671,20 +671,88 @@ fn rust_reads(
     reads
 }
 
-/// A response for the generated client, and the JSONPath it must fail at, or `None`.
+/// A response for the generated client, the client call it answers, and the JSONPaths where the
+/// decoder and the fetch client must fail, or `None`.
 struct Probe {
     label: String,
     decoder: String,
     text: String,
+    /// `[method, ...args]`, or `null` for a lone receipt, which no endpoint returns.
+    call: Value,
     error_path: Option<String>,
+    fetch_path: Option<String>,
 }
 
-/// Runs each probe through the generated decoder and, for the shapes an endpoint returns, the
-/// fetch client, and records each verdict or path that differs from Rust's.
+impl Probe {
+    /// `text` is `original` after one edit, and the fetch client asks for what `original` answers.
+    /// It must fail where the decoder fails or, when the decoder reads the text, where the result
+    /// first differs from what was asked.
+    fn new(
+        label: String,
+        decoder: &str,
+        original: &Value,
+        text: String,
+        error_path: Option<String>,
+    ) -> Probe {
+        let call = match decoder {
+            "quote" => json!(["getQuote", original["tier"], original["seats"]]),
+            "receipts" => json!(["listReceipts", original[0]["request"]]),
+            "catalog" => json!(["getCatalog"]),
+            "error" => json!(["listReceipts", "req-probe"]),
+            _ => Value::Null,
+        };
+        let fetch_path = match &error_path {
+            Some(path) => Some(path.clone()),
+            None => unanswered(&serde_json::from_str(&text).unwrap(), &call),
+        };
+        Probe {
+            label,
+            decoder: decoder.to_owned(),
+            text,
+            call,
+            error_path,
+            fetch_path,
+        }
+    }
+}
+
+/// Where a document Rust reads stops answering `call`: a quote for another tier or seat count, an
+/// empty history, or a receipt for another request or out of sequence order.
+fn unanswered(value: &Value, call: &Value) -> Option<String> {
+    match call[0].as_str()? {
+        "getQuote" => ["tier", "seats"]
+            .into_iter()
+            .zip(1..)
+            .find(|(key, i)| value[key] != call[i])
+            .map(|(key, _)| format!("$.{key}")),
+        "listReceipts" => {
+            let receipts = value.as_array()?;
+            if receipts.is_empty() {
+                return Some("$".into());
+            }
+            let mut before = -1;
+            for (i, receipt) in receipts.iter().enumerate() {
+                if receipt["request"] != call[1] {
+                    return Some(format!("$[{i}].request"));
+                }
+                let sequence = receipt["sequence"].as_i64().unwrap();
+                if sequence <= before {
+                    return Some(format!("$[{i}].sequence"));
+                }
+                before = sequence;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Runs each probe through the generated decoder and, when it has a call, the fetch client, and
+/// records each verdict or path that differs from Rust's.
 fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
     let input: Vec<Value> = probes
         .iter()
-        .map(|p| json!({ "decoder": p.decoder, "text": p.text }))
+        .map(|p| json!({ "decoder": p.decoder, "text": p.text, "call": p.call }))
         .collect();
     // A file, not a pipe: Node 24.22.3 segfaults in `readFileSync(0)` while a pipe still fills.
     let file = tempfile::NamedTempFile::new().unwrap();
@@ -707,14 +775,13 @@ fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
     for (probe, verdict) in probes.iter().zip(&verdicts) {
         let status = if probe.decoder == "error" { 404 } else { 200 };
         let decoded = json!(probe.error_path);
-        let fetched = match probe.decoder.as_str() {
-            "receipt" => None,
-            _ => Some(json!(
-                probe.error_path.as_ref().map(|p| format!("{p} {status}"))
-            )),
-        };
+        let fetched = (!probe.call.is_null())
+            .then(|| json!(probe.fetch_path.as_ref().map(|p| format!("{p} {status}"))));
         if verdict["decoded"] != decoded || verdict.get("fetched").cloned() != fetched {
-            problems.push(format!("{}: Rust {decoded}, client {verdict}", probe.label));
+            problems.push(format!(
+                "{}: Rust {decoded} then {fetched:?}, client {verdict}",
+                probe.label
+            ));
         }
     }
 }
@@ -761,12 +828,13 @@ fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
                 *changed.pointer_mut(&pointer).unwrap() = json!(text);
                 let reads = rust_reads(schema, &decoder, &changed, &pointer, &mut problems);
                 verdicts.push(reads);
-                probes.push(Probe {
-                    label: format!("{label} {path} = {text}"),
-                    decoder: decoder.clone(),
-                    text: serde_json::to_string_pretty(&changed).unwrap(),
-                    error_path: (!reads).then(|| path.clone()),
-                });
+                probes.push(Probe::new(
+                    format!("{label} {path} = {text}"),
+                    &decoder,
+                    &doc,
+                    serde_json::to_string_pretty(&changed).unwrap(),
+                    (!reads).then(|| path.clone()),
+                ));
             }
             let position = format!("{label} {path}");
             if verdicts == AMOUNT {
@@ -796,12 +864,13 @@ fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
                 rust_reads(schema, &decoder, &changed, "", &mut problems),
                 "{label} {text}"
             );
-            probes.push(Probe {
-                label: format!("{label} external_reference = {text}"),
-                decoder: decoder.clone(),
-                text: serde_json::to_string_pretty(&changed).unwrap(),
-                error_path: None,
-            });
+            probes.push(Probe::new(
+                format!("{label} external_reference = {text}"),
+                &decoder,
+                &doc,
+                serde_json::to_string_pretty(&changed).unwrap(),
+                None,
+            ));
         }
     }
 
@@ -881,12 +950,13 @@ fn the_generated_client_reads_each_amount_text_as_amount_parse_does() {
             let schema = &validators[decoder];
             let reads = rust_reads(schema, decoder, &changed, pointer, &mut problems);
             assert_eq!(reads, parsed, "{text:?}");
-            probes.push(Probe {
-                label: format!("{file} {path} = {text:?}"),
-                decoder: decoder.to_owned(),
-                text: serde_json::to_string_pretty(&changed).unwrap(),
-                error_path: (!parsed).then(|| path.to_owned()),
-            });
+            probes.push(Probe::new(
+                format!("{file} {path} = {text:?}"),
+                decoder,
+                &doc,
+                serde_json::to_string_pretty(&changed).unwrap(),
+                (!parsed).then(|| path.to_owned()),
+            ));
         }
     }
     check_client(&probes, &mut problems);

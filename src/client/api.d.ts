@@ -43,10 +43,18 @@ export type ClientOptions = {
   readonly fetch?: Fetch;
 };
 
-/** One method per OpenAPI operation. Each resolves to the decoded body or rejects with `ApiError` or `ContractError`. */
+/**
+ * One method per OpenAPI operation. Each resolves to the decoded body or rejects with `ApiError` or
+ * `ContractError`. A body that decodes but answers a different request is a `ContractError` too.
+ */
 export type Client = {
   getCatalog(): Promise<Catalog>;
+  /** Resolves only to the quote for exactly this tier and seat count. */
   getQuote(tier: TierId, seats: number): Promise<Quote>;
+  /**
+   * Resolves to at least one receipt, every one for exactly this request, in ascending `sequence`.
+   * Rejects the request keys "." and ".." before fetching, since no URL path can carry them.
+   */
   listReceipts(request: RequestKey): Promise<Receipts>;
 };
 

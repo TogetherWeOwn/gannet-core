@@ -862,7 +862,7 @@
   "info": {
     "description": "Read endpoints for the price catalog, seat quotes and receipts. Amounts are USD strings with exactly 12 decimals. Every integer is within -(2^53 - 1)..=2^53 - 1.",
     "title": "Gannet API",
-    "version": "1.1.1"
+    "version": "1.1.2-rc.1"
   },
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "openapi": "3.1.1",

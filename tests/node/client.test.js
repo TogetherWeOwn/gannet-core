@@ -16,7 +16,7 @@ import {
   version,
 } from '@gannet/contract';
 
-const current = fixtures['1.1.1'];
+const current = fixtures['1.1.2-rc.1'];
 const previous = fixtures['1.0.0'];
 const cases = JSON.parse(current['cases.json']);
 const decoders = {
@@ -30,13 +30,13 @@ const decoderOf = new Map(cases.map((c) => [c.file, decoders[c.decoder]]));
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const RECEIPTS = ['held', 'settled', 'settled-split', 'released', 'denied', 'pending', 'corrected'];
 
-test('the package is version 1.1.1 and the previous contract is 1.0.0', () => {
-  assert.equal(version, '1.1.1');
-  assert.equal(openapi.info.version, '1.1.1');
-  assert.deepEqual(Object.keys(fixtures), ['1.1.1', '1.0.0']);
+test('the package is version 1.1.2-rc.1 and the previous contract is 1.0.0', () => {
+  assert.equal(version, '1.1.2-rc.1');
+  assert.equal(openapi.info.version, '1.1.2-rc.1');
+  assert.deepEqual(Object.keys(fixtures), ['1.1.2-rc.1', '1.0.0']);
 });
 
-for (const [name, files] of [['1.1.1', current], ['1.0.0', previous]]) {
+for (const [name, files] of [['1.1.2-rc.1', current], ['1.0.0', previous]]) {
   test(`${name}: every embedded file matches its SHA256SUMS`, () => {
     const sums = files.SHA256SUMS.trim().split('\n').map((line) => line.split('  '));
     assert.deepEqual(sums.map(([, path]) => path), Object.keys(files).filter((p) => p !== 'SHA256SUMS'));
@@ -202,7 +202,7 @@ test('fetch client: catalog, quote and argument checks', async () => {
     [200, current['catalog.json']],
     [200, current['quotes/usd20x5.json']],
     [200, current['quotes/usd20x5.json'].replace('"seats": 5', '"seats": 9007199254740993')],
-    [200, current['receipts/req-held.json']],
+    [200, current['receipts/req-held.json'].replace('"request": "req-held"', '"request": "req/held?#"')],
   ]);
   assert.equal((await client.getCatalog()).plans.length, 6);
   assert.equal((await client.getQuote('usd20', 5)).limits.calls_per_minute, 9);
@@ -242,4 +242,93 @@ test('fetch client: amounts above the maximum fail at their path, the maximum ar
   await assert.rejects(client.listReceipts('req-settled'), { name: 'ContractError', path: '$[0].held.monthly', status: 200 });
   await assert.rejects(client.getCatalog(), { name: 'ContractError', path: '$.models[0].input', status: 200 });
   await assert.rejects(client.getQuote('usd100', 6), { name: 'ContractError', path: '$.price', status: 200 });
+});
+
+const QUOTES = cases.filter((c) => c.decoder === 'quote' && c.error_path === null).map((c) => c.file);
+const LISTS = Object.keys(current).filter((path) => path.startsWith('receipts/'));
+
+test('fetch client: a quote answers exactly the tier and seats asked for', async () => {
+  for (const asked of QUOTES) {
+    const { tier, seats } = parseQuote(current[asked]);
+    for (const answered of QUOTES) {
+      const quote = parseQuote(current[answered]);
+      const { client } = stub([[200, current[answered]]]);
+      if (answered === asked) {
+        assert.deepEqual(await client.getQuote(tier, seats), quote);
+      } else {
+        // The tier is compared first, so a quote for another tier fails there.
+        const path = quote.tier !== tier ? '$.tier' : '$.seats';
+        await assert.rejects(client.getQuote(tier, seats), { name: 'ContractError', path, status: 200 }, `${asked} ${answered}`);
+      }
+    }
+  }
+});
+
+test('fetch client: five usd20 seats never resolve to the usd100 x6 quote, which still decodes alone', async () => {
+  const { client } = stub([[200, current['quotes/usd100x6.json']]]);
+  await assert.rejects(client.getQuote('usd20', 5), (error) => {
+    assert.ok(error instanceof ContractError);
+    assert.deepEqual([error.path, error.expected, error.status], ['$.tier', '"usd20", the tier asked for', 200]);
+    return true;
+  });
+  assert.equal(parseQuote(current['quotes/usd100x6.json']).price, '600.000000000000');
+});
+
+test('fetch client: every receipt answers the request asked for, in sequence order', async () => {
+  for (const asked of LISTS) {
+    const request = parseReceipts(current[asked])[0].request;
+    for (const answered of LISTS) {
+      const { client } = stub([[200, current[answered]]]);
+      if (answered === asked) {
+        assert.deepEqual(await client.listReceipts(request), JSON.parse(current[answered]));
+      } else {
+        await assert.rejects(client.listReceipts(request), { name: 'ContractError', path: '$[0].request', status: 200 }, `${asked} ${answered}`);
+      }
+    }
+  }
+  const held = JSON.parse(current['receipts/req-held.json']);
+  const settled = JSON.parse(current['receipts/req-settled.json']);
+  const answers = [
+    ['req-held', [...held, ...settled], '$[1].request'],
+    ['req-settled', [...settled, ...held], '$[2].request'],
+    ['req-held', [], '$'],
+    ['req-settled', [...settled].reverse(), '$[1].sequence'],
+    ['req-settled', [settled[0], settled[0], settled[1]], '$[1].sequence'],
+  ];
+  for (const [request, list, path] of answers) {
+    const { client } = stub([[200, JSON.stringify(list)]]);
+    await assert.rejects(client.listReceipts(request), { name: 'ContractError', path, status: 200 }, path);
+    // The decoder alone has no request to compare with, so it reads the same text.
+    assert.deepEqual(parseReceipts(JSON.stringify(list)), list);
+  }
+});
+
+test('fetch client: every request key travels as one path segment and comes back exactly', async () => {
+  const printable = Array.from({ length: 0x7e - 0x20 }, (_, i) => String.fromCharCode(0x21 + i));
+  const names = [
+    ...printable.filter((c) => c !== '.'),
+    ...printable.map((c) => `req${c}x`),
+    ...printable.map((c) => `${c}${c}${c}`),
+    printable.join(''),
+    '%2e%2e', '.%2e', '%2E', '...', '.x', 'x.', '..x', 'a/../b', '%', '%%', '%41', '?a=1', '#frag', '\\', 'req-'.repeat(32),
+  ];
+  const held = JSON.parse(current['receipts/req-held.json']);
+  for (const name of names) {
+    const { calls, client } = stub([[200, JSON.stringify(held.map((r) => ({ ...r, request: name })))]]);
+    const [receipt] = await client.listReceipts(name);
+    assert.equal(receipt.request, name);
+    const url = new URL(calls[0].url);
+    assert.equal(url.origin + url.pathname.slice(0, '/v1/receipts/'.length), 'https://api.example.test/v1/receipts/', name);
+    const segment = url.pathname.slice('/v1/receipts/'.length);
+    assert.ok(!segment.includes('/') && url.search === '' && url.hash === '', name);
+    assert.equal(decodeURIComponent(segment), name);
+  }
+  for (const name of ['.', '..']) {
+    const { calls, client } = stub([]);
+    await assert.rejects(client.listReceipts(name), { name: 'ContractError', path: 'request' });
+    assert.equal(calls.length, 0);
+  }
+  for (const name of ['', ' ', 'req held', 'é', 'r'.repeat(129)]) {
+    await assert.rejects(stub([]).client.listReceipts(name), { name: 'ContractError', path: 'request' }, name);
+  }
 });

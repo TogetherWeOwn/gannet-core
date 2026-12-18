@@ -63,6 +63,18 @@ mutate client-money-string packages/contract/index.js \
   "string: (v) => typeof v === 'string'," "string: (v) => ['string', 'number'].includes(typeof v)," node
 mutate client-amount-range packages/contract/index.js \
   '"pattern":"^0*(?:[0-9]{1,6}' '"pattern":"^0*(?:[0-9]+\\.[0-9]{12}|[0-9]{1,6}' node
+mutate client-quote-tier packages/contract/index.js \
+  'expect(quote.tier === tier,' 'expect(true,' node
+mutate client-quote-seats packages/contract/index.js \
+  'expect(quote.seats === seats,' 'expect(true,' node
+mutate client-receipt-request packages/contract/index.js \
+  'expect(receipt.request === request,' 'expect(true,' node
+mutate client-receipt-order packages/contract/index.js \
+  'expect(receipt.sequence > before,' 'expect(true,' node
+mutate client-receipt-empty packages/contract/index.js \
+  'expect(receipts.length > 0,' 'expect(true,' node
+mutate client-dot-segments packages/contract/index.js \
+  "expect(request !== '.' && request !== '..'," 'expect(true,' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2
