@@ -33,7 +33,15 @@ mutate() {
     ln -s ../../../../packages/contract "$copy/tests/node/node_modules/@gannet/contract"
     run=(node --test --test-reporter=tap tests/node/client.test.js) failed='^not ok '
   fi
-  if (cd "$copy" && "${run[@]}") >"$log" 2>&1; then
+  if (
+    cd "$copy" || exit 1
+    # Try the access suites first so a detected mutation doesn't also pay for
+    # unrelated transport tests. Only the full suite can declare a survivor.
+    if [[ $runner == cargo && $file == src/access/* ]]; then
+      "${run[@]}" --lib --test owner_controls --test t5_access --test t5_crash || exit $?
+    fi
+    "${run[@]}"
+  ) >"$log" 2>&1; then
     echo "SURVIVED: $name"
     survivors=$((survivors + 1))
   elif grep -q "$failed" "$log"; then
