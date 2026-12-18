@@ -912,7 +912,7 @@ fn access_rollback_fails_closed_and_never_touches_the_ledger() {
 
     rusqlite::Connection::open(&access)
         .unwrap()
-        .pragma_update(None, "user_version", 2)
+        .pragma_update(None, "user_version", 3)
         .unwrap();
     let bytes = std::fs::read(&access).unwrap();
     let newer = accounts.open(&acct("team-roll"));
@@ -1257,6 +1257,17 @@ fn no_member_claims_or_reads_a_request_the_ledger_holds_without_the_access_file_
     assert_eq!(count_kind(&t, "team-other", "hold"), 6);
 }
 
+fn reject_restored_access(t: &TestStore, name: &str, stale: &[u8]) {
+    let accounts = accounts(t);
+    std::fs::write(access_file(t, name), stale).unwrap();
+    let before = files(t, name);
+    for _ in 0..2 {
+        unreconciled(id(accounts.open(&acct(name))));
+        unreconciled(id(create(&accounts, name, "own")));
+        assert_eq!(files(t, name), before, "{name}");
+    }
+}
+
 #[test]
 fn a_restored_access_file_gives_no_member_a_later_request() {
     let t = TestStore::new("a_restored_access_file_gives_no_member_a_later_request");
@@ -1271,29 +1282,154 @@ fn a_restored_access_file_gives_no_member_a_later_request() {
     );
     let k_mia = key(&mut a, "mia", Scope::All);
     let k_max = key(&mut a, "max", Scope::All);
+    a.set_member_cap(&owner, &user("mia"), Some(cents(1)))
+        .unwrap();
     drop(a);
-    let restore_point = std::fs::read(access_file(&t, "team-roll")).unwrap();
+    let path = access_file(&t, "team-roll");
+    let restore_point = std::fs::read(&path).unwrap();
     let mut a = accounts.open(&acct("team-roll")).unwrap();
     let late = a.hold(&k_mia, &req("late"), &model_hold(CENT)).unwrap();
+    let over_cap = |a: &mut Account| {
+        assert!(matches!(
+            a.hold(&k_mia, &req("next"), &model_hold(CENT)),
+            Err(AccessError::MemberCapReached { .. })
+        ));
+    };
+    over_cap(&mut a);
     drop(a);
 
-    std::fs::write(access_file(&t, "team-roll"), &restore_point).unwrap();
+    let current = std::fs::read(&path).unwrap();
+    reject_restored_access(&t, "team-roll", &restore_point);
+    assert_eq!(count_kind(&t, "team-roll", "hold"), 1);
+    let mut other = team(&accounts, "team-other", "own", &["mia"], monthly(CENT));
+    let other_key = key(&mut other, "mia", Scope::All);
+    unauthenticated(other.hold(&k_mia, &req("late"), &model_hold(CENT)));
+    assert!(is_held(&other.hold(
+        &other_key,
+        &req("late"),
+        &model_hold(CENT)
+    )));
+    drop(other);
+
+    // Only the matching snapshot proves who reserved the cent.
+    std::fs::write(path, current).unwrap();
     let mut a = accounts.open(&acct("team-roll")).unwrap();
-    for k in [&k_mia, &k_max] {
-        conflict(a.hold(k, &req("late"), &model_hold(CENT)));
-        not_found(a.receipts(Actor::Key(k), &req("late")));
-    }
-    assert_eq!(spent_by(&a, "own", "mia"), Amount::ZERO);
+    over_cap(&mut a);
+    conflict(a.hold(&k_max, &req("late"), &model_hold(CENT)));
+    not_found(a.receipts(Actor::Key(&k_max), &req("late")));
+    let history = [late];
+    assert_eq!(
+        a.receipts(Actor::Key(&k_mia), &req("late")).unwrap(),
+        history
+    );
+    assert_eq!(spent_by(&a, "own", "mia"), cents(1));
+    assert_eq!(spent_by(&a, "own", "max"), Amount::ZERO);
     assert_eq!(a.spend(&owner).unwrap().account_spent, cents(1));
     assert_eq!(
         a.receipts(Actor::User(&owner), &req("late")).unwrap(),
-        [late]
+        history
     );
-    a.settle(&req("late"), &evt("late-done"), &FINAL_USAGE)
+    let settled = a
+        .settle(&req("late"), &evt("late-done"), &FINAL_USAGE)
         .unwrap();
+    drop(a);
+    let mut a = accounts.open(&acct("team-roll")).unwrap();
+    assert_eq!(
+        a.settle(&req("late"), &evt("late-done"), &FINAL_USAGE)
+            .unwrap(),
+        settled
+    );
+    over_cap(&mut a);
     assert!(is_held(&a.hold(&k_max, &req("next"), &model_hold(CENT))));
     drop(a);
     assert_eq!(count_kind(&t, "team-roll", "hold"), 2);
+    assert_eq!(count_kind(&t, "team-roll", "settle"), 1);
+}
+
+#[test]
+fn restoring_access_cannot_undo_a_change_without_a_financial_event() {
+    let t = TestStore::new("restoring_access_cannot_undo_a_change_without_a_financial_event");
+    let accounts = accounts(&t);
+    let (own, mia) = (user("own"), user("mia"));
+    for name in [
+        "remove",
+        "rotate",
+        "revoke",
+        "recover",
+        "member-cap",
+        "account-cap",
+    ] {
+        let mut a = team(&accounts, name, "own", &["mia"], monthly(CENT));
+        let k = key(&mut a, "mia", Scope::All);
+        drop(a);
+        let path = access_file(&t, name);
+        let stale = std::fs::read(&path).unwrap();
+        let before = t.dump(name);
+        let mut a = accounts.open(&acct(name)).unwrap();
+        match name {
+            "remove" => a.remove_member(&own, &mia).unwrap(),
+            "rotate" => drop(a.rotate_key(&mia, k.id()).unwrap()),
+            "revoke" => a.revoke_key(&own, k.id()).unwrap(),
+            "recover" => a.recover(&mia).unwrap(),
+            "member-cap" => a.set_member_cap(&own, &mia, Some(Amount::ZERO)).unwrap(),
+            "account-cap" => a.set_account_cap(&own, Some(Amount::ZERO)).unwrap(),
+            _ => unreachable!(),
+        }
+        drop(a);
+        assert_eq!(t.dump(name), before);
+        let current = std::fs::read(&path).unwrap();
+        reject_restored_access(&t, name, &stale);
+        std::fs::write(path, current).unwrap();
+        let mut a = accounts.open(&acct(name)).unwrap();
+        if name == "remove" {
+            not_found(a.balance(Actor::User(&mia)));
+            assert!(
+                !a.spend(&own)
+                    .unwrap()
+                    .members
+                    .iter()
+                    .any(|m| m.user == mia && m.active)
+            );
+        }
+        let hold = a.hold(&k, &req("next"), &model_hold(CENT));
+        match name {
+            "member-cap" => assert!(matches!(hold, Err(AccessError::MemberCapReached { .. }))),
+            "account-cap" => assert!(matches!(hold, Err(AccessError::AccountCapReached))),
+            _ => unauthenticated(hold),
+        }
+        drop(a);
+        assert_eq!(t.dump(name), before);
+    }
+}
+
+#[test]
+fn equally_long_access_histories_are_not_interchangeable() {
+    let t = TestStore::new("equally_long_access_histories_are_not_interchangeable");
+    let accounts = accounts(&t);
+    let name = "team-fork";
+    let mut a = team(&accounts, name, "own", &["mia"], monthly(CENT));
+    let k = key(&mut a, "mia", Scope::All);
+    drop(a);
+    let fork = tempfile::tempdir().unwrap();
+    let forked = accounts_at(fork.path(), clock);
+    for path in [access_file(&t, name), t.file(name)] {
+        std::fs::copy(&path, fork.path().join(path.file_name().unwrap())).unwrap();
+    }
+    for (store, limit) in [(&accounts, 0), (&forked, 1)] {
+        let mut a = store.open(&acct(name)).unwrap();
+        a.set_member_cap(&user("own"), &user("mia"), Some(cents(limit)))
+            .unwrap();
+    }
+    let path = access_file(&t, name);
+    let current = std::fs::read(&path).unwrap();
+    let alternate = std::fs::read(fork.path().join(path.file_name().unwrap())).unwrap();
+    reject_restored_access(&t, name, &alternate);
+    std::fs::write(path, current).unwrap();
+    let mut a = accounts.open(&acct(name)).unwrap();
+    assert!(matches!(
+        a.hold(&k, &req("next"), &model_hold(CENT)),
+        Err(AccessError::MemberCapReached { .. })
+    ));
 }
 
 #[test]
@@ -1665,4 +1801,83 @@ fn a_ledger_without_a_correction_the_access_file_recorded_fails_closed_and_chang
     std::fs::write(t.file("team-back"), &current).unwrap();
     let a = accounts.open(&acct("team-back")).unwrap();
     assert_eq!(spent_by(&a, "own", "mia"), usd("0.016000000000"));
+}
+
+#[test]
+fn matching_checkpoints_do_not_excuse_missing_receipts() {
+    let t = TestStore::new("matching_checkpoints_do_not_excuse_missing_receipts");
+    let store = accounts(&t);
+    let name = "team-missing";
+    let mut a = team(&store, name, "own", &["mia"], monthly(CENT));
+    let k = key(&mut a, "mia", Scope::All);
+    a.hold(&k, &req("mine"), &model_hold(CENT)).unwrap();
+    drop(a);
+    let db = rusqlite::Connection::open(t.file(name)).unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM entry WHERE kind='hold'", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    let before = files(&t, name);
+    unreconciled(id(store.open(&acct(name))));
+    assert_eq!(files(&t, name), before);
+}
+
+#[test]
+fn interrupted_checkpoint_rolls_back_both_files() {
+    let t = TestStore::new("interrupted_checkpoint_rolls_back_both_files");
+    let store = accounts(&t);
+    let name = "team-interrupt";
+    drop(team(&store, name, "own", &["mia"], monthly(CENT)));
+    let db = rusqlite::Connection::open(t.file(name)).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_edit BEFORE UPDATE ON access_checkpoint
+                      BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let mut a = store.open(&acct(name)).unwrap();
+    assert!(matches!(
+        a.remove_member(&user("own"), &user("mia")),
+        Err(AccessError::Storage(_))
+    ));
+    drop(a);
+    let db = rusqlite::Connection::open(t.file(name)).unwrap();
+    db.execute_batch("DROP TRIGGER stop_edit").unwrap();
+    drop(db);
+    let mut a = store.open(&acct(name)).unwrap();
+    let k = key(&mut a, "mia", Scope::All);
+    assert!(is_held(&a.hold(&k, &req("after"), &model_hold(CENT))));
+}
+
+#[test]
+fn older_access_format_requires_verified_recovery() {
+    let t = TestStore::new("older_access_format_requires_verified_recovery");
+    let store = accounts(&t);
+    let name = "legacy";
+    drop(create(&store, name, "own").unwrap());
+    let db = rusqlite::Connection::open(access_file(&t, name)).unwrap();
+    db.execute_batch("DROP TABLE checkpoint; PRAGMA user_version=1;")
+        .unwrap();
+    drop(db);
+    let before = files(&t, name);
+    unreconciled(id(store.open(&acct(name))));
+    unreconciled(id(create(&store, name, "own")));
+    assert_eq!(files(&t, name), before);
+}
+
+#[test]
+fn neither_an_unused_pair_nor_a_funded_ledger_can_be_reassigned() {
+    let t = TestStore::new("neither_an_unused_pair_nor_a_funded_ledger_can_be_reassigned");
+    let store = accounts(&t);
+    drop(create(&store, "unused", "own").unwrap());
+    std::fs::remove_file(access_file(&t, "unused")).unwrap();
+    t.open("funded")
+        .credit(&evt("fund"), &monthly(CENT))
+        .unwrap();
+    for name in ["unused", "funded"] {
+        conflict(id(create(&store, name, "other")));
+        not_found(id(store.open(&acct(name))));
+    }
 }

@@ -70,15 +70,16 @@ mutate account-cap src/access/account.rs \
 mutate request-conflict-user src/access/account.rs \
   '"user": holder.user,' ''
 mutate reconcile-on-open src/access/account.rs \
-  'account.reconcile(found.requests)?;' ''
+  'account.reconcile(requests)?;' ''
 mutate create-takes-over-a-ledger src/access/account.rs \
-  'if self.find_ledger(account)?.is_some_and(|l| l.entries > 0) {' 'if false {'
+  'if paired || funded {' 'if false {'
 mutate open-creates-a-ledger src/access/account.rs \
-  'self.find_ledger(account)?.ok_or(AccessError::NotFound)?;' \
-  'self.find_ledger(account)?.unwrap_or(FoundLedger { entries: 0, requests: Vec::new() });'
+  'self.require_ledger(account)?;' 'drop(self.store().open(account)?);'
 mutate ledger-writer-busy src/access/account.rs \
-  $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Err(AccessError::Busy);' \
-  $'match read_ledger(&mut conn) {\n            Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::DatabaseBusy => {\n                return Ok(None);'
+  $'return Err(AccessError::Busy);\n            }\n            read => read?,' \
+  $'return Err(AccessError::NotFound);\n            }\n            read => read?,'
+mutate partial-restore src/access/account.rs \
+  'if !matches {' 'if false {'
 mutate adopt-ledger-requests src/access/account.rs \
   '.filter(|r| !recorded.contains(r.as_str()))' '.filter(|r| false && !recorded.contains(r.as_str()))'
 mutate claim-a-ledger-request src/access/account.rs \

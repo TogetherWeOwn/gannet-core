@@ -148,18 +148,22 @@ impl Store {
         }
         tx.commit()?;
         conn.pragma_update(None, "synchronous", "FULL")?;
-        Ok(Ledger {
+        Ok(self.writer(conn, account))
+    }
+
+    pub(crate) fn writer(&self, conn: Connection, account: &AccountId) -> Ledger {
+        Ledger {
             conn,
             issuer: Issuer {
                 account: account.clone(),
                 clock: self.clock,
             },
-        })
+        }
     }
 }
 
 pub struct Ledger {
-    conn: Connection,
+    pub(crate) conn: Connection,
     issuer: Issuer,
 }
 
