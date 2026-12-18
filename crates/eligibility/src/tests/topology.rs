@@ -23,6 +23,16 @@ fn honest(world: &Snapshot) -> Vec<Record> {
     proven(&SalesBook::default(), &buyer(), world)
 }
 
+/// Records of `truth`, except that every pool's route list is the one `proposal` gives. The
+/// route's own records must then catch the lie.
+fn echoing_route_lists(truth: &Snapshot, proposal: &Snapshot) -> Vec<Record> {
+    let is_list = |r: &Record| matches!(r.claim, Claim::PoolRoutes { .. });
+    let mut records = honest(truth);
+    records.retain(|r| !is_list(r));
+    records.extend(honest(proposal).into_iter().filter(is_list));
+    records
+}
+
 /// Previews and commits the buyer on an empty book. Both must agree, and a refused commit must
 /// leave the book as it was.
 fn decide(world: &Snapshot, records: Vec<Record>) -> Decision {
@@ -78,6 +88,10 @@ fn p1_relabelling_a_route_service_never_authorizes() {
 
     assert_held(decide(&truth, honest(&truth)));
     assert_held(decide(&relabelled, honest(&truth)));
+    assert_held(decide(
+        &relabelled,
+        echoing_route_lists(&truth, &relabelled),
+    ));
     assert_eq!(
         decide(&relabelled, honest(&relabelled)),
         Decision::Authorized
@@ -112,6 +126,7 @@ fn p2_moving_a_route_to_another_pool_never_authorizes() {
 
     assert_held(decide(&truth, honest(&truth)));
     assert_held(decide(&moved, honest(&truth)));
+    assert_held(decide(&moved, echoing_route_lists(&truth, &moved)));
     assert_eq!(decide(&moved, honest(&moved)), Decision::Authorized);
 }
 

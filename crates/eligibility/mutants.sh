@@ -91,9 +91,47 @@ mutant "an expired record counts" src/record.rs \
 mutant "a refuting record counts as support" src/record.rs \
 	'} else if record.verdict == Verdict::Refutes {' \
 	'} else if false {'
-mutant "a supporting record outweighs a refutation" src/record.rs \
-	'Err(RecordProblem::Refuted) => return Err(RecordProblem::Refuted),' \
-	'Err(RecordProblem::Refuted) => {}'
+mutant "a supporting record outweighs records against it" src/record.rs \
+	'Some(problem) => Err(problem),
+            None if supported => Ok(()),' \
+	'_ if supported => Ok(()),
+            Some(problem) => Err(problem),'
+mutant "a trusted record of other values only withholds" src/record.rs \
+	'if record.verdict == Verdict::Supports && self.speaks(record) {' \
+	'if false {'
+mutant "untrusted or expired records contradict" src/record.rs \
+	'if record.verdict == Verdict::Supports && self.speaks(record) {' \
+	'if record.verdict == Verdict::Supports {'
+mutant "records against a claim only withhold" src/book.rs \
+	'if problem.holds() {' \
+	'if false {'
+mutant "refutations of routes the caller omits ignored" src/book.rs \
+	'for claim in registry.refuted_routes(pool, service) {' \
+	'for claim in registry.refuted_routes(pool, service).take(0) {'
+mutant "an upstream refutation counts only for its service" src/record.rs \
+	'if p == pool && (s == service || *check == RouteCheck::Upstream))' \
+	'if p == pool && s == service)'
+mutant "refutations in uncounted pools hold" src/record.rs \
+	'if p == pool && (s == service || *check == RouteCheck::Upstream))' \
+	'if (s == service || *check == RouteCheck::Upstream))'
+mutant "refutations for unsold services hold" src/record.rs \
+	'if p == pool && (s == service || *check == RouteCheck::Upstream))' \
+	'if p == pool)'
+mutant "route claims name no pool" src/supply.rs \
+	'.map(|&check| Claim::Route {
+                pool: pool.clone(),' \
+	'.map(|&check| Claim::Route {
+                pool: PoolId::parse("syn-any-pool").unwrap(),'
+mutant "route claims name no service" src/supply.rs \
+	'route: self.id.clone(),
+                service: self.service.clone(),
+                check,' \
+	'route: self.id.clone(),
+                service: Service::Compute,
+                check,'
+mutant "pool route list needs no record" src/supply.rs \
+	'claims.push(Claim::PoolRoutes {' \
+	'drop(Claim::PoolRoutes {'
 mutant "a research record authorizes" src/record.rs \
 	'} else if !record.basis.is_live_grade() {' \
 	'} else if false {'
@@ -122,8 +160,13 @@ mutant "only the first catalog model stressed" src/book.rs \
 	'.map(Service::Model)' \
 	'.take(1).map(Service::Model)'
 mutant "burst headroom kept while paused" src/book.rs \
-	'let burst_headroom = if gate.reasons.is_empty() {' \
-	'let burst_headroom = if true {'
+	'if gate.reasons.is_empty() {' \
+	'if true {'
+mutant "shared burst headroom given to each service" src/book.rs \
+	'.min()
+                    .unwrap_or(0);' \
+	'.reduce(|a, b| a + b)
+                    .unwrap_or(0);'
 mutant "commit records a qualified sale" src/book.rs \
 	'if decision != Decision::Authorized {' \
 	'if matches!(decision, Decision::Held { .. }) {'
