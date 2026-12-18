@@ -27,6 +27,8 @@ pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
 pub enum LedgerError {
     #[error("the key was already used with a different payload")]
     Conflict,
+    #[error("billing requires reconciliation")]
+    BillingReconciliation,
     #[error("unknown request")]
     UnknownRequest,
     #[error("unknown price version")]
@@ -599,6 +601,11 @@ impl Ledger {
             && let Some(receipt) = self.resolution(hold_seq, entry.kind)?
         {
             return Ok(Inserted::Existing(Some(receipt)));
+        }
+        // Every new reservation, including runtime, respects the same renewal
+        // and refund cutoff. Existing holds must still replay or resolve.
+        if matches!(entry.kind, Kind::Hold | Kind::Deny) {
+            crate::billing::check_spend(&self.sql, self.now_ms)?;
         }
         let d = entry.deltas;
         let row: SeqRow = self

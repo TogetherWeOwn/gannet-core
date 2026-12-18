@@ -400,6 +400,7 @@ impl Fail {
                     LedgerError::UsageExceedsHold => (422, "usage_exceeds_hold"),
                     LedgerError::Overflow => (422, "overflow"),
                     LedgerError::UnsafeInteger => (422, "unsafe_integer"),
+                    LedgerError::BillingReconciliation => (409, "billing_reconciliation"),
                     LedgerError::WrongAccount => (403, "wrong_account"),
                     LedgerError::Invariant | LedgerError::Storage(_) => (500, "storage"),
                     _ => (400, "invalid_request"),
@@ -697,7 +698,6 @@ impl Account {
                         Some(f) if f != fingerprint => return Err(AccessError::Conflict.into()),
                         Some(_) => {}
                         None => {
-                            billing::check_spend(&sql, now)?;
                             policy::job(holder.jobs, access::running(&sql, &holder.user)?)
                                 .map_err(AccessError::from)?;
                             access::caps(&sql, now, &holder, hold.max)?
@@ -813,9 +813,10 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if billing::load(&sql)?.is_some() || !access::guarded(&sql)? {
+                if !access::guarded(&sql)? {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
+                billing::check_downgrade(&sql)?;
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "caps/member" => {
@@ -1480,7 +1481,6 @@ fn reserve(
             receipts: ledger.receipts(&input.request)?,
         });
     }
-    billing::check_spend(sql, now)?;
     let plan = plan(sql)?;
     let limits = plan.limits().ok_or(Fail::Http(500, "unknown_plan"))?;
     let refused = |why: Refusal, retry_after_ms, band| {

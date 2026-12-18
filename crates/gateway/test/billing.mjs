@@ -8,7 +8,7 @@ import { BILLING_OWNER_KEY, provision, sleep, system, user } from './runtime.mjs
 import { scan } from './guard.mjs';
 
 const day = 86_400_000;
-const start = 1_897_776_000_000;
+const start = Date.now();
 const half = start + 15 * day;
 const end = start + 30 * day;
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
@@ -166,6 +166,98 @@ async function callbacks(t) {
   }
 }
 
+async function reloads(t) {
+  for (const name of ['reload', 'declines']) {
+    const c = await client(t, name);
+    const success = name === 'reload';
+    const amount = success ? 1500 : 20000;
+    const opening = success ? 500 : 2000;
+    const trigger = key => c.post('trigger-' + key, { op: 'trigger', key });
+    status(await c.call('ledger/credit', { event: 'opening', credit: { source: 'wallet', amount: usd(opening) } }));
+    assert.equal(status(await trigger('off'), 409).error, 'reload_disabled');
+    status(await c.owner({ op: 'configure', key: 'configure', amount: usd(amount), cap: usd(2 * amount) }));
+    assert.equal(status(await trigger('equal'), 409).error, 'above_threshold');
+    await c.spend('one-cent', 1);
+    let last;
+    let distinct = 0;
+    for (const { packet, expected } of tape(name)) {
+      const b = packet.body;
+      const key = b.business;
+      if (key !== last) {
+        if (success && last) await c.spend('consume-' + last, amount);
+        status(await trigger(key));
+        assert.equal(status(await trigger('pending-' + key), 409).error, 'reconcile_first');
+        last = key;
+        distinct++;
+      }
+      const event = success ? paid(key, b.amount, b.fee) : { op: 'failed', key };
+      status(await c.post(packet.delivery, event));
+      const v = await compare(c, expected, false);
+      assert.equal(v.reload.declines, success ? 0 : distinct);
+      assert.equal(v.reload.spent, usd(success ? distinct * amount : 0));
+      assert.equal(v.reload.enabled, distinct < 3);
+    }
+    if (success) await c.spend('consume-last', amount);
+    assert.equal(status(await trigger('extra'), 409).error, success ? 'reload_cap' : 'reload_disabled');
+    t.check(name + ' serializes outstanding reloads and stops at the limit', true);
+  }
+}
+
+async function upgrades(t) {
+  const c = await client(t, 'upgrade');
+  const example = JSON.parse(fs.readFileSync(new URL('../../../tests/billing/owner.json', import.meta.url), 'utf8'));
+  const opened = start;
+  status(await c.call('ledger/credit', { event: 'opening', credit: { source: 'wallet', amount: usd(1500) } }));
+  await c.begin('inv1', subscribe(20), opened);
+  status(await c.post('subscription', paid('inv1', 2000, 88), opened));
+  await c.spend('usage', 1500);
+  const purchase = { kind: 'upgrade', tier: 'usd100' };
+  const at = half;
+  const quote = () => c.owner({ op: 'quote', purchase }, at);
+  status(await user(t.base(), '/v1/ledger/hold', c.token, {
+    request: 'hold', item: { kind: 'machine', size: 'default' }, max: usd(100),
+  }));
+  assert.equal(status(await quote(), 409).error, 'resolve_holds');
+  status(await c.call('ledger/release', { request: 'hold', event: 'no-work' }));
+  assert.deepEqual(status(await quote()), { ...example, account: c.account, as_of_ms: at, renew_at_ms: end });
+  const renewal = at + 30 * day;
+  for (const { packet, expected } of tape('upgrade')) {
+    const b = packet.body;
+    if (b.op === 'renew') {
+      status(await c.owner({ op: 'downgrade', key: 'schedule', tier: 'usd20' }, at));
+      status(await c.post('boundary', { op: 'boundary', key: 'next', end_ms: renewal }, renewal));
+    } else if (expected.status !== 'duplicate') {
+      await c.begin(b.business, purchase, at);
+    }
+    const event = b.state === 'failed' ? { op: 'failed', key: b.business } : paid(b.business, b.amount, b.fee);
+    status(await c.post(packet.delivery, event, b.op === 'renew' ? renewal : at));
+    // The oracle starts mid-cycle. This Worker also collected the opening invoice.
+    await compare(c, { ...expected, gross: expected.gross + 2000, fees: expected.fees + 88, net: expected.net + 1912 }, true);
+  }
+  t.check('owner quote agrees with Web, holds block changes, downgrade waits for renewal', true);
+}
+
+async function sharedBalance(t) {
+  const c = await client(t, 'shared');
+  await c.begin('inv1', subscribe(20));
+  status(await c.post('first', paid('inv1', 2000, 88)));
+  await c.begin('wallet', topup(100));
+  status(await c.post('second', paid('wallet', 100)));
+  status(await user(t.base(), '/v1/ledger/hold', c.token, {
+    request: 'ai', item: { kind: 'model', model: 'deepseek-v4.1-flash-1214' }, max: usd(1200),
+  }));
+  const ai = status(await c.call('ledger/settle', {
+    request: 'ai', event: 'ai-done', usage: { tokens: { input: 120000000, output: 0, cached: 125000000 } },
+  }));
+  assert.equal(ai.charged.monthly, usd(1200));
+  await c.spend('eighty-hours', 800);
+  await c.spend('two-hours', 20);
+  const v = status(await c.owner({ op: 'view' }));
+  assert.deepEqual([v.monthly, v.wallet, v.liability], [zero, usd(80), usd(80)]);
+  assert.equal(status(await c.call('ledger/state')).balance.wallet, v.wallet);
+  t.check('T2 one prepaid balance, replayed runtime, $0.80 left', true);
+}
+
 async function lastSeat(t) {
   const inventory = seats => system(t.base(), 'capacity/inventory', 'billing', { seats });
   assert.equal(status(await inventory(1)).reserved, 0);
@@ -178,6 +270,9 @@ async function lastSeat(t) {
   const loser = teams[1 - index];
   status(await inventory(0), 409);
   const event = paid('seat', 2000, 88);
+  const retry = status(await winner.owner(action));
+  assert.equal(retry.invoices.length, 1);
+  status(await winner.owner({ ...action, expected_grant: usd(4000) }), 409);
   status(await loser.post('wrong', event), 409);
   const paidTwice = await Promise.all(['a','b'].map(id => winner.post(id, event)));
   for (const response of paidTwice) assert.equal(status(response).monthly, usd(2000));
@@ -188,6 +283,13 @@ async function lastSeat(t) {
   t.check('two accounts, one seat, concurrent deliveries, exactly one posting', true);
   status(await winner.owner({ op: 'cancel', key: 'cancel' }));
   status(await winner.post('end', { op: 'boundary', key: 'next', end_ms: end }, end));
+  assert.equal(status(await inventory(2)).reserved, 0);
+  // A failure returns a unit. Even a signed late success cannot reclaim it.
+  await loser.begin('vacated', subscribe(20));
+  status(await loser.post('fail', { op: 'failed', key: 'vacated' }));
+  assert.equal(status(await inventory(0)).reserved, 0);
+  const late = status(await loser.post('late', paid('vacated', 2000, 88)));
+  assert.deepEqual([late.review, late.monthly, late.stock.units], [true, zero, 0]);
   assert.equal(status(await inventory(2)).reserved, 0);
 }
 
@@ -250,5 +352,8 @@ export async function billing(t) {
   await lastSeat(t);
   await tiers(t);
   await callbacks(t);
+  await reloads(t);
+  await upgrades(t);
+  await sharedBalance(t);
   await rollback(t);
 }

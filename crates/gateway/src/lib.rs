@@ -70,10 +70,6 @@ const SYSTEM_OPS: &[&str] = &[
 ];
 /// Signed test operations, served only in synthetic mode.
 const SYNTHETIC_OPS: &[&str] = &[
-    "billing/owner",
-    "billing/event",
-    "billing/report",
-    "capacity/inventory",
     "ledger/state",
     "ledger/receipt",
     "ledger/settle",
@@ -85,6 +81,10 @@ const SYNTHETIC_OPS: &[&str] = &[
     "capacity/state",
     "capacity/proof",
     "capacity/revoke",
+    "billing/owner",
+    "billing/event",
+    "billing/report",
+    "capacity/inventory",
 ];
 
 /// One supplier path for one exact model version. Routes for a model are tried in

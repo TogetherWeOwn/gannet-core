@@ -12,7 +12,7 @@ use worker::SqlStorage;
 
 use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
-use crate::ledger::Ledger;
+use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
 
@@ -107,7 +107,14 @@ pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
-pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
+pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
+    if load(sql)?.is_some() {
+        return Err(Fail::Http(409, "unsafe_downgrade"));
+    }
+    Ok(())
+}
+
+pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), LedgerError> {
     #[derive(Deserialize)]
     struct Gate {
         #[serde(deserialize_with = "crate::exact::de_opt")]
@@ -120,7 +127,7 @@ pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
         )?
         .one()?;
     if gate.stop.is_some_and(|stop| now >= stop) {
-        return Err(Fail::Http(409, "billing_reconciliation"));
+        return Err(LedgerError::BillingReconciliation);
     }
     Ok(())
 }
