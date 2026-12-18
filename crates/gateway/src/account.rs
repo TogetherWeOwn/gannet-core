@@ -4,6 +4,8 @@
 //! authenticate inside that transaction; lease operations are reachable only from the
 //! Worker's own chat path; system operations only after the Worker verified a signature.
 
+mod computers;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -458,8 +460,10 @@ impl DurableObject for Account {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let next = self.recover_expired();
-        if let Ok(Some(at)) = next {
+        let next = self
+            .recover_expired()
+            .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
+        if let Some(at) = next {
             self.arm(at)
                 .await
                 .map_err(|e| worker::Error::RustError(format!("{e:?}")))?;
@@ -621,6 +625,32 @@ impl Account {
             Ok(ApiKey::parse(token)?)
         };
         match op {
+            "computers/view" | "computers/act" | "computers/control"
+                if crate::synthetic(&self.env) =>
+            {
+                let op = match op {
+                    "computers/control" => computers::Operation::Control(
+                        serde_json::from_str(body)?,
+                        self.controlled_clock(),
+                    ),
+                    "computers/act" => {
+                        computers::Operation::User(key()?, Some(serde_json::from_str(body)?))
+                    }
+                    _ => computers::Operation::User(key()?, None),
+                };
+                // Arm before the transaction so a lost response cannot strand a new lease.
+                if let computers::Operation::User(ref key, Some(_)) = op {
+                    access::authenticate(&sql, &id, key)?;
+                    self.arm(now + 1000).await?;
+                }
+                let now = self.now();
+                let (view, next) =
+                    self.tx(move || computers::handle(&sql, &ledger, &id, now, op))?;
+                if let Some(at) = next {
+                    self.arm(at).await?;
+                }
+                Ok(json(200, &view)?)
+            }
             // ---- key operations: authenticated in the same transaction as their reads and writes
             "reserve" => {
                 let key = key()?;
@@ -687,6 +717,9 @@ impl Account {
                 let key = key()?;
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
+                    if computers::owns(&sql, &input.request)? {
+                        return Err(Fail::Http(409, "computer_request"));
+                    }
                     let hold = Hold {
                         price_version: PRICE_VERSION.into(),
                         item: input.item,
@@ -773,7 +806,7 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !access::guarded(&sql)? {
+                if !access::guarded(&sql)? || !computers::guarded(&sql)? {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
@@ -876,6 +909,9 @@ impl Account {
                 }
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
+                    if computers::owns(&sql, &input.request)? {
+                        return Err(Fail::Http(409, "computer_request"));
+                    }
                     if request_row(&sql, &input.request)?.is_some() {
                         return Err(Fail::Http(409, "chat_request"));
                     }
@@ -894,6 +930,9 @@ impl Account {
                 }
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
+                    if computers::owns(&sql, &input.request)? {
+                        return Err(Fail::Http(409, "computer_request"));
+                    }
                     if request_row(&sql, &input.request)?.is_some() {
                         return Err(Fail::Http(409, "chat_request"));
                     }
@@ -1155,6 +1194,7 @@ impl Account {
         let account =
             AccountId::parse(account.name).map_err(|_| Fail::Http(500, "invalid_account"))?;
         let ledger = Ledger::open(&sql, &account, now)?;
+        let synthetic = crate::synthetic(&self.env);
         self.tx(move || {
             let expired: Vec<RequestKeyRow> = sql
                 .exec(
@@ -1187,7 +1227,8 @@ impl Account {
                     None,
                 )?
                 .to_array()?;
-            Ok(next.into_iter().next().and_then(|r| r.v))
+            let computer = if synthetic { computers::recover(&sql, &ledger, &account, now)? } else { None };
+            Ok(next.into_iter().filter_map(|r|r.v).chain(computer).min())
         })
     }
 
@@ -1395,7 +1436,7 @@ fn burst_used(sql: &SqlStorage, account: &AccountId) -> Result<Amount, Fail> {
             None,
         )?
         .to_array()?;
-    let mut used = Amount::ZERO;
+    let mut used = computers::premium(sql, account)?;
     for row in rows {
         let max = u64::try_from(row.reserved).map_err(|_| LedgerError::Invariant)?;
         let premium = match row.receipt {
@@ -1440,6 +1481,9 @@ fn reserve(
         model: input.model.clone(),
     };
     let (holder, prior) = access::admit(sql, account, key, &input.request, &item)?;
+    if computers::owns(sql, &input.request)? {
+        return Err(AccessError::Conflict.into());
+    }
     if let Some(row) = request_row(sql, &input.request)? {
         if row.fingerprint != input.fingerprint {
             return Err(Fail::Http(409, "conflict"));
