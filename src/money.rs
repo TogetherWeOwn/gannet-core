@@ -33,6 +33,10 @@ impl Amount {
         }
     }
 
+    pub(crate) const fn from_micros(micros: u64) -> Amount {
+        Amount(micros * 1_000_000)
+    }
+
     pub const fn pico(self) -> u64 {
         self.0
     }
