@@ -330,8 +330,12 @@ impl<'a> Book<'a> {
             let a = self.supply.get_mut(id).ok_or(INCONSISTENT)?;
             match run.state {
                 State::Removed | State::Refused => continue,
+                State::Running | State::Pending if self.sim.unisolated => {
+                    a.isolate(now);
+                    save(self.sql, "attempt", id, a)?;
+                }
                 State::Running if a.stop_requested.is_none() => {
-                    if now < run.expires && !self.sim.unisolated {
+                    if now < run.expires {
                         continue;
                     }
                     a.stop(now.min(run.expires), &std::mem::take(&mut self.sim.fault));
@@ -912,14 +916,22 @@ pub(super) fn recover(
     Ok(book.next_alarm())
 }
 
-pub(super) fn guarded(sql: &SqlStorage) -> Result<bool, Fail> {
-    let runs = records::<Run>(sql, "run")?;
-    let paid = runs.values().any(|r| r.fee != Amount::ZERO);
-    Ok(!runs.values().any(|r| r.active() || r.state == State::Kept)
-        && records::<Attempt>(sql, "attempt")?
+pub(super) fn guarded(
+    sql: &SqlStorage,
+    account: &AccountId,
+    ledger: &Ledger,
+    now: i64,
+) -> Result<bool, Fail> {
+    // Apply the same one-to-one inventory and tenant checks as recovery.
+    let book = Book::open(sql, account, ledger, now)?;
+    let paid = book.runs.values().any(|r| r.fee != Amount::ZERO);
+    Ok(!book.blocked()
+        && !book
+            .runs
             .values()
-            .all(|a| a.removed)
-        && records::<Snapshot>(sql, "snapshot")?.is_empty()
+            .any(|r| r.active() || r.state == State::Kept)
+        && book.supply.values().all(|a| a.removed)
+        && book.snapshots.is_empty()
         && (!paid || access::allowance(sql)?.is_none()))
 }
 

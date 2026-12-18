@@ -85,6 +85,13 @@ impl Attempt {
         self.report_at = self.stop.max(now + i64::from(wait));
     }
 
+    /// The simulator can cut off a whole partition even when its individual
+    /// allocation or stop replies are missing. Preserve the evidence deadline.
+    pub fn isolate(&mut self, now: i64) {
+        self.stop_requested.get_or_insert(now);
+        self.stop = self.stop.min(now);
+    }
+
     pub fn cost(&self, now: i64) -> Option<Amount> {
         let hourly = match self.size {
             MachineSize::Small => 18_000_000_000,

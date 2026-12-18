@@ -54,9 +54,26 @@ try {
   await start('wrangler.toml');
   assert.deepEqual(await get('/v1/computers'),pending);
   await control('computers/control',{at:80});
-  const final = await submit('remove',{op:'remove',source:'a'});
-  const receipt = final.runs[0].receipts.at(-1);
+  const settled = await submit('remove',{op:'remove',source:'a'});
+  const receipt = settled.runs[0].receipts.at(-1);
   assert.equal(receipt.charged.total,'0.001000000000');
+  // Carry an additive fee through the old reader too. It must see the
+  // wallet debit, and must never admit a paid burst on the smaller subtotal.
+  const plan = {seat_price:'20.000000000000',members:1,purchased:1,burst_enabled:true,burst_cap:'1.000000000000'};
+  await control('ledger/credit',{event:'extra',credit:{source:'wallet',amount:'1.000000000000'}});
+  await control('plan',plan);
+  await control('computers/control',{spare:true});
+  await submit('b',{...create,seconds:1});
+  await control('computers/control',{at:81});
+  await submit('c',{...create,seconds:1,max_fee:'0.150000000000'});
+  await control('computers/control',{at:82});
+  for (const source of ['b','c']) await submit('remove-'+source,{op:'remove',source});
+  assert.equal((await guard(base(),inventory)).ready,false);
+  await control('plan',{...plan,burst_enabled:false,burst_cap:'0.000000000000'});
+  const final = await get('/v1/computers');
+  const paid = final.runs.find(r => r.id === 'c').receipts.at(-1);
+  assert.equal(paid.computer_fee.start,'0.150000000000');
+  assert.equal(final.balance.wallet,'0.850000000000');
   assert.equal((await guard(base(),inventory)).ready,true);
   await halt();
   assert.equal(scan(persist,inventory).ready,true);
@@ -64,13 +81,16 @@ try {
   await get('/v1/computers',404);
   assert.deepEqual(await get('/v1/balance'),final.balance);
   assert.deepEqual(await control('ledger/receipt',{event:receipt.event}),receipt);
+  assert.deepEqual(await control('ledger/receipt',{event:paid.event}),paid);
   const after = await control('ledger/credit',{event:'after',credit:{source:'wallet',amount:'1.000000000000'}});
   await halt();
   await start('wrangler.toml');
   const replay = await submit('a',create);
   assert.deepEqual(replay.runs,final.runs);
   assert.deepEqual(replay.balance,after);
-  assert.equal((await control('computers/control',{})).attempts.length,1);
+  const restored = await control('computers/control',{});
+  assert.equal(restored.attempts.length,3);
+  assert.ok(restored.attempts.every(a => a.record.removed && !a.running));
   await halt();
   // A pre-upgrade backup without the later events stays isolated.
   rt.persist = prior;
@@ -78,7 +98,7 @@ try {
   assert.deepEqual(await get('/v1/balance'),before);
   assert.equal((await get('/v1/computers')).runs.length,0);
   assert.notDeepEqual(before,after);
-  console.log('T9 rollback: blocked while pending, M5 read one $0.001 receipt, M8 replay retained the later credit, stale backup isolated');
+  console.log('T9 rollback: blocked while pending or paid bursts enabled, M5 read $0.001 and $0.15 fee receipts, M8 replay retained the later credit, stale backup isolated');
 } finally {
   await halt();
   fs.rmSync(dir,{recursive:true,force:true});

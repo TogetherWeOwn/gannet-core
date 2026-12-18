@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { parseReceipts } from '../../../packages/contract/index.js';
 import { MODEL, ZERO, fund, setPlan, state } from './cases.mjs';
-import { call, provision, system, user } from './runtime.mjs';
+import { call, chat, provision, system, user } from './runtime.mjs';
 
 const path = '/v1/computers';
 const day = '0.080000000000';
@@ -187,6 +187,37 @@ export async function t9_starts(t) {
   await short.clean();
 }
 
+export async function t9_shared_cap(t) {
+  const account = t.acct('vm_premium');
+  const { control, submit, clean } = await fixture(t, account, paid);
+  const model = i => chat(t.base(),account,{request:'ai-'+i,model:MODEL,input_tokens:10,max_output_tokens:10},{
+    clock:1_000_000+i,scenario:{'*':{chunks:1,usage:{input:10,output:10,cached:0}}}
+  });
+  // The sixth M5 call includes 475000 picodollars of premium. The next
+  // machine must read the stored receipt, even after its plan is refreshed.
+  for (let i=1;i<=6;i++) {
+    const r = await model(i);
+    const receipt = r.lines.find(l => l.type === 'receipt')?.receipt;
+    assert.equal(receipt?.charged.wallet,i === 6 ? '0.000000475000' : ZERO);
+  }
+  await control({at:0,spare:true});
+  await submit('a',create(1));
+  await control({at:1});
+  await setPlan(t,account,{...paid,burst_cap:'0.150000474999'});
+  const second = create(1,'default',one);
+  assert.equal((await submit('b',second,429)).error,'burst_cap');
+  assert.equal((await control()).attempts.length,1);
+  await setPlan(t,account,{...paid,burst_cap:'0.150000475000'});
+  await submit('b',second);
+  assert.equal((await model(7)).body?.reason,'burst_cap');
+  await control({at:2});
+  assert.equal((await model(8)).body?.reason,'burst_cap');
+  assert.equal((await submit()).balance.wallet,'0.849999525000');
+  for (const id of ['a','b']) await submit('remove-'+id,use('remove',id));
+  await setPlan(t,account,{});
+  await clean();
+}
+
 export async function t9_storage(t) {
   const account = t.acct('retained');
   const { control, submit, clean } = await fixture(t, account, { seat_price: '100.000000000000' });
@@ -225,6 +256,32 @@ export async function t9_storage(t) {
   await submit('late',renew,404);
   assert.equal((await submit()).balance.wallet,'0.840000000000');
   console.log('T9 stopped storage expected and observed', next.storage.map(d => d.fee), next.balance.wallet);
+  await clean();
+}
+
+export async function t9_isolation_loss(t) {
+  const { control, submit, clean } = await fixture(t, t.acct('cutoff'), {seat_price:'100.000000000000'});
+  await control({at:1});
+  await submit('a', create());
+  await control({at:2,fault:{lost_stop:{delay:20,report_after:50}}});
+  await submit('halt',use('stop','a'));
+  const cutoff = await control({at:3,isolated:false});
+  assert.equal(cutoff.attempts[0].running,false);
+  assert.equal(cutoff.attempts[0].record.stop,3);
+  await control({at:4,isolated:true});
+  await submit('b',create(),409);
+  await control({at:52,fault:{lost_start:{report_after:15}}});
+  assert.equal(last(await submit(),'a').lines[0].quantity,2);
+  await submit('b',create());
+  const isolated = await control({at:54,isolated:false});
+  assert.ok(isolated.attempts.every(a => !a.running));
+  assert.equal(isolated.attempts[1].record.stop,54);
+  await control({at:55,isolated:true});
+  assert.equal(last(await submit(),'b').status,'pending');
+  await submit('c',create(),409);
+  await control({at:67});
+  assert.equal(last(await submit(),'b').lines[0].quantity,2);
+  for (const id of ['a','b']) await submit('remove-'+id,use('remove',id));
   await clean();
 }
 
