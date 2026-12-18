@@ -384,3 +384,170 @@ fn a_hold_names_the_route_the_caller_left_out() {
         ]
     );
 }
+
+/// The route the two-route world counts in pool a for model A.
+const COUNTED: &str = "syn-pool-a-route";
+
+/// Every kind of record that places `route` in `pool` for `service`.
+fn placing(route: &str, pool: &str, service: &Service) -> [Claim; 4] {
+    let pool = PoolId::parse(pool).unwrap();
+    let route = RouteId::parse(route).unwrap();
+    let check = |check| Claim::Route {
+        pool: pool.clone(),
+        route: route.clone(),
+        service: service.clone(),
+        check,
+    };
+    [
+        check(RouteCheck::GatewayRights),
+        check(RouteCheck::Upstream),
+        Claim::RouteCost {
+            pool: pool.clone(),
+            route: route.clone(),
+            service: service.clone(),
+            cost_bp: 5_000,
+        },
+        Claim::PoolRoutes {
+            pool,
+            routes: [(route, service.clone())].into_iter().collect(),
+        },
+    ]
+}
+
+/// The honest records of `world` plus `record`, decided.
+fn with(world: &Snapshot, record: Record) -> Decision {
+    let mut records = honest(world);
+    records.push(record);
+    decide(world, records)
+}
+
+/// Decides every record alone and lists those whose outcome `expected` rejects.
+fn unexpected(
+    world: &Snapshot,
+    records: impl IntoIterator<Item = Record>,
+    expected: fn(&Decision) -> bool,
+) -> Vec<String> {
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let decision = with(world, record.clone());
+            (!expected(&decision))
+                .then(|| format!("{:?} {:?}: {decision}", record.verdict, record.claim))
+        })
+        .collect()
+}
+
+fn held(decision: &Decision) -> bool {
+    matches!(decision, Decision::Held { .. })
+}
+
+fn authorized(decision: &Decision) -> bool {
+    *decision == Decision::Authorized
+}
+
+/// Route ids are unique across pools. A record that places the counted route anywhere else
+/// contradicts the caller, whichever pool it names and whether it supports or refutes.
+#[test]
+fn rr_a_trusted_record_placing_a_counted_route_elsewhere_holds_under_either_verdict() {
+    let world = two_route_world(LIVE);
+    assert_eq!(decide(&world, honest(&world)), Decision::Authorized);
+    let elsewhere = [
+        ("syn-pool-q", model(MODEL_A)),
+        ("syn-pool-b", model(MODEL_A)),
+        ("syn-pool-a", model(MODEL_B)),
+        ("syn-pool-a", Service::Compute),
+    ];
+    let records = elsewhere.iter().flat_map(|(pool, service)| {
+        placing(COUNTED, pool, service)
+            .into_iter()
+            .flat_map(|claim| {
+                [Verdict::Supports, Verdict::Refutes].map(|verdict| trusted(claim.clone(), verdict))
+            })
+    });
+    let missed = unexpected(&world, records, held);
+    assert!(missed.is_empty(), "not held:\n{}", missed.join("\n"));
+}
+
+#[test]
+fn rr_a_misplacing_record_holds_whatever_its_decision_or_basis() {
+    let world = two_route_world(LIVE);
+    let another = DecisionId::parse("syn-decision-2").unwrap();
+    let records = [Basis::Research, Basis::Simulation, Basis::Synthetic]
+        .into_iter()
+        .flat_map(|basis| {
+            let another = another.clone();
+            placing(COUNTED, "syn-pool-q", &model(MODEL_A))
+                .into_iter()
+                .flat_map(move |claim| {
+                    let another = another.clone();
+                    [Verdict::Supports, Verdict::Refutes].map(|verdict| Record {
+                        decision: another.clone(),
+                        basis,
+                        ..trusted(claim.clone(), verdict)
+                    })
+                })
+        });
+    let missed = unexpected(&world, records, held);
+    assert!(missed.is_empty(), "not held:\n{}", missed.join("\n"));
+}
+
+/// The caller presents pool q with no capacity, so q is never counted. Records of q still bind
+/// every route a counted pool lists, an unproven one included.
+#[test]
+fn rr_a_pool_the_caller_presents_but_does_not_count_still_binds_counted_routes() {
+    let mut pools = two_group_pools(capacity(), LIVE);
+    let q1 = route("syn-route-q1", model(MODEL_A), LIVE);
+    pools.push(pool("syn-pool-q", "syn-up-q", Quantities::ZERO, vec![q1]));
+    let mut unproven = route("syn-route-b2", model(MODEL_A), LIVE);
+    unproven.evidence.remove(&RouteCheck::Privacy);
+    pools[1].routes.push(unproven);
+    let world = world(pools, LIVE);
+    assert_eq!(decide(&world, honest(&world)), Decision::Authorized);
+
+    let records = [COUNTED, "syn-route-b2"].into_iter().flat_map(|counted| {
+        let list = Claim::PoolRoutes {
+            pool: PoolId::parse("syn-pool-q").unwrap(),
+            routes: ["syn-route-q1", counted]
+                .into_iter()
+                .map(|id| (RouteId::parse(id).unwrap(), model(MODEL_A)))
+                .collect(),
+        };
+        [Verdict::Supports, Verdict::Refutes].map(|verdict| trusted(list.clone(), verdict))
+    });
+    let missed = unexpected(&world, records, held);
+    assert!(missed.is_empty(), "not held:\n{}", missed.join("\n"));
+}
+
+#[test]
+fn rr_records_about_other_route_ids_or_without_standing_do_not_hold() {
+    let world = two_route_world(LIVE);
+    let mut records = Vec::new();
+    for service in [model(MODEL_A), Service::Compute] {
+        for claim in placing("syn-route-elsewhere", "syn-pool-q", &service) {
+            records
+                .extend([Verdict::Supports, Verdict::Refutes].map(|v| trusted(claim.clone(), v)));
+        }
+    }
+    let [gateway, _, cost, _] = placing("syn-route-elsewhere", "syn-pool-a", &model(MODEL_B));
+    for claim in [gateway, cost] {
+        records.extend([Verdict::Supports, Verdict::Refutes].map(|v| trusted(claim.clone(), v)));
+    }
+    for claim in placing(COUNTED, "syn-pool-q", &model(MODEL_A)) {
+        for verdict in [Verdict::Supports, Verdict::Refutes] {
+            records.push(Record {
+                valid_until: NOW,
+                ..trusted(claim.clone(), verdict)
+            });
+            records.push(Record {
+                source: SourceId::parse("syn-source-research").unwrap(),
+                ..trusted(claim.clone(), verdict)
+            });
+        }
+    }
+    let wrongly_held = unexpected(&world, records, authorized);
+    assert!(
+        wrongly_held.is_empty(),
+        "held:\n{}",
+        wrongly_held.join("\n")
+    );
+}
