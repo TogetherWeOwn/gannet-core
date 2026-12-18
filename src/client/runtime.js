@@ -98,7 +98,16 @@ const DEPTH = 127;
 const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
 const LITERALS = { t: ['true', true], f: ['false', false], n: ['null', null] };
 const ESCAPES = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
-const member = (path, key) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? `${path}.${key}` : `${path}[${show(key)}]`);
+// The member names the contract defines. Any other name came from the reply, so a path shows it as
+// `*` and an error never repeats it.
+const NAMES = new Set(
+  (function names(schema) {
+    if (typeof schema !== 'object' || schema === null) return [];
+    const own = TYPES.object(schema.properties) ? Object.keys(schema.properties) : [];
+    return [...own, ...Object.values(schema).flatMap(names)];
+  })(SCHEMAS),
+);
+const member = (path, key) => (NAMES.has(key) ? `${path}.${key}` : `${path}.*`);
 
 // The value JSON.parse returns, and the `tokens` that `check` needs. It also refuses what JSON.parse
 // lets through and serde does not: a member named twice in one object, text that is not well-formed
@@ -288,30 +297,30 @@ export function createClient({ baseUrl, fetch = globalThis.fetch }) {
       const path = request === '.' || request === '..' ? `?request=${request}` : `/${encodeURIComponent(request)}`;
       return get(`/v1/receipts${path}`, ref('Receipts'), (receipts) => {
         expect(receipts.length > 0, '$', 'at least one receipt: a request without any is a 404');
-        const { account } = receipts[0];
+        // An expectation names the caller's request or a position in the reply, never a value the
+        // reply holds, such as another account or event.
         const events = new Set();
-        let settled;
+        let settle;
         receipts.forEach((receipt, i) => {
           const at = `$[${i}]`;
           const prior = receipts[i - 1];
           expect(receipt.request === request, `${at}.request`, `${show(request)}, the request asked for`);
-          const before = prior?.sequence ?? -1;
-          expect(receipt.sequence > before, `${at}.sequence`, `more than ${before}: receipts come in sequence order`);
-          expect(receipt.account === account, `${at}.account`, `${show(account)}: one history has one account`);
           if (prior === undefined) {
             expect(receipt.event === request, `${at}.event`, `${show(request)}: a history opens with the hold or denial whose event is its request`);
           } else {
+            expect(receipt.sequence > prior.sequence, `${at}.sequence`, `more than $[${i - 1}].sequence: receipts come in sequence order`);
+            expect(receipt.account === receipts[0].account, `${at}.account`, 'the account of $[0]: one history has one account');
             expect(!events.has(receipt.event), `${at}.event`, 'an event not already in this history');
           }
           events.add(receipt.event);
           const next = NEXT.get(prior?.status);
           const when = prior ? `after ${show(prior.status)}` : 'first';
           expect(next.includes(receipt.status), `${at}.status`, `${next.map(show).join(' or ') || 'no receipt'} ${when}`);
-          if (receipt.status === 'settled') settled = receipt;
+          if (receipt.status === 'settled') settle = i;
           if (receipt.status === 'corrected') {
-            const which = `the settle at sequence ${settled.sequence}`;
-            expect(receipt.corrects.event === settled.event, `${at}.corrects.event`, `${show(settled.event)}, ${which}`);
-            expect(receipt.corrects.sequence === settled.sequence, `${at}.corrects.sequence`, `${settled.sequence}, ${which}`);
+            const settled = receipts[settle];
+            expect(receipt.corrects.event === settled.event, `${at}.corrects.event`, `the event of the settle at $[${settle}]`);
+            expect(receipt.corrects.sequence === settled.sequence, `${at}.corrects.sequence`, `the sequence of the settle at $[${settle}]`);
           }
         });
       });

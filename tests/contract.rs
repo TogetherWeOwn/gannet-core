@@ -345,6 +345,10 @@ fn the_reviewed_candidate_tarballs_are_kept_byte_for_byte() {
             "gannet-contract-1.1.2-rc.2.tgz",
             "34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6",
         ),
+        (
+            "gannet-contract-1.1.2-rc.3.tgz",
+            "9e65117e93b58a4defa8feeb6d87005e33e2f2c65280490cb9c7d8f894fa802c",
+        ),
     ] {
         let bytes = std::fs::read(repo().join("packages").join(tarball)).unwrap();
         assert_eq!(hex(&sha2::Sha256::digest(&bytes)), sum, "{tarball}");
@@ -456,7 +460,7 @@ fn openapi_component_schemas_are_the_published_schemas() {
 fn openapi_describes_four_reads_with_resolvable_refs() {
     let openapi = json(&committed()["openapi.json"]);
     assert_eq!(openapi["openapi"], "3.1.1");
-    assert_eq!(openapi["info"]["version"], "1.1.2-rc.3");
+    assert_eq!(openapi["info"]["version"], "1.1.2-rc.4");
     assert!(openapi.get("security").is_none());
     let mut operations = Vec::new();
     for (path, item) in openapi["paths"].as_object().unwrap() {
@@ -851,6 +855,12 @@ fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
         let decoded = json!(probe.error_path);
         let fetched = (!probe.call.is_null())
             .then(|| json!(probe.fetch_path.as_ref().map(|p| format!("{p} {status}"))));
+        if let Some(leaked) = verdict.get("leaked") {
+            problems.push(format!(
+                "{}: Rust hides it, client error repeats {leaked}",
+                probe.label
+            ));
+        }
         if verdict["decoded"] != decoded || verdict.get("fetched").cloned() != fetched {
             problems.push(format!(
                 "{}: Rust {decoded} then {fetched:?}, client {verdict}",
@@ -1204,6 +1214,13 @@ fn the_generated_client_reads_every_token_as_serde_does() {
                     assert_eq!(reads, token == n.to_string(), "{label} {path} = {token}");
                     probe(format!("= {token}"), text, reads);
                 }
+                // The integers either side, which can break a history's sequence order or the
+                // settle a correction names.
+                for other in [n - 1, n + 1] {
+                    let text = with_raw(&doc, &pointer, &other.to_string());
+                    let reads = rust_accepts(&decoder, text.as_bytes());
+                    probe(format!("= {other}"), text, reads);
+                }
                 counts[0] += 1;
             }
             if value.is_string() {
@@ -1250,18 +1267,21 @@ fn rust_and_the_client_refuse_the_same_bodies_down_to_the_bytes() {
     let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     let every_type =
         r#"{"a":"é😀\u0000","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true,"g":1e-400}"#;
+    // `x` is a member the contract does not define, named so that an error repeating it shows. The
+    // client's paths show it as `*`.
+    let x_name = "x_undeclared_member";
     for (label, decoder, doc) in documents() {
         let (root, at) = if doc.is_array() {
-            ("/0", "$[0].x")
+            ("/0", "$[0].*")
         } else {
-            ("", "$.x")
+            ("", "$.*")
         };
         // The arrays and objects around `x`: the document, and a receipt in a list.
         let outer = 1 + root.len() / 2;
         let mut extra = doc.clone();
         let object = extra.pointer_mut(root).unwrap().as_object_mut().unwrap();
-        object.insert("x".into(), json!(MARK));
-        let x = format!("{root}/x");
+        object.insert(x_name.into(), json!(MARK));
+        let x = format!("{root}/{x_name}");
         let raw = |text: &str| with_raw(&extra, &x, text).into_bytes();
         // `x` holding a string of these bytes, which need not be UTF-8.
         let string = |bytes: &[u8]| {
@@ -1275,7 +1295,7 @@ fn rust_and_the_client_refuse_the_same_bodies_down_to_the_bytes() {
         for (what, bytes, error_path) in [
             (
                 "x twice",
-                with_member_twice(&extra, root, "x", &json!(1)).into_bytes(),
+                with_member_twice(&extra, root, x_name, &json!(1)).into_bytes(),
                 x_at.clone(),
             ),
             ("x = \"\\ud800\"", raw(r#""\ud800""#), x_at.clone()),

@@ -72,7 +72,7 @@ mutate client-quote-seats packages/contract/index.js \
 mutate client-receipt-request packages/contract/index.js \
   'expect(receipt.request === request,' 'expect(true,' node
 mutate client-receipt-order packages/contract/index.js \
-  'expect(receipt.sequence > before,' 'expect(true,' node
+  'expect(receipt.sequence > prior.sequence,' 'expect(true,' node
 mutate client-receipt-empty packages/contract/index.js \
   'expect(receipts.length > 0,' 'expect(true,' node
 mutate client-dot-query packages/contract/index.js \
@@ -102,7 +102,7 @@ mutate one-pending-per-hold src/schema.sql \
 mutate pending-after-resolution src/ledger.rs \
   'resolution_of(&tx, hold_seq, Kind::Settle)? {' 'resolution_of(&tx, hold_seq, Kind::Settle)?.filter(|_| false) {'
 mutate client-history-account packages/contract/index.js \
-  'expect(receipt.account === account,' 'expect(true,' node
+  'expect(receipt.account === receipts[0].account,' 'expect(true,' node
 mutate client-history-opening-event packages/contract/index.js \
   'expect(receipt.event === request,' 'expect(true,' node
 mutate client-history-event-once packages/contract/index.js \
@@ -127,6 +127,16 @@ mutate client-corrects-sequence packages/contract/index.js \
   'expect(receipt.corrects.sequence === settled.sequence,' 'expect(true,' node
 mutate client-fetch-without-bytes packages/contract/index.js \
   "if (typeof response?.arrayBuffer !== 'function') {" 'if (false) {' node
+mutate client-undeclared-name packages/contract/index.js \
+  'NAMES.has(key) ?' 'true ?' node
+mutate client-echo-account packages/contract/index.js \
+  "'the account of \$[0]: one history has one account'" '`${show(receipts[0].account)}: one history has one account`' node
+mutate client-echo-sequence packages/contract/index.js \
+  'more than $[${i - 1}].sequence:' 'more than ${prior.sequence}:' node
+mutate client-echo-settle-event packages/contract/index.js \
+  '`the event of the settle at $[${settle}]`' 'show(settled.event)' node
+mutate client-echo-settle-sequence packages/contract/index.js \
+  '`the sequence of the settle at $[${settle}]`' 'String(settled.sequence)' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

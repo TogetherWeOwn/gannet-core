@@ -55,18 +55,20 @@ website. `gannet-contract` generates it from the same Rust types as `contract/v1
 
 | Version | File | SHA-256 | npm integrity |
 | --- | --- | --- | --- |
-| 1.1.2-rc.3, unpublished candidate | `gannet-contract-1.1.2-rc.3.tgz` | `9e65117e93b58a4defa8feeb6d87005e33e2f2c65280490cb9c7d8f894fa802c` | `sha512-VcJZgx6g/9sefpyiwinmLAm5eJufivPhYI0aLED5hYKemYG2hMrydB2DnTNOcL9fnY9WYWn+eueXxzOWRwtIcg==` |
+| 1.1.2-rc.4, unpublished candidate | `gannet-contract-1.1.2-rc.4.tgz` | `a535c06bef2fed600a03effc5cfd911936035cee12c22d53d8f58de9cd99757c` | `sha512-74V/ariMNJNEoqdS1GPTyqoFg87QpIW+179qAzN0VNqIw9ch1I2afPsbpOMO0znNXBS3h6VHMsKL4QRyCgx64A==` |
+| 1.1.2-rc.3, superseded | `gannet-contract-1.1.2-rc.3.tgz` | `9e65117e93b58a4defa8feeb6d87005e33e2f2c65280490cb9c7d8f894fa802c` | `sha512-VcJZgx6g/9sefpyiwinmLAm5eJufivPhYI0aLED5hYKemYG2hMrydB2DnTNOcL9fnY9WYWn+eueXxzOWRwtIcg==` |
 | 1.1.2-rc.2, superseded | `gannet-contract-1.1.2-rc.2.tgz` | `34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6` | `sha512-s6E44pVHLwc9G/+5IE13UgpAp2RnU08FBf18E6p0jlJQf30cgXSb+9IIA1nT8bPChiLUtDvadMuyk9Nv56hUQw==` |
 | 1.1.2-rc.1, superseded | `gannet-contract-1.1.2-rc.1.tgz` | `5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2` | `sha512-yFkWEj9xsk8RCO1XSqypRqrCbuXezaXwWLL97H4/v3L+kbfpatjwNQkonRhM5/lYBkGcYyNb83G51U5iJt+C9Q==` |
 | 1.1.1 | `gannet-contract-1.1.1.tgz` | `9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08` | `sha512-Ta9LPzt207RhkMB/YUUFklbedwEuWPqCLBGLg+LE0275+RDr6QJfOcguoz69ubE1WZryo7TulGwEw/AY9U9x3g==` |
 | 1.1.0, withdrawn | `gannet-contract-1.1.0.tgz` | `6e4c21413d0ce9c41c9a0b08917394c3f94c7e7cb2ca4df5da90cb7aaa2bc156` | `sha512-gvrKdzrm8UTqM1mb346skVuIxV5p2PwoePttXTEq6hFeFVBEkHc12+yPXCjIOaUbib+SperRPJV740T0Dr4Jiw==` |
 
 1.1.0 accepted amounts above 9223372.036854775807, which Rust cannot store. Do not vendor it.
-1.1.2-rc.3 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
-review releases its successor. 1.1.2-rc.2 was never released: `listReceipts` resolved to histories
+1.1.2-rc.4 is an unreviewed candidate that is not published anywhere. Keep vendoring 1.1.1 until a
+review releases its successor. 1.1.2-rc.3 was never released: its errors repeated identifiers from
+the response, such as another account or the event a correction named. 1.1.2-rc.2 was never released: `listReceipts` resolved to histories
 no ledger records, such as a receipt of another account, an event twice, or a settle without its
 hold. 1.1.2-rc.1 was never released either: it refused the request keys `.` and `..` instead of
-fetching them. `packages` keeps the 1.1.1, 1.1.2-rc.1 and 1.1.2-rc.2 tarballs byte for byte, and
+fetching them. `packages` keeps the 1.1.1 and 1.1.2-rc.1 to rc.3 tarballs byte for byte, and
 `cargo test` checks each against its `.sha256`.
 
 The package holds `package.json`, `index.d.ts` and `index.js`: ESM with no dependencies. It exports
@@ -99,6 +101,13 @@ and only a settle takes corrections, each naming that settle. These are the rule
 and `src/schema.sql` enforce. A history read while the request is open stops early, which the
 client accepts.
 
+A `ContractError` has the JSONPath of the first damage and what the contract expects there. It
+never repeats an identifier from the response, which a website may show while it withholds the
+receipts themselves. A member name the contract does not define appears in the path as `*`, and
+an expectation names a position such as `$[0]`, or the request, tier or seat count the caller
+passed, instead of an account, event or sequence from the response. `ApiError` carries the
+server's error body, whose `code` and `message` the server writes for the caller.
+
 The client cannot know which account the caller expects, or see a receipt left out where the rest
 still reads as a history, such as a pending before its settle or the latest correction. The caller
 compares `account` with the account it asked for, and the history with records it trusts, such as
@@ -113,7 +122,8 @@ that are easy to get wrong. `cargo test --test transport` stores distinct histor
 two accounts, one of each shape a ledger records, reopens SQLite, serves it on 127.0.0.1 and reads
 every history back through the packaged client and Node's `fetch`, byte for byte. It does the same
 for every run of up to four ledger operations on one request, 2800 runs in 11 shapes, and serves
-twelve substituted or impossible histories, which the client refuses where 1.1.2-rc.2 resolved six.
+fourteen substituted or impossible histories. The client refuses each without repeating an account,
+event or sequence it holds, where 1.1.2-rc.2 resolved eight and 1.1.2-rc.3 repeated values in six.
 
 ### What the decoders refuse beyond `JSON.parse`
 

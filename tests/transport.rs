@@ -193,9 +193,9 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The packaged client of this commit, then the kept 1.1.2-rc.2 and 1.1.1 ones, as module files in
-/// `dir`.
-fn clients(dir: &std::path::Path) -> [std::path::PathBuf; 3] {
+/// The packaged client of this commit, then the kept 1.1.2-rc.3, 1.1.2-rc.2 and 1.1.1 ones, as
+/// module files in `dir`.
+fn clients(dir: &std::path::Path) -> [std::path::PathBuf; 4] {
     let packaged = tarball(&package_tree(&generate()));
     let committed =
         std::fs::read_to_string(repo().join(format!("packages/{TARBALL}.sha256"))).unwrap();
@@ -209,6 +209,7 @@ fn clients(dir: &std::path::Path) -> [std::path::PathBuf; 3] {
     };
     [
         ("current", packaged),
+        ("1.1.2-rc.3", kept("1.1.2-rc.3")),
         ("1.1.2-rc.2", kept("1.1.2-rc.2")),
         ("1.1.1", kept("1.1.1")),
     ]
@@ -248,7 +249,7 @@ fn every_stored_history_reads_back_exactly_through_the_packaged_client() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let [current, rc2, previous] = clients(tmp.path());
+    let [current, _, rc2, previous] = clients(tmp.path());
     let (a, b) = (serve(honest(a)), serve(honest(b)));
     let (base_a, base_b) = (a.base.clone(), b.base.clone());
     let mut calls: Vec<(&str, &str)> = REQUEST_NAMES
@@ -357,6 +358,53 @@ fn fractional(body: Vec<u8>) -> Vec<u8> {
     format!("{}.0{}", &text[..end], &text[end..]).into_bytes()
 }
 
+/// The accounts, events and sequences of a served history that the expectation in `message`
+/// repeats. The request the caller passed and positions such as `$[2]` are not the history's.
+fn echoed(message: &str, body: &[u8], asked: &str) -> Vec<String> {
+    let expected = message.split_once(": expected ").map_or("", |(_, e)| e);
+    let expected = expected.replace(&serde_json::to_string(asked).unwrap(), "");
+    let mut text = String::new();
+    let mut rest = expected.as_str();
+    while let Some(open) = rest.find('[') {
+        text.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        rest = if digits > 0 && after[digits..].starts_with(']') {
+            &after[digits + 1..]
+        } else {
+            text.push('[');
+            after
+        };
+    }
+    text.push_str(rest);
+    let mut ids = BTreeSet::new();
+    let rows: Value = serde_json::from_slice(body).unwrap();
+    for row in rows.as_array().unwrap() {
+        let corrects = &row["corrects"];
+        for value in [
+            &row["account"],
+            &row["event"],
+            &row["sequence"],
+            &corrects["event"],
+        ] {
+            ids.insert(value.to_string().trim_matches('"').to_owned());
+        }
+        ids.insert(corrects["sequence"].to_string());
+    }
+    ids.remove("null");
+    ids.retain(|id| id.len() > 1 || id.parse::<u8>().is_ok());
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    ids.into_iter()
+        .filter(|id| {
+            text.match_indices(id.as_str()).any(|(at, _)| {
+                id.parse::<f64>().is_err()
+                    || !(digit(text[..at].chars().next_back())
+                        || digit(text[at + id.len()..].chars().next()))
+            })
+        })
+        .collect()
+}
+
 /// Answers each target with the bodies queued for it, one per request, in order.
 fn replay(answers: &[(String, Vec<u8>)]) -> Server {
     let mut queued: BTreeMap<String, VecDeque<Vec<u8>>> = BTreeMap::new();
@@ -402,6 +450,10 @@ fn substituted_impossible_and_fractional_replies_fail_over_http() {
     misnamed[2]["corrects"]["sequence"] = misnamed[0]["sequence"].clone();
     let mut swapped = rows("%2e%2e");
     swapped.swap(2, 3);
+    let mut first_account = dot.clone();
+    first_account[0]["account"] = json!("acct_unrelated_example");
+    let mut renamed_settle = rows("%2e");
+    renamed_settle[2]["event"] = json!("evt_other_example");
     // Each lie with the path where this client refuses it, and whether 1.1.2-rc.2 resolved it.
     let lies = [
         (".", body(rows("..")), "$[0].request", false),
@@ -421,13 +473,15 @@ fn substituted_impossible_and_fractional_replies_fail_over_http() {
         ("%2e", body(unsettled), "$[2].status", true),
         ("%2E%2E", body(after_denial), "$[1].status", true),
         ("%2e%2e", body(misnamed), "$[2].corrects.sequence", true),
+        (".", body(first_account), "$[1].account", true),
+        ("%2e", body(renamed_settle), "$[3].corrects.event", true),
     ];
     let answers: Vec<(String, Vec<u8>)> = lies
         .iter()
         .map(|(asked, body, ..)| (receipts_target(&req(asked)), body.clone()))
         .collect();
     let tmp = tempfile::tempdir().unwrap();
-    let [current, rc2, previous] = clients(tmp.path());
+    let [current, rc3, rc2, previous] = clients(tmp.path());
     let run = |client: &std::path::Path, skip: &[&str]| {
         let server = replay(&answers);
         let calls: Vec<(&str, &str)> = lies
@@ -437,12 +491,34 @@ fn substituted_impossible_and_fractional_replies_fail_over_http() {
             .collect();
         let result = node(client, &calls, &[]);
         server.stop();
-        result["calls"].clone()
+        result
+    };
+    // What each refusal repeats of the history it refused.
+    let repeats = |result: &Value| -> Vec<Vec<String>> {
+        let messages = result["messages"].as_array().unwrap();
+        lies.iter()
+            .zip(messages)
+            .map(|((asked, body, ..), message)| echoed(message.as_str().unwrap_or(""), body, asked))
+            .collect()
     };
 
     let refused = |path: &str| rejected("ContractError", 200, None, Some(path));
     let expected: Vec<Value> = lies.iter().map(|(.., path, _)| refused(path)).collect();
-    assert_eq!(run(&current, &[]), json!(expected));
+    let after = run(&current, &[]);
+    assert_eq!(after["calls"], json!(expected));
+    assert!(
+        repeats(&after).iter().all(Vec::is_empty),
+        "{:?}",
+        repeats(&after)
+    );
+    // 1.1.2-rc.3 refused each lie at the same path, but its errors repeated the other account, the
+    // settle's event and sequences that the history held.
+    let rc3_after = run(&rc3, &[]);
+    assert_eq!(rc3_after["calls"], json!(expected));
+    let shown = repeats(&rc3_after);
+    assert_eq!(shown[12], ["acct_unrelated_example"]);
+    assert_eq!(shown[13], ["11", "evt_other_example"]);
+    eprintln!("1.1.2-rc.3 repeated {shown:?}");
     // 1.1.2-rc.2 refused the substitutions and the fractional sequence alike, and resolved every
     // history no ledger records.
     let candidate: Vec<Value> = lies
@@ -452,10 +528,10 @@ fn substituted_impossible_and_fractional_replies_fail_over_http() {
             false => refused(path),
         })
         .collect();
-    assert_eq!(run(&rc2, &[]), json!(candidate));
+    assert_eq!(run(&rc2, &[])["calls"], json!(candidate));
     // 1.1.1 resolved every lie it could fetch. It never asked for `.`.
     let before = run(&previous, &["."]);
-    for call in before.as_array().unwrap() {
+    for call in before["calls"].as_array().unwrap() {
         assert!(call.get("receipts").is_some(), "1.1.1 accepted {call}");
     }
 }

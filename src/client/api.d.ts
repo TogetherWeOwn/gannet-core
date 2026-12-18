@@ -6,7 +6,13 @@ export declare const openapi: {
   readonly components: { readonly schemas: Readonly<Record<string, unknown>> };
 };
 
-/** A response that does not match the contract. `path` is a JSONPath such as `$.lines[0].quantity`. */
+/**
+ * A response that does not match the contract. `path` is a JSONPath such as `$.lines[0].quantity`,
+ * and `expected` says what the contract wants there. Neither repeats an identifier the response
+ * holds: a member name the contract does not define appears as `*`, and an expectation names a
+ * position such as `$[0]`, or a value the caller passed in, instead of an account, event or
+ * sequence from the response.
+ */
 export declare class ContractError extends Error {
   readonly name: 'ContractError';
   readonly path: string;
