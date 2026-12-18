@@ -7,7 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 const PICO_PER_USD: u64 = 1_000_000_000_000;
 
-/// USD in picodollars (1e-12 USD), at most i64::MAX. On the wire a string with exactly 12 decimals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Amount(u64);
 
