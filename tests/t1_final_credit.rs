@@ -6,7 +6,7 @@ use std::time::Duration;
 use common::*;
 use gannet_core::catalog::Usage;
 use gannet_core::ledger::{LedgerError, OpenError};
-use gannet_core::receipt::{Balance, DenyReason, ReleaseReason, Status};
+use gannet_core::receipt::{Balance, DenyReason, ReleaseReason, RequestKey, Status};
 
 const FINAL_USAGE: Usage = Usage::Tokens {
     input: 8,
@@ -32,15 +32,13 @@ fn settlements(receipts: &[gannet_core::receipt::Receipt]) -> usize {
         .count()
 }
 
-#[test]
-fn final_credit_race_has_one_winner_and_one_settlement() {
-    let t = TestStore::new("final_credit_race_has_one_winner_and_one_settlement");
+fn race_for_the_final_cent(t: &TestStore, racers: usize) -> RequestKey {
     t.open("acct_a")
         .credit(&evt("grant"), &monthly(CENT))
         .unwrap();
 
-    let barrier = Arc::new(Barrier::new(8));
-    let racers: Vec<_> = (0..8)
+    let barrier = Arc::new(Barrier::new(racers));
+    let racers: Vec<_> = (0..racers)
         .map(|i| {
             let (dir, barrier) = (t.dir().to_path_buf(), barrier.clone());
             std::thread::spawn(move || {
@@ -68,14 +66,22 @@ fn final_credit_race_has_one_winner_and_one_settlement() {
     };
     assert_eq!(
         receipts.iter().filter(|r| r.status == denied).count(),
-        7,
+        receipts.len() - 1,
         "{receipts:#?}"
     );
-    let winner = winners[0].request.clone();
+    assert_eq!(
+        t.open("acct_a").balance().unwrap(),
+        balance(ZERO, ZERO, CENT, ZERO)
+    );
+    winners[0].request.clone()
+}
+
+#[test]
+fn final_credit_race_has_one_winner_and_one_settlement() {
+    let t = TestStore::new("final_credit_race_has_one_winner_and_one_settlement");
+    let winner = race_for_the_final_cent(&t, 8);
 
     let mut ledger = t.open("acct_a");
-    assert_eq!(ledger.balance().unwrap(), balance(ZERO, ZERO, CENT, ZERO));
-
     let first = ledger
         .settle(&winner, &evt("done-1"), &FINAL_USAGE)
         .unwrap();
@@ -191,10 +197,8 @@ fn reused_keys_with_different_payloads_conflict_without_writing() {
 #[test]
 fn released_cent_returns_once() {
     let t = TestStore::new("released_cent_returns_once");
+    let request = race_for_the_final_cent(&t, 2);
     let mut ledger = t.open("acct_a");
-    ledger.credit(&evt("grant"), &monthly(CENT)).unwrap();
-    let request = req("req-1");
-    ledger.hold(&request, &model_hold(CENT)).unwrap();
 
     let released = ledger
         .release(&request, &evt("not-sent"), ReleaseReason::NotDispatched)
@@ -251,15 +255,23 @@ fn accounts_are_isolated() {
 #[test]
 fn second_writer_waits_then_fails_busy() {
     let t = TestStore::new("second_writer_waits_then_fails_busy");
-    let first = t.open("acct_a");
     let impatient = at(t.dir(), Duration::from_millis(100));
+    let created = t.open("acct_a");
     let second = impatient.open(&acct("acct_a"));
     assert!(
         matches!(second, Err(OpenError::WriterBusy)),
         "{:?}",
         second.err()
     );
-    drop(first);
+    drop(created);
+    let reopened = t.open("acct_a");
+    let second = impatient.open(&acct("acct_a"));
+    assert!(
+        matches!(second, Err(OpenError::WriterBusy)),
+        "{:?}",
+        second.err()
+    );
+    drop(reopened);
     assert!(impatient.open(&acct("acct_a")).is_ok());
 }
 
