@@ -7,6 +7,9 @@ export declare const fixtures: {
     readonly "cases.json": string;
     readonly "catalog.json": string;
     readonly "catalog.schema.json": string;
+    readonly "damaged/amount-over-max-leading-zeros.json": string;
+    readonly "damaged/amount-over-max.json": string;
+    readonly "damaged/catalog-amount-over-max.json": string;
     readonly "damaged/catalog-money-as-number.json": string;
     readonly "damaged/error-missing-code.json": string;
     readonly "damaged/fractional-quantity.json": string;
@@ -14,8 +17,10 @@ export declare const fixtures: {
     readonly "damaged/missing-field.json": string;
     readonly "damaged/money-11-decimals.json": string;
     readonly "damaged/money-as-number.json": string;
+    readonly "damaged/quote-amount-oversized.json": string;
     readonly "damaged/quote-unknown-tier.json": string;
     readonly "damaged/quote-unsafe-tokens.json": string;
+    readonly "damaged/receipts-amount-over-max.json": string;
     readonly "damaged/receipts-unsafe-sequence.json": string;
     readonly "damaged/truncated.json": string;
     readonly "damaged/unknown-status.json": string;

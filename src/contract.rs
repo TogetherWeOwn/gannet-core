@@ -333,8 +333,46 @@ fn damages() -> Vec<(
             "$.code",
             Damage::Remove("code"),
         ),
+        (
+            "amount-over-max",
+            "receipt",
+            settled,
+            "$.balance.wallet",
+            Damage::Set("/balance/wallet", json!(OVER_MAX)),
+        ),
+        (
+            "amount-over-max-leading-zeros",
+            "receipt",
+            settled,
+            "$.lines[0].unit_price",
+            Damage::Set("/lines/0/unit_price", json!(format!("000{OVER_MAX}"))),
+        ),
+        (
+            "receipts-amount-over-max",
+            "receipts",
+            "receipts/req-settled.json",
+            "$[0].held.monthly",
+            Damage::Set("/0/held/monthly", json!(OVER_MAX)),
+        ),
+        (
+            "catalog-amount-over-max",
+            "catalog",
+            "catalog.json",
+            "$.models[0].input",
+            Damage::Set("/models/0/input", json!(OVER_MAX)),
+        ),
+        (
+            "quote-amount-oversized",
+            "quote",
+            "quotes/usd100x6.json",
+            "$.price",
+            Damage::Set("/price", json!("9999999999999999999999.000000000000")),
+        ),
     ]
 }
+
+/// One picodollar more than `Amount::MAX`.
+const OVER_MAX: &str = "9223372.036854775808";
 
 pub fn read_tree(dir: &Path) -> std::io::Result<BTreeMap<String, Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {

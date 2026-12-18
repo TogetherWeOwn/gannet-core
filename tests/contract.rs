@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
+use std::process::{Command, Stdio};
 
 use gannet_core::api::{ErrorBody, Receipts};
 use gannet_core::catalog::Catalog;
 use gannet_core::client::TARBALL;
 use gannet_core::contract::{CONTRACT_DIR, PACKAGE_DIR, PREVIOUS_DIR, generate, read_tree, repo};
 use gannet_core::int::MAX_SAFE;
+use gannet_core::money::Amount;
 use gannet_core::plan::Quote;
 use gannet_core::receipt::Receipt;
 use serde_json::{Value, json};
@@ -322,7 +324,7 @@ fn current_instances_validate_against_the_previous_schemas() {
 fn rust_and_the_schema_agree_on_every_case() {
     let current = committed();
     let cases = instances(&current);
-    assert_eq!(cases.iter().filter(|c| c.2.is_some()).count(), 17);
+    assert_eq!(cases.iter().filter(|c| c.2.is_some()).count(), 22);
     for (file, decoder, error_path) in cases {
         let bytes = &current[&file];
         let schema_accepts = serde_json::from_slice::<Value>(bytes)
@@ -419,4 +421,415 @@ fn openapi_describes_three_reads_with_resolvable_refs() {
             "{target} does not resolve"
         );
     }
+}
+
+/// Amount-shaped strings at and around `Amount::MAX`, with and without leading zeros. The first
+/// three are amounts Rust stores; the rest are too large.
+const EDGES: [&str; 8] = [
+    "9223372.036854775807",
+    "0009223372.036854775807",
+    "000.000000000000",
+    "9223372.036854775808",
+    "0009223372.036854775808",
+    "9223373.000000000000",
+    "18446744.073709551616",
+    "9999999999999999999999.000000000000",
+];
+const AMOUNT: [bool; 8] = [true, true, true, false, false, false, false, false];
+
+/// Strings to compare the Amount pattern with `Amount::parse`: each digit of `Amount::MAX`
+/// stepped either way, leading zeros, malformed shapes and `random` seeded strings that share a
+/// prefix with MAX's digits.
+fn amount_texts(random: usize) -> Vec<String> {
+    const PICO: u128 = 1_000_000_000_000;
+    let max = u128::from(Amount::MAX.pico());
+    let top = u128::from(u64::MAX);
+    let mut values = vec![0, 1, PICO, max - 1, max, max + 1, top, top + 1];
+    for k in 0..20 {
+        let step = 10u128.pow(k);
+        values.extend([max.saturating_sub(step), max + step]);
+    }
+    let mut texts = Vec::new();
+    for value in values {
+        for zeros in [0, 1, 3, 25] {
+            let pad = "0".repeat(zeros);
+            texts.push(format!("{pad}{}.{:012}", value / PICO, value % PICO));
+        }
+    }
+    texts.extend(
+        [
+            "",
+            "0",
+            "0.",
+            ".000000000000",
+            "9223372036854775807",
+            "0.00000000000",
+            "0.0000000000000",
+            "-0.000000000000",
+            "+0.000000000000",
+            " 0.000000000000",
+            "0.000000000000 ",
+            "0.000000000000\n",
+            "\n0.000000000000",
+            "1e3.000000000000",
+            "0x1.000000000000",
+            "0,000000000000",
+            "0..000000000000",
+            "0.000000000000.0",
+            "0.00000000000a",
+            "\u{0660}.000000000000",
+            "\u{ff10}.000000000000",
+            "9223372.03685477580\u{ff17}",
+        ]
+        .map(String::from),
+    );
+
+    let digits = Amount::MAX.to_string().replace('.', "");
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % n
+    };
+    for _ in 0..random {
+        let mut near = digits[..next(20) as usize].to_owned();
+        while near.len() < digits.len() {
+            near.push(char::from(b'0' + next(10) as u8));
+        }
+        let (mut whole, mut frac) = (near[..7].to_owned(), near[7..].to_owned());
+        match next(8) {
+            0 => whole.truncate(1 + next(6) as usize),
+            1 => whole.push(char::from(b'0' + next(10) as u8)),
+            2 => frac.truncate(11),
+            3 => frac.push('0'),
+            _ => {}
+        }
+        let pad = "0".repeat(if next(4) == 0 { next(4) as usize } else { 0 });
+        texts.push(format!("{pad}{whole}.{frac}"));
+    }
+    texts
+}
+
+#[test]
+fn the_amount_pattern_accepts_exactly_what_amount_parse_accepts() {
+    let openapi = json(&committed()["openapi.json"]);
+    let amount = jsonschema::validator_for(&json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$ref": "#/components/schemas/Amount",
+        "components": openapi["components"],
+    }))
+    .unwrap();
+    let texts = amount_texts(20_000);
+    let mut parsed = 0;
+    for text in &texts {
+        let ok = Amount::parse(text).is_ok();
+        assert_eq!(amount.is_valid(&json!(text)), ok, "{text:?}");
+        parsed += usize::from(ok);
+    }
+    assert!(
+        parsed > texts.len() / 4 && parsed < texts.len() * 3 / 4,
+        "{parsed} of {} parse",
+        texts.len()
+    );
+}
+
+/// The JSON pointer and JSONPath of every string value, to change one at a time.
+fn strings(value: &Value, pointer: &str, path: &str, out: &mut Vec<(String, String)>) {
+    match value {
+        Value::String(_) => out.push((pointer.to_owned(), path.to_owned())),
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                strings(
+                    item,
+                    &format!("{pointer}/{i}"),
+                    &format!("{path}[{i}]"),
+                    out,
+                );
+            }
+        }
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                let token = key.replace('~', "~0").replace('/', "~1");
+                strings(
+                    field,
+                    &format!("{pointer}/{token}"),
+                    &format!("{path}.{key}"),
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every valid instance of the current and the 1.0.0 contract, with the decoder that reads it.
+/// Each receipt also appears as a one-item list, the shape the fetch client returns.
+fn documents() -> Vec<(String, String, Value)> {
+    let mut out = Vec::new();
+    for (release, files) in [("current", committed()), ("1.0.0", previous())] {
+        for (file, decoder, error_path) in instances(&files) {
+            if error_path.is_some() {
+                continue;
+            }
+            let value = json(&files[&file]);
+            if decoder == "receipt" {
+                let list = Value::Array(vec![value.clone()]);
+                out.push((format!("{release} [{file}]"), "receipts".to_owned(), list));
+            }
+            out.push((format!("{release} {file}"), decoder, value));
+        }
+    }
+    out
+}
+
+/// Whether serde reads `value` as `decoder`'s type. Records a problem unless the committed
+/// schema agrees and reports a rejection at `pointer` or the objects around it.
+fn rust_reads(
+    schema: &jsonschema::Validator,
+    decoder: &str,
+    value: &Value,
+    pointer: &str,
+    problems: &mut Vec<String>,
+) -> bool {
+    let reads = rust_accepts(decoder, &serde_json::to_vec(value).unwrap());
+    let evaluation = schema.evaluate(value);
+    let at: Vec<String> = evaluation
+        .iter_errors()
+        .map(|e| e.instance_location.as_str().to_owned())
+        .collect();
+    let around = |loc: &String| pointer == loc || pointer.starts_with(&format!("{loc}/"));
+    if evaluation.flag().valid != reads {
+        problems.push(format!(
+            "{decoder} {pointer}: serde reads {reads}, schema errors {at:?}"
+        ));
+    } else if !reads && !(at.iter().all(around) && at.iter().any(|loc| loc == pointer)) {
+        problems.push(format!("{decoder} {pointer}: schema errors at {at:?}"));
+    }
+    reads
+}
+
+/// A response for the generated client, and the JSONPath it must fail at, or `None`.
+struct Probe {
+    label: String,
+    decoder: String,
+    text: String,
+    error_path: Option<String>,
+}
+
+/// Runs each probe through the generated decoder and, for the shapes an endpoint returns, the
+/// fetch client, and records each verdict or path that differs from Rust's.
+fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
+    let input: Vec<Value> = probes
+        .iter()
+        .map(|p| json!({ "decoder": p.decoder, "text": p.text }))
+        .collect();
+    let mut node = Command::new("node")
+        .arg(repo().join("tests/node/differential.mjs"))
+        .arg(repo().join(PACKAGE_DIR).join("index.js"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Node 24 runs the generated client");
+    let stdin = node.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || serde_json::to_writer(stdin, &input));
+    let output = node.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "tests/node/differential.mjs failed with {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    writer.join().unwrap().unwrap();
+    let verdicts: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(verdicts.len(), probes.len());
+
+    for (probe, verdict) in probes.iter().zip(&verdicts) {
+        let status = if probe.decoder == "error" { 404 } else { 200 };
+        let decoded = json!(probe.error_path);
+        let fetched = match probe.decoder.as_str() {
+            "receipt" => None,
+            _ => Some(json!(
+                probe.error_path.as_ref().map(|p| format!("{p} {status}"))
+            )),
+        };
+        if verdict["decoded"] != decoded || verdict.get("fetched").cloned() != fetched {
+            problems.push(format!("{}: Rust {decoded}, client {verdict}", probe.label));
+        }
+    }
+}
+
+fn assert_none(problems: &[String], checked: usize) {
+    let (client, schema): (Vec<&String>, Vec<&String>) =
+        problems.iter().partition(|p| p.contains(", client "));
+    let first = |list: &[&String]| {
+        list.iter()
+            .take(20)
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        problems.is_empty(),
+        "{checked} checks: {} schema and {} client problems\n{}\n{}",
+        schema.len(),
+        client.len(),
+        first(&schema),
+        first(&client)
+    );
+}
+
+fn validators() -> BTreeMap<&'static str, jsonschema::Validator> {
+    ["receipt", "receipts", "catalog", "quote", "error"]
+        .map(|decoder| (decoder, component(decoder)))
+        .into()
+}
+
+#[test]
+fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
+    let validators = validators();
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    let (mut amounts, mut free) = (Vec::new(), Vec::new());
+    for (label, decoder, doc) in documents() {
+        let schema = &validators[decoder.as_str()];
+        let mut positions = Vec::new();
+        strings(&doc, "", "$", &mut positions);
+        for (pointer, path) in positions {
+            let mut verdicts = Vec::new();
+            for text in EDGES {
+                let mut changed = doc.clone();
+                *changed.pointer_mut(&pointer).unwrap() = json!(text);
+                let reads = rust_reads(schema, &decoder, &changed, &pointer, &mut problems);
+                verdicts.push(reads);
+                probes.push(Probe {
+                    label: format!("{label} {path} = {text}"),
+                    decoder: decoder.clone(),
+                    text: serde_json::to_string_pretty(&changed).unwrap(),
+                    error_path: (!reads).then(|| path.clone()),
+                });
+            }
+            let position = format!("{label} {path}");
+            if verdicts == AMOUNT {
+                amounts.push(position);
+            } else {
+                assert!(
+                    verdicts.iter().all(|v| *v == verdicts[0]),
+                    "{position} is neither an amount nor indifferent to amounts: {verdicts:?}"
+                );
+                if verdicts[0] {
+                    free.push(position);
+                }
+            }
+        }
+
+        // An unknown field is ignored, whatever it holds.
+        for text in EDGES {
+            let mut changed = doc.clone();
+            let root = match &mut changed {
+                Value::Array(items) => &mut items[0],
+                other => other,
+            };
+            root.as_object_mut()
+                .unwrap()
+                .insert("external_reference".into(), json!(text));
+            assert!(
+                rust_reads(schema, &decoder, &changed, "", &mut problems),
+                "{label} {text}"
+            );
+            probes.push(Probe {
+                label: format!("{label} external_reference = {text}"),
+                decoder: decoder.clone(),
+                text: serde_json::to_string_pretty(&changed).unwrap(),
+                error_path: None,
+            });
+        }
+    }
+
+    for position in [
+        "current fixtures/settled.json $.balance.wallet",
+        "current fixtures/settled.json $.lines[0].unit_price",
+        "current receipts/req-settled.json $[0].held.monthly",
+        "current catalog.json $.models[0].input",
+        "current quotes/usd100x6.json $.price",
+        "current fixtures/denied.json $.required",
+        "current fixtures/pending.json $.disputed.total",
+        "current fixtures/corrected.json $.refunded.wallet",
+        "current catalog.json $.plans[5].seat_price",
+        "1.0.0 fixtures/settled.json $.lines[2].amount",
+        "1.0.0 [fixtures/corrected.json] $[0].balance.monthly",
+    ] {
+        assert!(
+            amounts.iter().any(|a| a == position),
+            "{position} is not an amount"
+        );
+    }
+    for position in [
+        "current fixtures/settled.json $.request",
+        "current receipts/req-settled.json $[1].event",
+        "current catalog.json $.models[0].id",
+        "1.0.0 fixtures/held.json $.price_version",
+    ] {
+        assert!(
+            free.iter().any(|f| f == position),
+            "{position} is not free text"
+        );
+    }
+    // 248 in the current instances, 105 in the 1.0.0 ones and 62 + 62 in their receipts as lists.
+    assert_eq!(amounts.len(), 477);
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
+}
+
+#[test]
+fn the_generated_client_reads_each_amount_text_as_amount_parse_does() {
+    let validators = validators();
+    let current = committed();
+    let texts = amount_texts(400);
+    let (mut probes, mut problems) = (Vec::new(), Vec::new());
+    for (file, decoder, pointer, path) in [
+        (
+            "fixtures/settled.json",
+            "receipt",
+            "/balance/wallet",
+            "$.balance.wallet",
+        ),
+        (
+            "fixtures/settled.json",
+            "receipt",
+            "/lines/0/unit_price",
+            "$.lines[0].unit_price",
+        ),
+        (
+            "receipts/req-settled.json",
+            "receipts",
+            "/0/held/monthly",
+            "$[0].held.monthly",
+        ),
+        (
+            "catalog.json",
+            "catalog",
+            "/models/0/input",
+            "$.models[0].input",
+        ),
+        ("quotes/usd100x6.json", "quote", "/price", "$.price"),
+    ] {
+        let doc = json(&current[file]);
+        for text in &texts {
+            let mut changed = doc.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!(text);
+            let parsed = Amount::parse(text).is_ok();
+            let schema = &validators[decoder];
+            let reads = rust_reads(schema, decoder, &changed, pointer, &mut problems);
+            assert_eq!(reads, parsed, "{text:?}");
+            probes.push(Probe {
+                label: format!("{file} {path} = {text:?}"),
+                decoder: decoder.to_owned(),
+                text: serde_json::to_string_pretty(&changed).unwrap(),
+                error_path: (!parsed).then(|| path.to_owned()),
+            });
+        }
+    }
+    check_client(&probes, &mut problems);
+    assert_none(&problems, probes.len());
 }

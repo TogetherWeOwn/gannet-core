@@ -218,5 +218,30 @@
     "file": "damaged/error-missing-code.json",
     "decoder": "error",
     "error_path": "$.code"
+  },
+  {
+    "file": "damaged/amount-over-max.json",
+    "decoder": "receipt",
+    "error_path": "$.balance.wallet"
+  },
+  {
+    "file": "damaged/amount-over-max-leading-zeros.json",
+    "decoder": "receipt",
+    "error_path": "$.lines[0].unit_price"
+  },
+  {
+    "file": "damaged/receipts-amount-over-max.json",
+    "decoder": "receipts",
+    "error_path": "$[0].held.monthly"
+  },
+  {
+    "file": "damaged/catalog-amount-over-max.json",
+    "decoder": "catalog",
+    "error_path": "$.models[0].input"
+  },
+  {
+    "file": "damaged/quote-amount-oversized.json",
+    "decoder": "quote",
+    "error_path": "$.price"
   }
 ]

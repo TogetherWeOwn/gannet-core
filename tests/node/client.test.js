@@ -82,10 +82,11 @@ test('quotes, receipt lists and error bodies decode', () => {
 test('damaged responses are rejected with the JSONPath of the damage', () => {
   const damaged = cases.filter((c) => c.error_path !== null);
   assert.deepEqual(damaged.map((c) => c.file.slice('damaged/'.length, -'.json'.length)).sort(), [
-    'catalog-money-as-number', 'error-missing-code', 'fractional-quantity', 'malformed-json', 'missing-field',
-    'money-11-decimals', 'money-as-number', 'quote-unknown-tier', 'quote-unsafe-tokens', 'receipts-unsafe-sequence',
-    'truncated', 'unknown-status', 'unsafe-corrects-sequence', 'unsafe-quantity', 'unsafe-recorded-at',
-    'unsafe-sequence', 'wrong-contract',
+    'amount-over-max', 'amount-over-max-leading-zeros', 'catalog-amount-over-max', 'catalog-money-as-number',
+    'error-missing-code', 'fractional-quantity', 'malformed-json', 'missing-field', 'money-11-decimals',
+    'money-as-number', 'quote-amount-oversized', 'quote-unknown-tier', 'quote-unsafe-tokens',
+    'receipts-amount-over-max', 'receipts-unsafe-sequence', 'truncated', 'unknown-status',
+    'unsafe-corrects-sequence', 'unsafe-quantity', 'unsafe-recorded-at', 'unsafe-sequence', 'wrong-contract',
   ]);
   for (const c of damaged) {
     assert.throws(
@@ -111,6 +112,47 @@ test('9007.199254740995 round-trips unchanged', () => {
   assert.equal(JSON.stringify(receipt).includes('"9007.199254740995"'), true);
   // As a count of picodollars the same value no longer fits a double.
   assert.equal(Number('9007199254740995'), 9007199254740996);
+});
+
+const MAX = '9223372.036854775807';
+const WITHIN = [MAX, '0009223372.036854775807', '000.000000000000', '0.000000000001'];
+const OVER = ['9223372.036854775808', '0009223372.036854775808', '9999999999999999999999.000000000000'];
+const AMOUNTS = [
+  ['fixtures/settled.json', parseReceipt, ['balance', 'wallet'], '$.balance.wallet'],
+  ['fixtures/settled.json', parseReceipt, ['lines', 0, 'unit_price'], '$.lines[0].unit_price'],
+  ['receipts/req-settled.json', parseReceipts, [0, 'held', 'monthly'], '$[0].held.monthly'],
+  ['catalog.json', parseCatalog, ['models', 0, 'input'], '$.models[0].input'],
+  ['quotes/usd100x6.json', parseQuote, ['price'], '$.price'],
+];
+const at = (value, keys) => keys.reduce((node, key) => node[key], value);
+function withValue(file, keys, text) {
+  const value = JSON.parse(current[file]);
+  at(value, keys.slice(0, -1))[keys.at(-1)] = text;
+  return JSON.stringify(value, null, 2);
+}
+
+test('amounts up to 9223372.036854775807 decode as the exact text, larger ones fail at their path', () => {
+  for (const [file, decode, keys, path] of AMOUNTS) {
+    for (const text of WITHIN) assert.equal(at(decode(withValue(file, keys, text)), keys), text, `${path} ${text}`);
+    for (const text of OVER) {
+      assert.throws(
+        () => decode(withValue(file, keys, text)),
+        (error) => error instanceof ContractError && error.path === path,
+        `${path} ${text}`,
+      );
+    }
+  }
+});
+
+test('the same text is only an error where an amount belongs', () => {
+  for (const text of [...OVER, MAX]) {
+    const value = JSON.parse(current['fixtures/settled.json']);
+    value.request = text;
+    value.external_reference = text;
+    const receipt = parseReceipt(JSON.stringify(value));
+    assert.equal(receipt.request, text);
+    assert.equal(receipt.external_reference, text);
+  }
 });
 
 function stub(responses) {
@@ -177,4 +219,27 @@ test('fetch client: catalog, quote and argument checks', async () => {
   await assert.rejects(client.getQuote('usd20', 1.5), { name: 'ContractError', path: 'seats' });
   await assert.rejects(client.listReceipts(''), { name: 'ContractError', path: 'request' });
   assert.equal(calls.length, 4);
+});
+
+test('fetch client: amounts above the maximum fail at their path, the maximum arrives exactly', async () => {
+  const list = (text) => withValue('receipts/req-settled.json', [0, 'held', 'monthly'], text);
+  const named = JSON.parse(list(OVER[0]));
+  named[0].request = OVER[0];
+  named[0].external_reference = OVER[0];
+  const { client } = stub([
+    [200, list(MAX)],
+    [200, list('0009223372.036854775807')],
+    [200, JSON.stringify(named)],
+    [200, list(OVER[0])],
+    [200, list(OVER[1])],
+    [200, withValue('catalog.json', ['models', 0, 'input'], OVER[0])],
+    [200, withValue('quotes/usd100x6.json', ['price'], OVER[2])],
+  ]);
+  assert.equal((await client.listReceipts('req-settled'))[0].held.monthly, MAX);
+  assert.equal((await client.listReceipts('req-settled'))[0].held.monthly, '0009223372.036854775807');
+  await assert.rejects(client.listReceipts('req-settled'), { name: 'ContractError', path: '$[0].held.monthly', status: 200 });
+  await assert.rejects(client.listReceipts('req-settled'), { name: 'ContractError', path: '$[0].held.monthly', status: 200 });
+  await assert.rejects(client.listReceipts('req-settled'), { name: 'ContractError', path: '$[0].held.monthly', status: 200 });
+  await assert.rejects(client.getCatalog(), { name: 'ContractError', path: '$.models[0].input', status: 200 });
+  await assert.rejects(client.getQuote('usd100', 6), { name: 'ContractError', path: '$.price', status: 200 });
 });
