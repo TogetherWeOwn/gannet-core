@@ -100,7 +100,7 @@ fn authorization_research_or_simulation_anywhere_consulted_is_never_authorized()
     let covers = authority(&Tier::ALL);
     let buyer = sale("syn-buyer-1", Tier::Usd100, 1);
     type Weaken = fn(&mut Snapshot, Basis);
-    let places: [(&str, Weaken); 6] = [
+    let places: [(&str, Weaken); 7] = [
         ("launch check", |w, b| {
             w.launch.insert(LaunchCheck::Privacy, Evidence::Verified(b));
         }),
@@ -115,6 +115,13 @@ fn authorization_research_or_simulation_anywhere_consulted_is_never_authorized()
             pools[1].routes[0]
                 .evidence
                 .insert(RouteCheck::Region, Evidence::Verified(b));
+            w.supply = Supply::new(pools).unwrap();
+        }),
+        ("upstream identity", |w, b| {
+            let mut pools = two_group_pools(ai(100, 10_000_000, 50), LIVE);
+            pools[0].routes[0]
+                .evidence
+                .insert(RouteCheck::Upstream, Evidence::Verified(b));
             w.supply = Supply::new(pools).unwrap();
         }),
         ("compute route", |w, b| {

@@ -49,10 +49,11 @@ pub enum RouteCheck {
     Funding,
     QuotaTerms,
     DowngradeTerms,
+    Upstream,
 }
 
 impl RouteCheck {
-    pub const ALL: [RouteCheck; 10] = [
+    pub const ALL: [RouteCheck; 11] = [
         RouteCheck::GatewayRights,
         RouteCheck::ExactVersion,
         RouteCheck::Capabilities,
@@ -63,8 +64,9 @@ impl RouteCheck {
         RouteCheck::Funding,
         RouteCheck::QuotaTerms,
         RouteCheck::DowngradeTerms,
+        RouteCheck::Upstream,
     ];
-    const COMPUTE: [RouteCheck; 7] = [
+    const COMPUTE: [RouteCheck; 8] = [
         RouteCheck::GatewayRights,
         RouteCheck::Privacy,
         RouteCheck::Isolation,
@@ -72,6 +74,7 @@ impl RouteCheck {
         RouteCheck::Funding,
         RouteCheck::QuotaTerms,
         RouteCheck::DowngradeTerms,
+        RouteCheck::Upstream,
     ];
 
     pub fn required(service: &Service) -> &'static [RouteCheck] {
@@ -93,6 +96,7 @@ impl RouteCheck {
             RouteCheck::Funding => "funding",
             RouteCheck::QuotaTerms => "quota_terms",
             RouteCheck::DowngradeTerms => "downgrade_terms",
+            RouteCheck::Upstream => "upstream",
         }
     }
 }
@@ -139,6 +143,8 @@ impl Route {
 /// One shared quota. Its capacity counts once however many routes reach it, and every
 /// pool behind the same upstream is lost together. A refuted check on any route to it
 /// excludes it for that service, because contradictory evidence about one quota fails closed.
+/// A blank upstream id counts as unknown. Each route's `Upstream` check carries the basis
+/// for the pool's failure group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool {
     pub id: PoolId,
@@ -185,6 +191,7 @@ impl Supply {
         let mut by_id = BTreeMap::new();
         let mut route_ids = BTreeSet::new();
         for mut pool in pools {
+            pool.upstream = pool.upstream.filter(|u| !u.0.trim().is_empty());
             for route in &pool.routes {
                 if !route_ids.insert(route.id.clone()) {
                     return Err(InputError::DuplicateRoute(route.id.clone()));

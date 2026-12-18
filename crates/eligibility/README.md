@@ -37,7 +37,7 @@ cargo test --offline
 | `ROUTE_EVIDENCE_REFUTED` | A route check is refuted, so the route and its whole pool are excluded for that service. |
 | `ROUTE_COST_UNKNOWN` | A route has no cost, so the route is excluded. |
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
-| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, so the pool is excluded. |
+| `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or a blank one, so the pool is excluded. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
 | `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
