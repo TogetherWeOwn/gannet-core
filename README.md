@@ -12,6 +12,7 @@ tenant funds, and web and API read one price and one receipt.
   and damaged fixtures, `cases.json` and `SHA256SUMS`. Never edit it by hand.
 - `packages/contract/`: the generated `@gannet/contract` package (see below).
 - `contract/releases/1.0.0/`: the previous contract, frozen byte for byte.
+- `packages/gannet-contract-1.1.1.tgz`: the reviewed 1.1.1 tarball, frozen byte for byte.
 
 ## Money
 

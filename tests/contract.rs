@@ -275,6 +275,68 @@ fn the_previous_release_is_the_frozen_b14ab82_contract() {
     }
 }
 
+/// 1.1.1 is the reviewed package the website vendors. Its tarball stays in the repository byte for
+/// byte, and every example it ships is still the committed one. Only `openapi.json`, which names
+/// the package version, may differ.
+#[test]
+fn the_1_1_1_tarball_and_its_examples_are_frozen() {
+    let hex = |bytes: &[u8]| -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let tarball = std::fs::read(repo().join("packages/gannet-contract-1.1.1.tgz")).unwrap();
+    assert_eq!(
+        hex(&tarball),
+        "9087474fde11f724c291790ebba6d049804cad0cf59b7f11f606fc80e3c69a08"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo().join("packages/gannet-contract-1.1.1.tgz.sha256")).unwrap(),
+        format!("{}  gannet-contract-1.1.1.tgz\n", hex(&tarball))
+    );
+
+    let index = untar(&tarball, "package/index.js");
+    let sums: String = index
+        .lines()
+        .skip_while(|line| *line != "  \"1.1.1\": {")
+        .find_map(|line| line.strip_prefix("    \"SHA256SUMS\": "))
+        .map(|text| serde_json::from_str(text.trim_end_matches(',')).unwrap())
+        .unwrap();
+    let current = committed();
+    let mut kept = 0;
+    for line in sums.lines() {
+        let (sum, path) = line.split_once("  ").unwrap();
+        if path != "openapi.json" {
+            assert_eq!(hex(&current[path]), sum, "{path} changed since 1.1.1");
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 54);
+}
+
+/// The text of the file at `name` in a gzipped ustar archive.
+fn untar(tgz: &[u8], name: &str) -> String {
+    let mut tar = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(tgz), &mut tar).unwrap();
+    let mut at = 0;
+    while tar[at] != 0 {
+        let header = &tar[at..at + 512];
+        let path = std::str::from_utf8(&header[..100])
+            .unwrap()
+            .trim_end_matches('\0');
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&header[124..135]).unwrap(), 8).unwrap();
+        let body = &tar[at + 512..at + 512 + size];
+        if path == name {
+            return String::from_utf8(body.to_vec()).unwrap();
+        }
+        at += 512 + size.next_multiple_of(512);
+    }
+    panic!("{name} is not in the archive");
+}
+
 #[test]
 fn previous_instances_deserialize_and_validate_against_the_current_schemas() {
     let previous = previous();
