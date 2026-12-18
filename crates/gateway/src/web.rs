@@ -2,16 +2,19 @@
 //! The account object checks that grant and performs the action in one transaction.
 
 use gannet_core::access::{AccessError, AccountKind, KeyId, Role, Scope, UserId};
+use gannet_core::catalog::{Item, Meter, Per};
 use gannet_core::int::SafeUint;
-use gannet_core::receipt::{AccountId, Receipt, RequestKey};
-use serde::{Deserialize, Serialize};
+use gannet_core::money::Amount;
+use gannet_core::receipt::{AccountId, Receipt, RequestKey, Status};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use worker::{Response, SqlStorage};
 
 use crate::access::{self, Member};
-use crate::account::{Fail, json as reply};
+use crate::account::{Fail, event, json as reply};
 use crate::exact;
 use crate::ledger::{Ledger, LedgerError};
+use crate::limits;
 
 pub const OPS: &[&str] = &[
     "/web/dashboard",
@@ -106,15 +109,81 @@ pub fn receipts(
     }
     if history
         .iter()
-        .any(|r| &r.account != account || &r.request != request)
+        .any(|r| &r.receipt.account != account || &r.receipt.request != request)
     {
         return Err(LedgerError::Invariant.into());
     }
     Ok(reply(200, &history)?)
 }
 
-fn decode_receipt(json: &str) -> Result<Receipt, LedgerError> {
-    serde_json::from_str(json).map_err(|_| LedgerError::Invariant)
+#[derive(Debug, Deserialize, Serialize)]
+struct WebReceipt {
+    #[serde(flatten)]
+    receipt: Receipt,
+    #[serde(
+        default,
+        deserialize_with = "present_fee",
+        skip_serializing_if = "Option::is_none"
+    )]
+    computer_fee: Option<ComputerFee>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ComputerFee {
+    Start(Amount),
+    SnapshotDay(Amount),
+}
+
+// Only an absent key means no fee. A stored null is invalid.
+fn present_fee<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ComputerFee>, D::Error> {
+    ComputerFee::deserialize(d).map(Some)
+}
+
+fn decode_receipt(json: &str) -> Result<WebReceipt, LedgerError> {
+    let row: WebReceipt = serde_json::from_str(json).map_err(|_| LedgerError::Invariant)?;
+    let receipt = &row.receipt;
+    let Status::Settled {
+        lines,
+        charged,
+        released,
+    } = &receipt.status
+    else {
+        return row
+            .computer_fee
+            .is_none()
+            .then_some(row)
+            .ok_or(LedgerError::Invariant);
+    };
+
+    let fee = match row.computer_fee {
+        None => Amount::ZERO,
+        Some(fee) => {
+            let (kind, amount) = match fee {
+                ComputerFee::Start(amount) => ("vm-settle", amount),
+                ComputerFee::SnapshotDay(amount) if lines.is_empty() => ("vm-day", amount),
+                _ => return Err(LedgerError::Invariant),
+            };
+            if !matches!(receipt.item, Item::Machine { .. })
+                || receipt.event != event(kind, &receipt.request)
+                || lines
+                    .iter()
+                    .any(|line| line.meter != Meter::MachineSeconds || line.per != Per::Hour)
+                || amount == Amount::ZERO
+                || amount > charged.wallet
+            {
+                return Err(LedgerError::Invariant);
+            }
+            amount
+        }
+    };
+    if charged.monthly.checked_add(charged.wallet) != Ok(charged.total)
+        || released.monthly.checked_add(released.wallet) != Ok(released.total)
+        || limits::total(lines).and_then(|sum| sum.checked_add(fee)) != Ok(charged.total)
+    {
+        return Err(LedgerError::Invariant);
+    }
+    Ok(row)
 }
 
 #[derive(Serialize)]
