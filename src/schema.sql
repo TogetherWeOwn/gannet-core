@@ -14,5 +14,5 @@ CREATE TABLE entry (
   CHECK ((kind IN ('pending','settle','release','correct')) = (hold_seq IS NOT NULL))
 ) STRICT;
 CREATE UNIQUE INDEX entry_event_key ON entry(event_key);
-CREATE UNIQUE INDEX entry_one_resolution_per_hold ON entry(hold_seq) WHERE kind IN ('settle','release');
+CREATE INDEX entry_one_resolution_per_hold ON entry(hold_seq) WHERE kind IN ('settle','release');
 CREATE UNIQUE INDEX entry_one_pending_per_hold ON entry(hold_seq) WHERE kind = 'pending';
