@@ -28,6 +28,9 @@ mutate() {
   echo "== mutant $name: $file"
   local run=(cargo test --locked --no-fail-fast) failed='^test result: FAILED'
   if [[ $runner == node ]]; then
+    # Point the consumer's import at the mutated package directory instead of the tarball.
+    mkdir -p "$copy/tests/node/node_modules/@gannet"
+    ln -s ../../../../packages/contract "$copy/tests/node/node_modules/@gannet/contract"
     run=(node --test --test-reporter=tap tests/node/client.test.js) failed='^not ok '
   fi
   if (cd "$copy" && "${run[@]}") >"$log" 2>&1; then
@@ -58,6 +61,8 @@ mutate client-integer-guard packages/contract/index.js \
   'integer: Number.isSafeInteger,' "integer: (v) => typeof v === 'number'," node
 mutate client-money-string packages/contract/index.js \
   "string: (v) => typeof v === 'string'," "string: (v) => ['string', 'number'].includes(typeof v)," node
+mutate client-amount-range packages/contract/index.js \
+  '"pattern":"^0*(?:[0-9]{1,6}' '"pattern":"^0*(?:[0-9]+\\.[0-9]{12}|[0-9]{1,6}' node
 
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2

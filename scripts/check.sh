@@ -21,14 +21,17 @@ pack() {
   integrity="sha512-$(openssl dgst -sha512 -binary "$out/$tarball" | base64 -w0)"
   grep -qF "| \`$sum\` | \`$integrity\` |" README.md ||
     { echo "README.md must list SHA-256 $sum and integrity $integrity" >&2; return 1; }
+  grep -qF "\"integrity\": \"$integrity\"" tests/node/package-lock.json ||
+    { echo "tests/node/package-lock.json must lock $tarball at $integrity" >&2; return 1; }
   tar -tvzf "$out/$tarball"
 }
 
 step cargo fmt --all --check
 step cargo clippy --locked --all-targets -- -D warnings
 step cargo test --locked
+step pack
+# The consumer installs the tarball just packed, as the website does, at its locked integrity.
 step npm ci --prefix tests/node --ignore-scripts --no-audit --no-fund
 step node --test tests/node/client.test.js
 step tests/node/node_modules/.bin/tsc -p tests/node
-step pack
 step scripts/mutants.sh

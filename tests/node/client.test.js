@@ -14,7 +14,7 @@ import {
   parseReceipt,
   parseReceipts,
   version,
-} from '../../packages/contract/index.js';
+} from '@gannet/contract';
 
 const current = fixtures['1.1.1'];
 const previous = fixtures['1.0.0'];
