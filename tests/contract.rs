@@ -331,6 +331,35 @@ fn the_1_1_1_tarball_and_its_examples_are_frozen() {
     }
 }
 
+/// The candidates reviewed after 1.1.1 stay in the repository byte for byte, as their `.sha256`
+/// files recorded them when they were cut.
+#[test]
+fn the_reviewed_candidate_tarballs_are_kept_byte_for_byte() {
+    use sha2::Digest;
+    for (tarball, sum) in [
+        (
+            "gannet-contract-1.1.2-rc.1.tgz",
+            "5fea5d04690cc02c922af233e6b6c44979c5b0f9bbed861d239e41a4898067f2",
+        ),
+        (
+            "gannet-contract-1.1.2-rc.2.tgz",
+            "34f739957e6950e8c49ab127314b33dbb018caf1e6ab17e4d5e8b0bcf8f9f9f6",
+        ),
+        (
+            "gannet-contract-1.1.2-rc.3.tgz",
+            "9e65117e93b58a4defa8feeb6d87005e33e2f2c65280490cb9c7d8f894fa802c",
+        ),
+    ] {
+        let bytes = std::fs::read(repo().join("packages").join(tarball)).unwrap();
+        assert_eq!(hex(&sha2::Sha256::digest(&bytes)), sum, "{tarball}");
+        let recorded = repo().join(format!("packages/{tarball}.sha256"));
+        assert_eq!(
+            std::fs::read_to_string(recorded).unwrap(),
+            format!("{sum}  {tarball}\n")
+        );
+    }
+}
+
 /// The text of the file at `name` in a gzipped ustar archive.
 #[test]
 fn previous_instances_deserialize_and_validate_against_the_current_schemas() {
@@ -431,7 +460,7 @@ fn openapi_component_schemas_are_the_published_schemas() {
 fn openapi_describes_four_reads_with_resolvable_refs() {
     let openapi = json(&committed()["openapi.json"]);
     assert_eq!(openapi["openapi"], "3.1.1");
-    assert_eq!(openapi["info"]["version"], "1.1.2-rc.2");
+    assert_eq!(openapi["info"]["version"], "1.1.2-rc.4");
     assert!(openapi.get("security").is_none());
     let mut operations = Vec::new();
     for (path, item) in openapi["paths"].as_object().unwrap() {
@@ -607,18 +636,41 @@ fn the_amount_pattern_accepts_exactly_what_amount_parse_accepts() {
 }
 
 /// Every valid instance of the current and the 1.0.0 contract, with the decoder that reads it.
-/// Each receipt also appears as a one-item list, the shape the fetch client returns.
+/// Each receipt also appears in its history, as the fetch client returns it: the committed list
+/// for its request, with this receipt in place of the one at its sequence.
 fn documents() -> Vec<(String, String, Value)> {
+    let current = committed();
+    let histories: Vec<Value> = current
+        .iter()
+        .filter(|(path, _)| path.starts_with("receipts/"))
+        .map(|(_, bytes)| json(bytes))
+        .collect();
     let mut out = Vec::new();
-    for (release, files) in [("current", committed()), ("1.0.0", previous())] {
+    for (release, files) in [("current", current.clone()), ("1.0.0", previous())] {
         for (file, decoder, error_path) in instances(&files) {
             if error_path.is_some() {
                 continue;
             }
             let value = json(&files[&file]);
             if decoder == "receipt" {
-                let list = Value::Array(vec![value.clone()]);
-                out.push((format!("{release} [{file}]"), "receipts".to_owned(), list));
+                let mut history = histories
+                    .iter()
+                    .find(|history| history[0]["request"] == value["request"])
+                    .unwrap()
+                    .clone();
+                let slot = history
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|receipt| receipt["sequence"] == value["sequence"])
+                    .unwrap();
+                assert_eq!(slot["event"], value["event"], "{release} {file}");
+                *slot = value.clone();
+                out.push((
+                    format!("{release} [{file}]"),
+                    "receipts".to_owned(),
+                    history,
+                ));
             }
             out.push((format!("{release} {file}"), decoder, value));
         }
@@ -698,8 +750,8 @@ impl Probe {
     }
 }
 
-/// Where a document Rust reads stops answering `call`: a quote for another tier or seat count, an
-/// empty history, or a receipt for another request or out of sequence order.
+/// Where a document Rust reads stops answering `call`: a quote for another tier or seat count, or
+/// a list that is not a history of the request asked for, as `history_problem` finds.
 fn unanswered(value: &Value, call: &Value) -> Option<String> {
     match call[0].as_str()? {
         "getQuote" => ["tier", "seats"]
@@ -707,26 +759,63 @@ fn unanswered(value: &Value, call: &Value) -> Option<String> {
             .zip(1..)
             .find(|(key, i)| value[key] != call[i])
             .map(|(key, _)| format!("$.{key}")),
-        "listReceipts" => {
-            let receipts = value.as_array()?;
-            if receipts.is_empty() {
-                return Some("$".into());
-            }
-            let mut before = -1;
-            for (i, receipt) in receipts.iter().enumerate() {
-                if receipt["request"] != call[1] {
-                    return Some(format!("$[{i}].request"));
-                }
-                let sequence = receipt["sequence"].as_i64().unwrap();
-                if sequence <= before {
-                    return Some(format!("$[{i}].sequence"));
-                }
-                before = sequence;
-            }
-            None
-        }
+        "listReceipts" => history_problem(value.as_array()?, &call[1]),
         _ => None,
     }
+}
+
+/// The first path where `receipts` stops being a history `src/ledger.rs` could record for
+/// `request`, checked in the generated client's order: empty, then per receipt its request,
+/// sequence, account, event, status and the settle a correction names.
+fn history_problem(receipts: &[Value], request: &Value) -> Option<String> {
+    if receipts.is_empty() {
+        return Some("$".into());
+    }
+    let mut events = std::collections::BTreeSet::new();
+    let mut settled: Option<&Value> = None;
+    for (i, receipt) in receipts.iter().enumerate() {
+        let at = |field: &str| Some(format!("$[{i}].{field}"));
+        let prior = i.checked_sub(1).map(|p| &receipts[p]);
+        if receipt["request"] != *request {
+            return at("request");
+        }
+        let before = prior.map_or(-1, |p| p["sequence"].as_i64().unwrap());
+        if receipt["sequence"].as_i64().unwrap() <= before {
+            return at("sequence");
+        }
+        if receipt["account"] != receipts[0]["account"] {
+            return at("account");
+        }
+        let event = receipt["event"].as_str().unwrap();
+        let fresh = events.insert(event);
+        if (prior.is_none() && receipt["event"] != *request) || !fresh {
+            return at("event");
+        }
+        let next: &[&str] = match prior.map(|p| p["status"].as_str().unwrap()) {
+            None => &["held", "denied"],
+            Some("held") => &["pending", "settled", "released"],
+            Some("pending") => &["settled", "released"],
+            Some("settled" | "corrected") => &["corrected"],
+            Some(_) => &[],
+        };
+        let status = receipt["status"].as_str().unwrap();
+        if !next.contains(&status) {
+            return at("status");
+        }
+        match status {
+            "settled" => settled = Some(receipt),
+            "corrected" => {
+                let settle = settled.unwrap();
+                for key in ["event", "sequence"] {
+                    if receipt["corrects"][key] != settle[key] {
+                        return at(&format!("corrects.{key}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -766,6 +855,12 @@ fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
         let decoded = json!(probe.error_path);
         let fetched = (!probe.call.is_null())
             .then(|| json!(probe.fetch_path.as_ref().map(|p| format!("{p} {status}"))));
+        if let Some(leaked) = verdict.get("leaked") {
+            problems.push(format!(
+                "{}: Rust hides it, client error repeats {leaked}",
+                probe.label
+            ));
+        }
         if verdict["decoded"] != decoded || verdict.get("fetched").cloned() != fetched {
             problems.push(format!(
                 "{}: Rust {decoded} then {fetched:?}, client {verdict}",
@@ -892,8 +987,9 @@ fn the_generated_client_reads_exactly_the_amounts_rust_reads_at_every_string() {
             "{position} is not free text"
         );
     }
-    // 283 in the current instances, 105 in the 1.0.0 ones and 62 + 62 in their receipts as lists.
-    assert_eq!(amounts.len(), 512);
+    // 283 in the current instances, 105 in the 1.0.0 ones and 111 + 111 in the histories of their
+    // receipts.
+    assert_eq!(amounts.len(), 610);
     check_client(&probes, &mut problems);
     assert_none(&problems, probes.len());
 }
@@ -1118,6 +1214,13 @@ fn the_generated_client_reads_every_token_as_serde_does() {
                     assert_eq!(reads, token == n.to_string(), "{label} {path} = {token}");
                     probe(format!("= {token}"), text, reads);
                 }
+                // The integers either side, which can break a history's sequence order or the
+                // settle a correction names.
+                for other in [n - 1, n + 1] {
+                    let text = with_raw(&doc, &pointer, &other.to_string());
+                    let reads = rust_accepts(&decoder, text.as_bytes());
+                    probe(format!("= {other}"), text, reads);
+                }
                 counts[0] += 1;
             }
             if value.is_string() {
@@ -1148,8 +1251,8 @@ fn the_generated_client_reads_every_token_as_serde_does() {
             }
         }
     }
-    // Over the current and 1.0.0 instances, with each receipt also as a one-item list.
-    assert_eq!(counts, [349, 1115, 1638]);
+    // Over the current and 1.0.0 instances, with each receipt also in its history.
+    assert_eq!(counts, [377, 1317, 1908]);
     check_client(&probes, &mut problems);
     assert_none(&problems, probes.len());
 }
@@ -1164,18 +1267,21 @@ fn rust_and_the_client_refuse_the_same_bodies_down_to_the_bytes() {
     let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
     let every_type =
         r#"{"a":"é😀\u0000","b":1.5,"c":-1.5e300,"d":[-0,{"e":null}],"f":true,"g":1e-400}"#;
+    // `x` is a member the contract does not define, named so that an error repeating it shows. The
+    // client's paths show it as `*`.
+    let x_name = "x_undeclared_member";
     for (label, decoder, doc) in documents() {
         let (root, at) = if doc.is_array() {
-            ("/0", "$[0].x")
+            ("/0", "$[0].*")
         } else {
-            ("", "$.x")
+            ("", "$.*")
         };
         // The arrays and objects around `x`: the document, and a receipt in a list.
         let outer = 1 + root.len() / 2;
         let mut extra = doc.clone();
         let object = extra.pointer_mut(root).unwrap().as_object_mut().unwrap();
-        object.insert("x".into(), json!(MARK));
-        let x = format!("{root}/x");
+        object.insert(x_name.into(), json!(MARK));
+        let x = format!("{root}/{x_name}");
         let raw = |text: &str| with_raw(&extra, &x, text).into_bytes();
         // `x` holding a string of these bytes, which need not be UTF-8.
         let string = |bytes: &[u8]| {
@@ -1189,7 +1295,7 @@ fn rust_and_the_client_refuse_the_same_bodies_down_to_the_bytes() {
         for (what, bytes, error_path) in [
             (
                 "x twice",
-                with_member_twice(&extra, root, "x", &json!(1)).into_bytes(),
+                with_member_twice(&extra, root, x_name, &json!(1)).into_bytes(),
                 x_at.clone(),
             ),
             ("x = \"\\ud800\"", raw(r#""\ud800""#), x_at.clone()),
