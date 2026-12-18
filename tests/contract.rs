@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use gannet_core::api::{ErrorBody, Receipts};
 use gannet_core::catalog::Catalog;
@@ -624,24 +624,21 @@ fn check_client(probes: &[Probe], problems: &mut Vec<String>) {
         .iter()
         .map(|p| json!({ "decoder": p.decoder, "text": p.text }))
         .collect();
-    let mut node = Command::new("node")
+    // A file, not a pipe: Node 24.22.3 segfaults in `readFileSync(0)` while a pipe still fills.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), serde_json::to_vec(&input).unwrap()).unwrap();
+    let output = Command::new("node")
         .arg(repo().join("tests/node/differential.mjs"))
         .arg(repo().join(PACKAGE_DIR).join("index.js"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .arg(file.path())
+        .output()
         .expect("Node 24 runs the generated client");
-    let stdin = node.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || serde_json::to_writer(stdin, &input));
-    let output = node.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "tests/node/differential.mjs failed with {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
-    writer.join().unwrap().unwrap();
     let verdicts: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(verdicts.len(), probes.len());
 

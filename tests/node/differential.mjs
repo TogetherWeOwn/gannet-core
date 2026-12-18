@@ -1,5 +1,5 @@
-// `cargo test` runs this with the path of a generated `@gannet/contract` module and a JSON list of
-// `{ decoder, text }` on stdin. For each it prints `decoded`, the decoder's verdict, and, when an
+// `cargo test` runs this with the path of a generated `@gannet/contract` module and the path of a
+// JSON list of `{ decoder, text }`. For each it prints `decoded`, the decoder's verdict, and, when an
 // endpoint returns that shape, `fetched`, the fetch client's: `null` when accepted, otherwise the
 // ContractError path (and the HTTP status for `fetched`).
 import { readFileSync } from 'node:fs';
@@ -28,7 +28,7 @@ function rejection(error) {
 }
 
 const verdicts = [];
-for (const { decoder, text } of JSON.parse(readFileSync(0, 'utf8'))) {
+for (const { decoder, text } of JSON.parse(readFileSync(process.argv[3], 'utf8'))) {
   const verdict = {};
   try {
     decoders[decoder](text);
