@@ -60,7 +60,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
     }],
   ]);
   const keys = new Map();
-  let reads = 0, egress = 0, mf, core;
+  let reads = 0, egress = 0, mf, core, handoff;
   async function lookup(request) {
     reads++;
     const url = new URL(request.url);
@@ -104,6 +104,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
           GANNET_MODE: 'synthetic', CLOCK: 'controlled', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
           STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
           ...(seatCheck && { SEAT_CHECK_MS: String(seatCheck) }),
+          ...(handoff !== undefined && { HANDOFF: handoff }),
         },
         serviceBindings: { STRIPE_TEST_API: lookup },
         outboundService: () => { egress++; throw new Error('Unexpected egress'); },
@@ -142,6 +143,31 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
       assert.equal(found, 1);
     }
     await start();
+  }
+  // Starts the Worker again with this HANDOFF, or without one.
+  async function hand(value) {
+    await stop();
+    handoff = value;
+    await start();
+  }
+  // Every stored object with its rows. Only the nonces of signed calls are left out.
+  async function stored() {
+    await stop();
+    const objects = [];
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(storage, file), { readBigInts: true });
+      try {
+        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(t => t.name);
+        const kind = tables.includes('access_account') ? 'account' : tables.includes('headroom') ? 'pot' : null;
+        if (!kind) continue;
+        // Only the seat pool sells seats. The other pot here is the one for bursts.
+        const name = kind === 'account' ? db.prepare('SELECT account FROM access_account').get().account : tables.includes('seat_limit') ? 'billing' : 'burst';
+        const rows = tables.filter(t => !/^(_cf_|system_nonce)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
+        objects.push({ kind, name, rows });
+      } finally { db.close(); }
+    }
+    await start();
+    return objects;
   }
   async function close() {
     try { await stop(); } finally { rmSync(root, { recursive: true, force: true }); }
@@ -210,5 +236,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { start, reopen, close, system, user, owner, publish, send, records };
+  return { start, reopen, hand, stored, close, system, user, owner, publish, send, records };
 }
