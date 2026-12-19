@@ -5,7 +5,6 @@ import { fixtures, version, openapi, parseCatalog } from '../../../packages/cont
 import { createBillingClient, createBillingReader } from './web/billing-wire.ts';
 import { makeSale, delivery, refundsOf, reassign } from './stripe-fixtures.mjs';
 import { runtime } from './stripe-runtime.mjs';
-import { permits } from './guard.mjs';
 
 const labels = keys => Object.fromEntries(keys.split(' ').map(key => [key, key]));
 const read = createBillingReader(parseCatalog(fixtures[version]['catalog.json']), openapi.components.schemas.Amount.pattern,
@@ -1085,8 +1084,8 @@ async function abandoned(makeOwner) {
     await settled();
     assert.deepEqual([await pause(true), await orders('away'), await orders('bought'), await pool(5)], [0, [], ['pending'], 3]);
     assert.equal((await guard()).guarded, true);
-    // The pause is stored with the pool. It also refuses the checkout of a Worker that does not know it.
-    await rt.reopen('insert');
+    // An earlier Worker resumes the pool and sells a seat. The pool stays paused and sells none.
+    await rt.reopen('earlier');
     for (const checkout of [away, buyer]) await assert.rejects(checkout());
     await bought();
     assert.equal((await guard()).guarded, true);
@@ -1098,19 +1097,15 @@ async function abandoned(makeOwner) {
   } finally { await rt.close(); }
 }
 
-// A rollback with managed accounts. The Worker starts again with HANDOFF, and nothing changes from
-// then on, so its checks still hold when the target starts. The target reads every billing record,
-// also what was said about a refund that is still open.
-async function handoff(makeOwner) {
-  const target = '5e3aa46145d0d6cc1a0f3379438a62ac47ff7b75';
-  const row = tag => ({ ...plans[0], tag: 'hand_' + tag }), teams = ['paid', 'pending', 'plain', 'new'];
-  const refunded = { ...wallet, tag: 'hand_refunded' };
-  const rt = runtime(plans.map(p => p.tier), [...teams.map(row), refunded].map(accountFor));
+// 5e3aa46 can read every billing record, but it does not know the claim. Once it may write to a
+// store, nothing ends a process of it that was retired. So no check and no step opens a store.
+async function rollback(makeOwner) {
+  const row = tag => ({ ...plans[0], tag: 'back_' + tag }), refunded = { ...wallet, tag: 'back_refunded' };
+  const rt = runtime(plans.map(p => p.tier), [...['paid', 'pending', 'plain', 'new'].map(row), refunded].map(accountFor));
   try {
     await rt.start();
     const seats = async () => (await rt.system('billing', 'capacity/inventory', { seats: 3 })).reserved;
     await seats();
-    await rt.system('burst', 'capacity/guard');
     const paid = await begin(rt, row('paid'), makeOwner), plain = await open(rt, row('plain'), makeOwner);
     await pay(rt, paid);
     const pending = await begin(rt, row('pending'), makeOwner);
@@ -1118,90 +1113,39 @@ async function handoff(makeOwner) {
     // A refused notice named both transactions of a failed refund. The records still say nothing moved.
     const open_refund = await begin(rt, refunded, makeOwner);
     await pay(rt, open_refund);
-    const refunds = refundsOf(open_refund.sale, rt.records), refund = refunds.add(refunded.cents), nothing = { balance_transaction: null, failure_balance_transaction: null };
-    await rt.send(notice(open_refund.sale, 'invoice.paid', 'hand_seen'), 409);
+    const refunds = refundsOf(open_refund.sale, rt.records), refund = refunds.add(refunded.cents);
+    await rt.send(notice(open_refund.sale, 'invoice.paid', 'back_seen'), 409);
     refunds.fail(refund);
     const told = refunds.notice(refund, 'refund.failed'), real = { ...refund };
     Object.assign(refund, nothing);
     await rt.send(told, 409);
     await rt.system('billing', 'capacity/pause', { paused: true });
+    await rt.system('burst', 'capacity/guard');
 
-    const names = [paid, pending, plain, open_refund].map(c => c.account), next = id => ({ id: 'synthetic-handoff-' + id, target });
-    const start = value => rt.hand(value && JSON.stringify(value));
-    const ask = async (want = {}) => {
-      const asked = [];
-      for (const [kind, name] of [...names.map(n => ['account', n]), ['pot', 'billing'], ['pot', 'burst']]) {
-        const status = want[name] ?? want.all ?? 200;
-        asked.push({ kind, name, status, body: await rt.system(name, kind === 'pot' ? 'capacity/guard' : 'downgrade/check', {}, status) });
-      }
-      return asked;
-    };
-    const managed = { [paid.account]: 409, [pending.account]: 409, [open_refund.account]: 409 };
-
-    // Without a fence the only target is the Worker from before billing, and it cannot read these accounts.
-    assert.equal(permits(await ask(managed), await rt.stored(), next(1)), false);
-    await start(next(1));
-    const everyone = [...names, 'billing'].sort();
-    assert.deepEqual(await rt.closed(), everyone);
-    await rt.system('billing', 'capacity/guard');
-    for (const name of names.slice(1)) await rt.system(name, 'downgrade/check');
-    assert.deepEqual(await rt.closed(), [paid.account]);
-    const before = await rt.stored(), first = await ask();
-    assert.deepEqual(before.filter(o => o.kind === 'account').map(o => o.name).sort(), [...names].sort());
-    assert.equal(permits(first, before, next(1)), true);
-    // Each passing check gave its store to the target. One that nobody asked stays closed to it.
-    assert.deepEqual(await rt.closed(), []);
-    assert.equal(before.find(o => o.name === open_refund.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'schema').v, '2+billing-v8');
-    // Nobody can change anything now, the operator included.
-    const hold = { request: 'hold-during-handoff', item: { kind: 'machine', size: 'default' }, max: usd(100) };
-    for (const [account, op, body] of [
-      [accountFor(row('new')), 'create', { kind: 'team', owner: 'owner', name: 'Fictional test team' }],
-      [paid.account, 'ledger/credit', { event: 'late', credit: { source: 'wallet', amount: usd(1000) } }],
-      [paid.account, 'ledger/state', {}], [pending.account, 'billing/stripe-link', pending.sale.link],
-      ['billing', 'capacity/pause', { paused: false }], ['billing', 'capacity/inventory', { seats: 9 }],
-    ]) assert.equal((await rt.system(account, op, body, 503)).error, 'handoff', op);
-    await assert.rejects(paid.call({ op: 'cancel', key: randomUUID() }, 0), /HTTP 503|503/);
-    await rt.send(paid.sale.event, 503);
-    await rt.send(pending.sale.event, 503);
-    assert.deepEqual(await rt.stored(), before);
-    assert.equal(permits([...first, ...await ask()], before, next(1)), true);
-    // An answer that is missing, refused or from another start permits nothing.
-    for (const { kind, name } of first) assert.equal(permits(first.filter(a => a.name !== name || a.kind !== kind), before, next(1)), false, name);
-    assert.equal(permits(first, [...before, { kind: 'account', name: accountFor(row('new')) }], next(1)), false);
-    assert.equal(permits([...first, { ...first[0], status: 503, body: null }], before, next(1)), false);
-    await start(next(2));
-    assert.deepEqual([permits(first, before, next(2)), permits([...first.slice(1), ...await ask()], before, next(2)), permits(await ask(), before, next(2))], [false, false, true]);
-    // A build that cannot keep the billing records is refused, whoever asks for it.
-    const others = ['3dea3bd75c5a74b4381ac9e6400a659fa9ef9c92', '01eedd5d383cca43dbb04fd3a28e44da8adfaf90', '6952d3f', 'f11e3d255d698737e401afddeddb2d5980c56e84', '09d5567c14d279f3449800193164e9f8cd207a27', '7845796e002bea743fb701486e31128e0405e20f', '89c3effdd049e17168d2d1435b9b160aed841acf', '81db92ddddb8112911668cecebd5adcaaca26dd9', 'd1dbcd0c1961dff9177ffa57585d330fecee7728', '3e7348045fc6114c20f0536721b35cd07c6cd8a9', '038c280131e9a383e5698ce6041f35b47491e735', target.slice(0, 12)];
-    for (const other of others) {
-      const wrong = { id: 'synthetic-handoff-3', target: other };
-      await start(wrong);
-      assert.equal(permits(await ask(managed), before, wrong), false);
-    }
-    // A value that nobody can read permits nothing and changes nothing.
-    for (const value of ['', 'yes', '{}', JSON.stringify({ target }), JSON.stringify({ ...next(4), force: true }), JSON.stringify({ id: 'short', target }), next(4)]) {
+    const managed = [paid, pending, open_refund].map(c => c.account), before = await rt.stored();
+    // An earlier build read HANDOFF as a fence and then opened each store to the target.
+    const handoff = JSON.stringify({ id: 'synthetic-handoff-1', target: '5e3aa46145d0d6cc1a0f3379438a62ac47ff7b75' });
+    for (const value of [undefined, handoff, undefined]) {
       await rt.hand(value);
-      for (const { body } of await ask({ all: 503 })) assert.equal(body.error, 'invalid_handoff');
-      await rt.send(paid.sale.event, 503);
+      for (const account of managed) assert.equal((await rt.system(account, 'downgrade/check', {}, 409)).error, 'unsafe_downgrade');
+      await rt.system(plain.account, 'downgrade/check');
+      for (const pot of ['billing', 'burst']) await rt.system(pot, 'capacity/guard');
+      assert.deepEqual(await rt.closed(), [...managed, plain.account, 'billing'].sort());
+      assert.deepEqual(await rt.stored(), before);
     }
-    assert.deepEqual(await rt.stored(), before);
-
-    // The handoff is called off. Everything that was refused works, once.
-    await start();
-    assert.equal(permits(await ask(managed), before, next(1)), false);
-    assert.deepEqual(await rt.closed(), everyone);
+    // Nothing was handed over, so everything goes on here, once.
     await pay(rt, pending);
     await rt.send(paid.sale.event);
     await paid.compare('paid', true);
-    await rt.send(notice(open_refund.sale, 'invoice.paid', 'hand_null'), 409);
+    await rt.send(notice(open_refund.sale, 'invoice.paid', 'back_null'), 409);
     Object.assign(refund, real);
     for (let n = 0; n < 2; n++) await rt.send(told);
     await open_refund.compare('paid', true);
-    await rt.user(plain.account, '/v1/ledger/hold', hold);
+    await rt.user(plain.account, '/v1/ledger/hold', { request: 'hold-after-the-checks', item: { kind: 'machine', size: 'default' }, max: usd(100) });
     await rt.system('billing', 'capacity/pause', { paused: false });
     await begin(rt, row('new'), makeOwner);
     assert.equal(await seats(), 3);
-    console.log('M7 handoff to ' + target.slice(0, 7) + ' accounts=4 managed=3 pools=2 open refunds=1 passed behind the fence. Writes, missing, stale and refused checks, unreadable values and ' + others.length + ' other targets stopped it');
+    console.log('M7 rollback accounts=4 managed=3 pools=2 open refunds=1 stayed closed to 5e3aa46 before, during and after the checks');
   } finally { await rt.close(); }
 }
 
@@ -1316,7 +1260,7 @@ export async function runPaired(makeOwner) {
   } finally { await rt.close(); }
   await replaced(makeOwner);
   await abandoned(makeOwner);
-  await handoff(makeOwner);
+  await rollback(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

@@ -129,7 +129,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       rmSync(storage, { recursive: true });
       cpSync(backup, storage, { recursive: true });
     }
-    if (mode === 'damage' || mode === 'insert') {
+    if (mode === 'damage' || mode === 'earlier') {
       let found = 0;
       for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
         const db = new DatabaseSync(join(storage, file));
@@ -138,14 +138,10 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
           if (mode === 'damage' && has('access_account') && db.prepare('SELECT account FROM access_account').get()?.account === target) {
             found += db.prepare("DELETE FROM gateway_meta WHERE k='stripe_links'").run().changes;
           }
-          // What a previous Worker stores for a seat checkout. A paused pool refuses it, also
-          // while that Worker may write.
-          if (mode === 'insert' && has('seat_attempt')) {
-            const attempt = () => db.exec("INSERT INTO seat_attempt (account, revision, units) VALUES ('old', 1, 1)");
-            assert.throws(attempt, /stale writer|paused/);
-            db.exec('UPDATE writer SET open = 1');
-            assert.throws(attempt, /paused/);
-            db.exec('UPDATE writer SET open = 0');
+          // The statements of an earlier Worker that resumes the pool and opens a seat checkout.
+          if (mode === 'earlier' && has('seat_attempt')) {
+            db.exec('DROP TRIGGER IF EXISTS seat_pause');
+            assert.throws(() => db.exec("INSERT INTO seat_attempt (account, revision, units) VALUES ('old', 1, 1)"), /stale writer|view/);
             found++;
           }
         } finally { db.close(); }
@@ -170,13 +166,13 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
         const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
         const name = has('access_account') ? db.prepare('SELECT account FROM access_account').get()?.account : has('seat_limit') && 'billing';
         if (!name) continue;
-        // The first billing record counts for every account. Other entries count once there is one.
+        // The first billing record counts for every account. The other tables count once there is one.
         const managed = name !== 'billing' && db.prepare("SELECT 1 FROM gateway_meta WHERE k = 'billing'").get();
-        const late = name === 'billing' ? ['INSERT INTO seat_limit DEFAULT VALUES', 'INSERT INTO seat_claim DEFAULT VALUES']
-          : ["INSERT INTO gateway_meta VALUES ('billing', '{}')", ...(managed ? ['INSERT INTO entry DEFAULT VALUES'] : [])];
+        const late = name === 'billing' ? ['INSERT INTO seat_limit DEFAULT VALUES', 'INSERT INTO seat_claim DEFAULT VALUES', "CREATE TRIGGER seat_pause BEFORE INSERT ON seat_attempt BEGIN SELECT RAISE(ABORT, 'paused'); END"]
+          : ["INSERT INTO gateway_meta VALUES ('billing', '{}')", ...(managed ? ['entry', 'journal', 'attempt'].map(table => 'INSERT INTO ' + table + ' DEFAULT VALUES') : [])];
         const refused = late.map(write => {
           db.exec('BEGIN');
-          try { db.exec(write); } catch (e) { return /stale writer/.test(e.message); } finally { db.exec('ROLLBACK'); }
+          try { db.exec(write); } catch (e) { return /stale writer|view/.test(e.message); } finally { db.exec('ROLLBACK'); }
           return false;
         });
         assert.equal(new Set(refused).size, 1, name);
@@ -198,7 +194,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
         const kind = tables.includes('access_account') ? 'account' : tables.includes('headroom') ? 'pot' : null;
         if (!kind) continue;
         // Only the seat pool sells seats. The other pot here is the one for bursts.
-        const name = kind === 'account' ? db.prepare('SELECT account FROM access_account').get().account : tables.includes('seat_limit') ? 'billing' : 'burst';
+        const name = kind === 'account' ? db.prepare('SELECT account FROM access_account').get().account : tables.some(t => /^(seat|pool)_limit$/.test(t)) ? 'billing' : 'burst';
         const rows = tables.filter(t => !/^(_cf_|system_nonce|writer$)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
         objects.push({ kind, name, rows });
       } finally { db.close(); }

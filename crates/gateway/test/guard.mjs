@@ -8,7 +8,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isDeepStrictEqual } from 'node:util';
 import { system } from './runtime.mjs';
 
 export const PIN = 9223372036854775807n;
@@ -37,19 +36,6 @@ export async function guard(base, { accounts = [], pots = [] } = {}) {
     asked.push({ kind: 'account', name: account, status: r.status, body: r.json ?? r.text });
   }
   return { ready: asked.every((r) => r.status === 200 && r.body?.guarded === true), asked };
-}
-
-/// Whether the answers permit the next Worker to start. `stored` names every stored object and
-/// `handoff` is the value that the running build was started with. An object needs an answer, and
-/// each of its answers has to pass and repeat that value. One from before that start, or from
-/// another handoff, proves nothing, because the object could change after it.
-export function permits(asked, stored, handoff) {
-  const pots = ['billing', 'burst'].map((name) => ({ kind: 'pot', name }));
-  return [...stored, ...pots].every(({ kind, name }) => {
-    const answers = asked.filter((a) => a.kind === kind && a.name === name);
-    return answers.length > 0 && answers.every(({ status, body }) =>
-      status === 200 && body?.guarded === true && isDeepStrictEqual(body.handoff, handoff));
-  });
 }
 
 function inspect(db, cls) {
