@@ -1,5 +1,6 @@
 //! Private test receiver. The only reader is an in-process service binding.
 //! No public URL, processor token, write API or network fallback exists here.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::StreamExt;
@@ -158,14 +159,21 @@ pub async fn receive(mut req: Request, env: Env) -> worker::Result<Response> {
     Ok(response)
 }
 
-struct Api(Fetcher);
+/// The processor's records, read for one notice.
+struct Api {
+    service: Fetcher,
+    /// The refunds in the notice itself. They may be older than every record.
+    told: Vec<Value>,
+    /// The last answer about each refund, or null once two answers contradicted each other.
+    refunds: RefCell<BTreeMap<String, Value>>,
+}
 
 impl Api {
     async fn get(&self, path: &str) -> Check<Value> {
         let mut init = RequestInit::new();
         init.with_redirect(RequestRedirect::Manual);
         let mut response = self
-            .0
+            .service
             .fetch(
                 format!("https://stripe-test.internal/v1/{path}"),
                 Some(init),
@@ -187,6 +195,52 @@ impl Api {
         fields(&record, json!({"object":kind,"id":key,"livemode":false}))?;
         Ok(record)
     }
+
+    /// A refund's own record.
+    async fn refund(&self, key: &str) -> Check<Value> {
+        let refund = self.object("refunds", "refund", key).await?;
+        self.witness(&refund)?;
+        Ok(refund)
+    }
+
+    /// Every answer about a refund has to follow from the notice and from the earlier answers,
+    /// wherever it was read. After a contradiction no later answer counts for this notice.
+    fn witness(&self, refund: &Value) -> Check<()> {
+        let same = |earlier: &Value, field| earlier.get(field) == refund.get(field);
+        // A refund that stands can still fail and gain a transaction. An amount, a failure and a
+        // named transaction are final.
+        let follows = |earlier: &Value| {
+            same(earlier, "amount")
+                && (!has_failed(earlier) || same(earlier, "status"))
+                && [OUT, BACK]
+                    .iter()
+                    .all(|f| earlier[*f].is_null() || same(earlier, f))
+        };
+        let mut refunds = self.refunds.borrow_mut();
+        let last = refunds
+            .entry(name(&refund["id"], "re_")?.to_owned())
+            .or_insert_with(|| refund.clone());
+        // The records of a failed refund do not change at all. The notice may still lack a field.
+        let agrees = follows(last)
+            && (!has_failed(last) || (same(last, OUT) && same(last, BACK)))
+            && self
+                .told
+                .iter()
+                .filter(|told| told["id"] == refund["id"])
+                .all(follows);
+        *last = if agrees { refund.clone() } else { Value::Null };
+        require(agrees)
+    }
+}
+
+/// The refunds that a record or a notice shows.
+fn refunds_in(record: &Value) -> &[Value] {
+    if record["object"] == "refund" {
+        return std::slice::from_ref(record);
+    }
+    record["refunds"]["data"]
+        .as_array()
+        .map_or(&[], Vec::as_slice)
 }
 
 fn fields(record: &Value, expected: Value) -> Check<()> {
@@ -215,9 +269,13 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         return Err(Reject::Disabled);
     }
     let config = Config::read(&env).ok_or(Reject::Disabled)?;
-    let api = Api(env
-        .service("STRIPE_TEST_API")
-        .map_err(|_| Reject::Disabled)?);
+    let mut api = Api {
+        service: env
+            .service("STRIPE_TEST_API")
+            .map_err(|_| Reject::Disabled)?,
+        told: Vec::new(),
+        refunds: RefCell::default(),
+    };
     let primary = signing_key(&env, "STRIPE_TEST_KEY").ok_or(Reject::Disabled)?;
     let mut keys = vec![primary];
     keys.extend(signing_key(&env, "STRIPE_TEST_PREVIOUS_KEY"));
@@ -253,6 +311,7 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
     let kind = event["type"].as_str().ok_or(Reject::Malformed)?;
     let snapshot = &event["data"]["object"];
     require(snapshot["livemode"] == false)?;
+    api.told = refunds_in(snapshot).to_vec();
     let account = api.get("account").await?;
     fields(&account, json!({"object":"account","id":config.sandbox}))?;
     let endpoint = api
@@ -558,7 +617,7 @@ async fn refund_event(
     refunded: u64,
 ) -> Check<Event> {
     let refund_id = name(&snapshot["id"], "re_")?;
-    let refund = api.object("refunds", "refund", refund_id).await?;
+    let refund = api.refund(refund_id).await?;
     fields(
         snapshot,
         json!({"object":"refund","amount":refund["amount"],"currency":"usd",
@@ -566,13 +625,7 @@ async fn refund_event(
     )?;
     let cents = refund_of(&refund, link)?;
     let key = link.key.clone();
-    // The notice may be older than the failure, but a transaction that it names is final. Only
-    // the complete list can say what a failure changed.
-    require(
-        [OUT, BACK]
-            .iter()
-            .all(|f| snapshot[*f].is_null() || snapshot[*f] == refund[*f]),
-    )?;
+    // Only the complete list can say what a failure changed.
     if has_failed(&refund) {
         return Ok(Event::Pending { key });
     }
@@ -587,8 +640,8 @@ async fn refund_event(
     })
 }
 
-/// Every refund of the charge. A partial list proves nothing. Neither does a row that differs
-/// from the refund's own record.
+/// Every refund of the charge. A partial list proves nothing. Neither does one that lacks a
+/// refund known from this notice, or a row that differs from the refund's own record.
 async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, ChargeRefund>> {
     let list = api.get(&format!("charges/{}/refunds", link.charge)).await?;
     fields(&list, json!({"object":"list","has_more":false}))?;
@@ -596,7 +649,8 @@ async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, Cha
     for row in list["data"].as_array().ok_or(Reject::Mismatch)? {
         let refund_id = name(&row["id"], "re_")?;
         let cents = refund_of(row, link)?;
-        let refund = api.object("refunds", "refund", refund_id).await?;
+        api.witness(row)?;
+        let refund = api.refund(refund_id).await?;
         let same = |field| row.get(field) == refund.get(field);
         require(refund_of(&refund, link)? == cents && same("status") && same(OUT) && same(BACK))?;
         let state = if has_failed(&refund) {
@@ -614,6 +668,10 @@ async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, Cha
         let refund = ChargeRefund { amount, state };
         require(refunds.insert(refund_id.to_owned(), refund).is_none())?;
     }
+    let told = api.told.iter().filter_map(|r| r["id"].as_str());
+    let read = api.refunds.borrow();
+    let mut known = read.keys().map(String::as_str).chain(told);
+    require(known.all(|id| refunds.contains_key(id)))?;
     Ok(refunds)
 }
 
@@ -829,6 +887,9 @@ async fn paid_event(
     charge: &Value,
     refunded: u64,
 ) -> Check<Event> {
+    for refund in refunds_in(charge) {
+        api.witness(refund)?;
+    }
     let cents = link.amount.pico() / CENT;
     let txn = name(&charge["balance_transaction"], "txn_")?;
     let balance = api
