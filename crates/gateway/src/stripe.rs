@@ -257,11 +257,6 @@ impl Api {
             let said = RefundSeen {
                 amount,
                 failed: has_failed(refund),
-                canceled: match refund["status"].as_str() {
-                    Some("canceled") => Some(true),
-                    Some("failed" | "succeeded") => Some(false),
-                    _ => None,
-                },
                 out: named(OUT),
                 back: named(BACK),
             };
@@ -809,8 +804,10 @@ async fn refund_list(api: &Api, link: &StripeLink) -> Check<()> {
     require(known.all(|id| listed.contains(id)))
 }
 
-/// Proves how a failed refund got its money back. The processor's balance can show a movement that
-/// the records do not name, so it is always asked, and every movement that it shows is kept.
+/// Proves how a refund that failed or was canceled got its money back. The processor's balance can
+/// show a movement that the records do not name, so it is always asked, and every movement that it
+/// shows is kept. Nulls and an empty balance prove nothing, because they read the same while the
+/// money is out and nothing shows that yet.
 async fn reversal(api: &Api, refund: &Value, cents: u64) -> Check<()> {
     let refund_id = name(&refund["id"], "re_")?;
     let list = api
@@ -836,15 +833,6 @@ async fn reversal(api: &Api, refund: &Value, cents: u64) -> Check<()> {
     }
     fields(&list, json!({"object":"list","has_more":false}))?;
     require(familiar)?;
-    // There was no movement only if the processor calls the refund canceled, its record says so
-    // with explicit nulls, and the balance shows none. An absent field says nothing. "failed"
-    // with nulls reads the same while the money is out and nothing shows that yet.
-    if [OUT, BACK]
-        .iter()
-        .all(|f| refund.get(*f) == Some(&Value::Null))
-    {
-        return require(refund["status"] == "canceled" && list["data"] == json!([]));
-    }
     let cents = i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
     movement(api, refund, OUT, "refund", -cents).await?;
     movement(api, refund, BACK, "refund_failure", cents).await

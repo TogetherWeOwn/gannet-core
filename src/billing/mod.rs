@@ -218,11 +218,9 @@ struct Failure {
     /// The balance transaction that took the money out. An earlier build did not keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     out: Option<String>,
-    /// The balance transaction that took the money back. None if no money had moved.
+    /// The balance transaction that took the money back. None only if an earlier build took nulls
+    /// for proof that no money had moved.
     reversal: Option<String>,
-    /// The word on how it ended, as in `RefundSeen`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    canceled: Option<bool>,
     /// The billing revision that recorded it, which names the delivery.
     revision: u64,
 }

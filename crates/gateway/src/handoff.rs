@@ -13,7 +13,7 @@ use crate::system::valid_nonce;
 
 /// The commits whose Worker keeps every billing record that this build stores. Every earlier one
 /// takes less for proof about a failed refund, or forgets a name that contradicts it.
-const KEEPS_BILLING: &[&str] = &["038c280131e9a383e5698ce6041f35b47491e735"];
+const KEEPS_BILLING: &[&str] = &[];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
