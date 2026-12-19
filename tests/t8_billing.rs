@@ -1,7 +1,7 @@
 use gannet_core::access::UserId;
 use gannet_core::billing::{
-    Action, Billing, Context, Error, Event, Notification, Owner, Purchase, State, StripeLink,
-    TERM_MS, View, wallet,
+    Action, Billing, Context, Error, Event, Notification, Owner, Purchase, Quote, State,
+    StripeLink, TERM_MS, View, wallet,
 };
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::Amount;
@@ -123,14 +123,31 @@ impl Account {
         grant: u64,
         reclaim: u64,
     ) -> View {
+        let quote = Quote {
+            due: money(due),
+            grant: money(grant),
+            reclaim: money(reclaim),
+            ..Quote::default()
+        };
+        self.confirm(key, purchase, quote).unwrap()
+    }
+
+    fn confirm(&mut self, key: &str, purchase: Purchase, quote: Quote) -> Result<View, Error> {
         self.owner(Action::Checkout {
             key: key.into(),
             purchase,
-            expected_due: money(due),
-            expected_grant: money(grant),
-            expected_reclaim: money(reclaim),
+            expected_due: quote.due,
+            expected_offset: Some(quote.offset),
+            expected_grant: quote.grant,
+            expected_reclaim: quote.reclaim,
         })
-        .unwrap()
+    }
+
+    fn quote(&mut self, purchase: Purchase) -> Quote {
+        self.owner(Action::Quote { purchase })
+            .unwrap()
+            .quote
+            .unwrap()
     }
 
     fn pay(&mut self, key: &str, amount: u64, fee: u64) -> View {
@@ -176,11 +193,12 @@ fn web_quote_is_the_ledger_quote_and_only_success_replaces_the_cycle() {
         Error::ResolveHolds
     );
     a.ctx.balance.held = Amount::ZERO;
-    let quote = a.owner(Action::Quote { purchase }).unwrap();
+    let shown = a.owner(Action::Quote { purchase }).unwrap();
     let example: serde_json::Value =
         serde_json::from_str(include_str!("billing/owner.json")).unwrap();
-    assert_eq!(serde_json::to_value(quote).unwrap(), example);
-    a.checkout("failed", purchase, 9500, 10500, 500);
+    assert_eq!(serde_json::to_value(&shown).unwrap(), example);
+    let quote = shown.quote.unwrap();
+    a.confirm("failed", purchase, quote).unwrap();
     let failed = a
         .event(
             "decline",
@@ -190,7 +208,7 @@ fn web_quote_is_the_ledger_quote_and_only_success_replaces_the_cycle() {
         )
         .unwrap();
     assert_eq!((failed.monthly, failed.tier), (money(500), Some(Usd20)));
-    a.checkout("upgrade", purchase, 9500, 10500, 500);
+    a.confirm("upgrade", purchase, quote).unwrap();
     let upgraded = a.pay("upgrade", 9500, 306);
     assert_eq!(
         (upgraded.monthly, upgraded.wallet),
@@ -243,8 +261,10 @@ fn pooled_seats_and_future_credit_reclaim_entitlement_once() {
     let mut b = Account::new();
     b.start(Usd100, 2, 20000, 21000);
     b.ctx.now_ms += TERM_MS / 2;
+    let quote = b.quote(purchase);
+    assert_eq!((quote.offset, quote.reclaim), (money(5000), money(5250)));
     for _ in 0..2 {
-        let v = b.checkout("remove", purchase, 0, 0, 5250);
+        let v = b.confirm("remove", purchase, quote).unwrap();
         assert_eq!(
             (v.monthly, v.invoice_credit, v.seats),
             (money(15750), money(5000), 1)
@@ -740,4 +760,143 @@ fn stripe_refund_total_is_rechecked_in_the_writer() {
     assert_eq!(view.invoices[0].state, State::Refunded);
     assert_eq!((view.wallet, view.liability), (money(0), money(0)));
     assert_eq!(a.book.report().unwrap().net_pico, -6_100_000_000_000);
+}
+
+#[test]
+fn a_confirmed_removal_records_exactly_the_credit_that_was_shown() {
+    let mut a = Account::new();
+    a.start(Usd100, 2, 20000, 21000);
+    let end = a.ctx.now_ms + TERM_MS;
+    let purchase = Purchase::RemoveSeats { seats: 1 };
+    a.ctx.now_ms = end - 1_296_264_000;
+    let shown = a.quote(purchase);
+    assert_eq!((shown.offset, shown.reclaim), (money(5001), money(5252)));
+
+    a.ctx.now_ms = end - 1_296_254_000;
+    let before = serde_json::to_vec(&a.book).unwrap();
+    assert_eq!(
+        a.confirm("remove", purchase, shown).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(serde_json::to_vec(&a.book).unwrap(), before);
+
+    let fresh = a.quote(purchase);
+    assert_eq!((fresh.offset, fresh.reclaim), (money(5000), money(5252)));
+    let done = a.confirm("remove", purchase, fresh).unwrap();
+    assert_eq!((done.invoice_credit, done.seats), (fresh.offset, 1));
+    // A retry of the same confirmation stays valid after the amounts move on.
+    a.ctx.now_ms = end - 1_000_000_000;
+    let retry = a.confirm("remove", purchase, fresh).unwrap();
+    assert_eq!(
+        (retry.invoice_credit, retry.seats, retry.stock),
+        (fresh.offset, 1, done.stock)
+    );
+    assert_eq!(
+        a.confirm("remove", purchase, shown).unwrap_err(),
+        Error::Conflict
+    );
+}
+
+#[test]
+fn every_purchase_requires_each_confirmed_amount() {
+    let cent = money(1);
+    let edits: [fn(&mut Quote, Amount); 4] = [
+        |q, c| q.due = q.due.checked_add(c).unwrap(),
+        |q, c| q.offset = q.offset.checked_add(c).unwrap(),
+        |q, c| q.grant = q.grant.checked_add(c).unwrap(),
+        |q, c| q.reclaim = q.reclaim.checked_add(c).unwrap(),
+    ];
+    let subscribed = || {
+        let mut a = Account::new();
+        a.start(Usd100, 2, 20000, 21000);
+        a.ctx.now_ms += TERM_MS / 2;
+        a
+    };
+    // Cancel after a removal, so the next subscription spends the $50 credit.
+    let mut returning = subscribed();
+    let removal = Purchase::RemoveSeats { seats: 1 };
+    let quote = returning.quote(removal);
+    returning.confirm("remove", removal, quote).unwrap();
+    returning
+        .owner(Action::Cancel {
+            key: "cancel".into(),
+        })
+        .unwrap();
+    returning.ctx.now_ms += TERM_MS / 2;
+    let end_ms = returning.ctx.now_ms;
+    returning
+        .event(
+            "ended",
+            Event::Boundary {
+                key: "end".into(),
+                end_ms,
+            },
+        )
+        .unwrap();
+    for (mut a, purchase, offset) in [
+        (
+            returning,
+            Purchase::Subscribe {
+                tier: Usd100,
+                seats: 1,
+            },
+            5000,
+        ),
+        (subscribed(), Purchase::AddSeats { seats: 1 }, 0),
+        (subscribed(), removal, 5000),
+        (subscribed(), Purchase::Upgrade { tier: Usd250 }, 10000),
+        (
+            subscribed(),
+            Purchase::Topup {
+                amount: money(20000),
+            },
+            0,
+        ),
+    ] {
+        let quote = a.quote(purchase);
+        assert_eq!(quote.offset, money(offset), "{purchase:?}");
+        let before = serde_json::to_vec(&a.book).unwrap();
+        for edit in edits {
+            let mut changed = quote;
+            edit(&mut changed, cent);
+            assert_eq!(
+                a.confirm("buy", purchase, changed).unwrap_err(),
+                Error::Conflict
+            );
+        }
+        assert_eq!(serde_json::to_vec(&a.book).unwrap(), before);
+        a.confirm("buy", purchase, quote).unwrap();
+    }
+}
+
+#[test]
+fn a_client_that_omits_the_credit_must_quote_again() {
+    let mut a = Account::new();
+    a.start(Usd100, 2, 20000, 21000);
+    a.ctx.now_ms += TERM_MS / 2;
+    let stale: Action = serde_json::from_value(serde_json::json!({
+        "op": "checkout", "key": "remove", "purchase": {"kind": "remove_seats", "seats": 1},
+        "expected_due": money(0), "expected_grant": money(0), "expected_reclaim": money(5250)
+    }))
+    .unwrap();
+    let before = serde_json::to_vec(&a.book).unwrap();
+    assert_eq!(a.owner(stale.clone()).unwrap_err(), Error::Conflict);
+    assert_eq!(serde_json::to_vec(&a.book).unwrap(), before);
+    let purchase = Purchase::RemoveSeats { seats: 1 };
+    let quote = a.quote(purchase);
+    let done = a.confirm("remove", purchase, quote).unwrap();
+
+    // A checkout recorded before the credit was confirmed still answers its own retry.
+    let mut stored = serde_json::to_value(&a.book).unwrap();
+    stored["commands"]["remove"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_offset")
+        .unwrap();
+    a.book = serde_json::from_value(stored).unwrap();
+    let retry = a.owner(stale).unwrap();
+    assert_eq!(
+        (retry.stock, retry.invoice_credit),
+        (done.stock, money(5000))
+    );
 }

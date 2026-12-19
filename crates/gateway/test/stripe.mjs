@@ -38,7 +38,7 @@ const notice = (sale, type, tag) => delivery(sale, type, 'evt_' + sale.link.acco
 
 // The owner confirms every amount the quote showed.
 const confirmed = quote => ({
-  expected_due: quote.due, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
+  expected_due: quote.due, expected_offset: quote.offset, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
 });
 
 async function open(rt, row, makeOwner) {

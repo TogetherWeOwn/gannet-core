@@ -113,6 +113,10 @@ pub enum Action {
         key: String,
         purchase: Purchase,
         expected_due: Amount,
+        /// Absent only from an older client or a checkout it recorded. A new
+        /// checkout without it is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_offset: Option<Amount>,
         expected_grant: Amount,
         expected_reclaim: Amount,
     },
@@ -394,13 +398,21 @@ impl Billing {
             Action::Checkout {
                 purchase,
                 expected_due,
+                expected_offset,
                 expected_grant,
                 expected_reclaim,
                 ..
             } => {
                 let quote = self.quote(&ctx, *purchase)?;
-                if (quote.due, quote.grant, quote.reclaim)
-                    != (*expected_due, *expected_grant, *expected_reclaim)
+                // The bill follows from these four, so the owner confirms every
+                // amount on the quote.
+                if (quote.due, Some(quote.offset), quote.grant, quote.reclaim)
+                    != (
+                        *expected_due,
+                        *expected_offset,
+                        *expected_grant,
+                        *expected_reclaim,
+                    )
                 {
                     return Err(Error::Conflict);
                 }

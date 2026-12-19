@@ -21,7 +21,7 @@ const subscribe = tier => ({ kind: 'subscribe', tier: 'usd' + tier, seats: 1 });
 const topup = cents => ({ kind: 'topup', amount: usd(cents) });
 const paid = (key, cents, fee = 0) => ({ op: 'paid', key, amount: usd(cents), fee: usd(fee), payment: 'p_' + key, settled: true });
 const confirmed = quote => ({
-  expected_due: quote.due, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
+  expected_due: quote.due, expected_offset: quote.offset, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
 });
 const checkout = (key, purchase, due, grant) => ({
   op: 'checkout', key, purchase, ...confirmed({ due: usd(due), offset: zero, grant: usd(grant), reclaim: zero }),
