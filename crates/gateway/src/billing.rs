@@ -26,9 +26,21 @@ pub fn clock(now: i64, controlled: bool, at: Option<i64>) -> Result<i64, Fail> {
 }
 
 pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
+    let mismatch = || Fail::Http(503, "schema_mismatch");
+    #[derive(Deserialize)]
+    struct Marker {
+        v: String,
+    }
+    let marker: Vec<Marker> = sql
+        .exec("SELECT v FROM gateway_meta WHERE k = 'schema'", None)?
+        .to_array()?;
+    // A later release can change any other table, so its marker is read alone.
+    let version = match marker.first().map(|m| m.v.as_str()) {
+        Some(version @ (SCHEMA_VERSION | VERSION | LINKED)) => version,
+        _ => return Err(mismatch()),
+    };
     #[derive(Deserialize)]
     struct Row {
-        version: Option<String>,
         billing: Option<String>,
         posting: Option<String>,
         latest: Option<String>,
@@ -38,8 +50,7 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
     }
     let row: Row = sql
         .exec(
-            "SELECT (SELECT v FROM gateway_meta WHERE k = 'schema') AS version,
-                    (SELECT v FROM gateway_meta WHERE k = 'billing') AS billing,
+            "SELECT (SELECT v FROM gateway_meta WHERE k = 'billing') AS billing,
                     (SELECT v FROM gateway_meta WHERE k = 'billing_post') AS posting,
                     (SELECT v FROM gateway_meta WHERE k = 'billing_stop') AS stop_at,
                     (SELECT v FROM gateway_meta WHERE k = 'stripe_links') AS links,
@@ -49,12 +60,11 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
             None,
         )?
         .one()?;
-    let mismatch = || Fail::Http(503, "schema_mismatch");
     if row.latest != row.posting {
         return Err(mismatch());
     }
-    match (row.version.as_deref(), row.billing) {
-        (Some(SCHEMA_VERSION), None)
+    match (version, row.billing) {
+        (SCHEMA_VERSION, None)
             if row.posting.is_none()
                 && row.stop_at.is_none()
                 && row.links.is_none()
@@ -62,7 +72,7 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         {
             Ok(None)
         }
-        (Some(version @ (VERSION | LINKED)), Some(data)) => {
+        (VERSION | LINKED, Some(data)) => {
             let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
             let linked = book.has_stripe_links();
             if book.revision() == 0
