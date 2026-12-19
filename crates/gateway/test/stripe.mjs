@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fixtures, version, openapi, parseCatalog } from '../../../packages/contract/index.js';
 import { createBillingClient, createBillingReader } from './web/billing-wire.ts';
-import { makeSale, delivery, refundsOf } from './stripe-fixtures.mjs';
+import { makeSale, delivery, refundsOf, reassign } from './stripe-fixtures.mjs';
 import { runtime } from './stripe-runtime.mjs';
 import { permits } from './guard.mjs';
 
@@ -37,6 +37,7 @@ const returned = { ...wallet, tag: 'returned' };
 const bystander = { ...wallet, tag: 'bystander' };
 const undone = { ...wallet, tag: 'undone' };
 const hidden = { ...wallet, tag: 'hidden' };
+const rival = { ...wallet, tag: 'rival' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
 const pico = cents => String(BigInt(cents) * 10000000000n);
@@ -657,6 +658,12 @@ async function failedRefund(rt, makeOwner) {
   await refuse({ 'notice failed, records stand': { ...row(stands), ...record(stands), ['charges/' + sale.charge.id]: total } }, [ended]);
   const contradictions = Object.keys(changing).length + 6;
   await rt.send(told, 401, { change: true });
+  // Answers named both twins, and the balance attributes them to this refund as well. Records that
+  // agree do not settle that. It ends once the twins are proven to belong to something else.
+  for (const event of [late, told]) await rt.send(event, 409);
+  await rt.reopen();
+  await check({ suspense: -wallet.cents });
+  for (const id of ['txn_out_twin', 'txn_back_twin']) reassign(rt.records, id);
   await rt.send(late);
   await rt.send(told);
   assert.equal(await check({}), 2);
@@ -734,121 +741,188 @@ async function failedRefund(rt, makeOwner) {
   console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 1) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
 }
 
-// A refund is pending, takes the money and fails. Its records then say that no money moved, and no
-// answer ever named a movement. Only the processor's balance can tell that from a true cancellation.
-// The balance itself can also learn of the movement last.
-async function lateMovement(rt, makeOwner) {
-  const c = await open(rt, hidden, makeOwner);
-  const out = 'balance_transaction', back = 'failure_balance_transaction', nothing = { [out]: null, [back]: null };
-  const held = async () => JSON.parse((await rt.stored()).find(o => o.name === c.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'billing').v);
+// A refund is pending, takes the money and fails. Nobody says where the money is. Only a transaction
+// that brought it back, or the processor's own word that the refund was canceled, ends that.
+const out = 'balance_transaction', back = 'failure_balance_transaction', nothing = { [out]: null, [back]: null };
+const empty = { object: 'list', has_more: false, data: [] };
+const payments = ['invoice.paid', 'charge.updated', 'charge.refunded'];
+
+// One account and its refunds, each with an order of its own.
+async function watch(rt, row, makeOwner) {
+  const c = await open(rt, row, makeOwner);
   let orders = 0, attempts = 0;
   // The return shows on the charge first, or the account hears of the refund only once it has failed.
   const begun = async (seen, end = 'fail') => {
-    const sale = await fund(rt, c, 'hidden' + orders++), refunds = refundsOf(sale, rt.records), refund = refunds.add(wallet.cents, 'pending');
-    if (seen) await rt.send(notice(sale, 'invoice.paid', 'hidden_seen' + orders), 409);
+    const sale = await fund(rt, c, row.tag + orders++), refunds = refundsOf(sale, rt.records), refund = refunds.add(wallet.cents, 'pending');
+    if (seen) await rt.send(notice(sale, 'invoice.paid', row.tag + '_seen' + orders), 409);
     refunds[end](refund);
-    const real = { ...refund }, tell = (type, said = {}) => {
-      const tag = '_hidden' + attempts++, event = type.startsWith('refund.') ? refunds.notice(refund, type, tag) : notice(sale, type, tag);
+    const s = { sale, refunds, refund, real: { ...refund }, movements: 'balance_transactions?source=' + refund.id };
+    s.tell = (type, said = {}) => {
+      const tag = '_' + row.tag + attempts++, event = type.startsWith('refund.') ? refunds.notice(refund, type, tag) : notice(sale, type, tag);
       Object.assign(event.data.object, said);
       return event;
     };
-    return { sale, refund, real, tell, names: () => Object.assign(refund, real), blanks: () => Object.assign(refund, nothing), movements: 'balance_transactions?source=' + refund.id };
+    s.names = (real = s.real) => Object.assign(refund, real);
+    s.blanks = () => Object.assign(refund, nothing);
+    return s;
   };
+  const book = async () => JSON.parse((await rt.stored()).find(o => o.name === c.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'billing').v);
   const check = async (stopped, suspense = 0) => {
     const v = await c.call({ op: 'view' }), cash = await rt.system(c.account, 'billing/report'), { entries } = await rt.system(c.account, 'ledger/state');
     assert.deepEqual([v.review, cash.suspense_pico, v.wallet, cash.gross, cash.fees, cash.refunds, entries.filter(e => e.event_key.startsWith('billing ')).length],
       [stopped, pico(suspense), usd(orders * wallet.grant), usd(orders * wallet.cents), usd(orders * wallet.fee), usd(0), orders]);
-    const request = 'hidden-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);
+    const request = row.tag + '-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);
     if (stopped) assert.equal(answer.error, 'billing_reconciliation');
     else await rt.system(c.account, 'ledger/release', { request, event: 'no-work-' + request });
   };
-  const payments = ['invoice.paid', 'charge.updated', 'charge.refunded'];
+  // Nothing that comes now may reopen the account, before and after a restart.
+  const held = async (s, events, suspense) => {
+    for (const event of events) await rt.send(event, 409);
+    await rt.reopen();
+    for (const type of payments) await rt.send(s.tell(type), 409);
+    await check(true, suspense);
+  };
   // The records name both movements at last. Copies arrive together and again after a restart.
-  const recovered = async s => {
-    s.names();
+  const recovered = async (s, real = s.real) => {
+    s.names(real);
     const told = s.tell('refund.failed');
     await Promise.all([told, told, s.tell('refund.updated'), s.tell('invoice.paid')].map(event => rt.send(event)));
     await rt.reopen();
     for (const event of [told, ...payments.map(type => s.tell(type))]) await rt.send(event);
     await check(false);
-    const book = await held();
-    assert.equal(book.failures[s.refund.id].reversal, s.real[back]);
-    assert.equal(Object.values(book.orders).some(order => order.refunds_seen), false);
+    const { failures, orders: kept } = await book();
+    assert.equal(failures[s.refund.id].reversal, real[back]);
+    assert.equal(Object.values(kept).some(order => order.refunds_seen), false);
   };
+  return { begun, check, held, recovered, count: () => orders };
+}
 
-  // The balance shows the movement. The first answers all say nothing moved, and they are refused.
-  for (const [seen, type] of [[true, 'refund.failed'], [true, 'invoice.paid'], [true, 'charge.updated'], [false, 'refund.failed']]) {
-    const s = await begun(seen);
-    s.blanks();
-    await rt.send(s.tell(type), 409);
-    await rt.reopen();
-    for (const later of payments) await rt.send(s.tell(later), 409);
-    await check(true, seen ? -wallet.cents : 0);
-    await recovered(s);
-  }
-
-  // The account never saw the return, and the first notice about it comes with the charge.
-  const charged = await begun(false);
-  await rt.send(charged.tell('charge.refunded', { refunds: { object: 'list', has_more: false, data: [{ ...charged.real }] } }));
-  await recovered(charged);
-
-  // The balance shows nothing yet, so the answer is accepted. The movement then contradicts it.
-  for (const type of ['refund.failed', 'invoice.paid', 'charge.updated']) {
-    const s = await begun(true), empty = { object: 'list', has_more: false, data: [] };
+async function lateMovement(rt, makeOwner) {
+  const { begun, check, held, recovered, count } = await watch(rt, hidden, makeOwner);
+  // The money left and has not come back. The records and the balance learn of both movements last.
+  // Until then this failure looks the same as one that never moved money, so none of them reopens.
+  for (const type of ['refund.failed', ...payments]) {
+    const s = await begun(true, 'leave'), debit = { ...s.refund };
     s.blanks();
     rt.records.set(s.movements, empty);
-    await rt.send(s.tell('refund.failed'));
-    await check(false);
-    if (type === 'refund.failed') {
-      // The notice names both and no record does. The account stops until they agree.
-      await rt.send(s.tell(type, s.real), 409);
-      await rt.reopen();
-      for (const later of payments) await rt.send(s.tell(later), 409);
-      await check(true);
-    } else {
-      // No notice of the refund comes. A later notice of the payment reads the true records.
-      s.names();
-      await rt.send(s.tell(type));
-    }
+    await held(s, [s.tell(type), s.tell(type)], -wallet.cents);
+    rt.records.set(s.movements, 503);
+    await rt.send(s.tell('refund.failed'), 503);
+    await check(true, -wallet.cents);
+    // The balance shows the debit first. The records name it later, and nothing brought it back yet.
     rt.records.delete(s.movements);
-    await recovered(s);
+    await held(s, [s.tell(type)], -wallet.cents);
+    s.names(debit);
+    await held(s, [s.tell('refund.failed')], -wallet.cents);
+    s.refunds.fail(s.refund);
+    await recovered(s, { ...s.refund });
   }
 
-  // No money moved. An answer that does not say so clearly proves nothing.
-  const clean = await begun(true, 'cancel'), none = { object: 'list', has_more: false, data: [] };
-  const unclear = { missing: 404, unavailable: 503, 'no JSON': '{"object":', 'no list': { ...none, object: 'refund' }, 'more pages': { ...none, has_more: true }, 'no rows': { ...none, data: undefined },
-    'a movement of another refund': { ...none, data: [{ object: 'balance_transaction', id: 'txn_other', type: 'refund', source: 're_other' }] } };
+  // The balance shows both movements and the first answers all say that nothing moved.
+  for (const [seen, type] of [[true, 'refund.failed'], [true, 'invoice.paid'], [false, 'refund.failed']]) {
+    const s = await begun(seen);
+    s.blanks();
+    await held(s, [s.tell(type)], seen ? -wallet.cents : 0);
+    await recovered(s);
+  }
+  // The account never saw the return, and the first notice about it comes with the charge.
+  const charged = await begun(false);
+  await rt.send(charged.tell('charge.refunded', { refunds: { ...empty, data: [{ ...charged.real }] } }));
+  await recovered(charged);
+
+  // The refund was canceled and no money moved. An answer that does not say so clearly proves nothing.
+  const clean = await begun(true, 'cancel');
+  const unclear = { missing: 404, unavailable: 503, 'no JSON': '{"object":', 'no list': { ...empty, object: 'refund' }, 'more pages': { ...empty, has_more: true }, 'no rows': { ...empty, data: undefined },
+    'a movement of another refund': { ...empty, data: [{ object: 'balance_transaction', id: 'txn_other', type: 'refund', source: 're_other' }] },
+    'a movement of another kind': { ...empty, data: [{ object: 'balance_transaction', id: 'txn_other', type: 'adjustment', source: clean.refund.id }] },
+    'a movement without a name': { ...empty, data: [{ object: 'balance_transaction', type: 'refund', source: clean.refund.id }] } };
   for (const answer of Object.values(unclear)) {
     rt.records.set(clean.movements, answer);
     for (const type of ['refund.updated', 'invoice.paid']) await rt.send(clean.tell(type), answer === 503 ? 503 : 409);
     await check(true, -wallet.cents);
   }
   rt.records.delete(clean.movements);
-  await rt.send(clean.tell('invoice.paid'));
+  for (const type of ['invoice.paid', 'refund.updated', ...payments]) await rt.send(clean.tell(type));
+  await rt.reopen();
   await check(false);
+  // The word is withdrawn. The same nulls prove nothing any more, and a reversal still settles it once.
+  clean.refund.status = 'failed';
+  await held(clean, [clean.tell('refund.failed')]);
+  clean.refunds.fail(clean.refund);
+  await recovered(clean, { ...clean.refund });
 
-  // A notice named another transaction. It stands until that transaction's own record, complete and
-  // readable, says that it is something else.
+  // A notice named another transaction. It stands until that transaction's own complete record and
+  // the record of its owner both say that it belongs there. Neither an unfamiliar source nor an
+  // unfamiliar type says that.
   let invalid;
   for (const field of [out, back]) {
     const s = await begun(true), odd = 'txn_odd_' + s.refund.id, path = 'balance_transactions/' + odd, real = rt.records.get('balance_transactions/' + s.real[field]);
     await rt.send(s.tell('refund.failed', { [field]: odd }), 409);
-    const other = { ...real, id: odd, source: 're_other' };
+    rt.records.set(path, { ...real, id: odd });
+    reassign(rt.records, odd);
+    const other = rt.records.get(path), owner = rt.records.get('refunds/re_other');
     invalid = { missing: undefined, unavailable: 503, 'no JSON': '{"object":', 'no source': { ...other, source: undefined }, 'null source': { ...other, source: null }, 'another ID': { ...other, id: 'txn_other' },
-      'another object': { ...other, object: 'charge' }, 'no type': { ...other, type: undefined }, live: { ...other, livemode: true }, 'the same refund': { ...real, id: odd } };
-    for (const [why, record] of Object.entries(invalid)) {
+      'another object': { ...other, object: 'charge' }, 'no type': { ...other, type: undefined }, live: { ...other, livemode: true }, 'the same refund': { ...real, id: odd },
+      'an unfamiliar source': { ...real, id: odd, source: 'xx_other' }, 'an unfamiliar type': { ...real, id: odd, type: 'unfamiliar' }, 'both unfamiliar': { ...real, id: odd, source: 'xx_other', type: 'unfamiliar' },
+      'an unfamiliar type of another refund': { ...other, type: 'unfamiliar' }, 'a type that this owner cannot have': { ...other, type: 'charge' }, 'an owner without a record': { ...other, source: 're_nobody' } };
+    const stays = async (why, record, answer = record) => {
       rt.records.set(path, record);
       s.names();
-      for (const type of ['refund.failed', 'invoice.paid']) await rt.send(s.tell(type), record === 503 ? 503 : 409);
+      for (const type of ['refund.failed', 'invoice.paid']) await rt.send(s.tell(type), answer === 503 ? 503 : 409);
       // The name was not lost, so nulls prove nothing either.
       s.blanks();
       await rt.send(s.tell('invoice.paid'), 409);
       await check(true, -wallet.cents).catch(cause => { throw new Error(field + ' ' + why, { cause }); });
+    };
+    for (const [why, record] of Object.entries(invalid)) await stays(why, record);
+    for (const [why, record] of Object.entries({ missing: undefined, unavailable: 503, 'names another one': { ...owner, [field]: 'txn_else' }, 'names it the other way': { ...owner, [field]: null, [field === out ? back : out]: odd } })) {
+      rt.records.set('refunds/re_other', record);
+      await stays('its owner, ' + why, other, record);
     }
-    rt.records.set(path, other);
+    rt.records.set('refunds/re_other', owner);
     await recovered(s);
   }
-  console.log('M7 late movement refused unnamed=4 accepted first=3 unclear balance=' + Object.keys(unclear).length + ' unclear earlier name=' + 2 * Object.keys(invalid).length + '. Each recovered once, postings=' + orders);
+  // A charge can own the transaction. So can this refund, if it is the other one of its own two.
+  for (const owner of ['charge', 'the same refund']) {
+    const s = await begun(true);
+    s.blanks();
+    await rt.send(s.tell('refund.failed', { [back]: owner === 'charge' ? s.sale.balance.id : s.real[out] }), 409);
+    await recovered(s);
+  }
+  console.log('M7 late movement held while the debit was out=4 unnamed=3 unclear balance=' + Object.keys(unclear).length + ' unclear earlier name=' + 2 * (Object.keys(invalid).length + 4) + ' a cancellation withdrawn=1. Each recovered once, postings=' + count());
+}
+
+// The processor attributes two complete pairs of movements to one refund. Whichever pair was
+// recorded first, the account stops until the other one is proven to belong to something else.
+async function rivalMovement(rt, makeOwner) {
+  const { begun, check, held, recovered, count } = await watch(rt, rival, makeOwner);
+  for (const first of ['real', 'twin']) for (const right of ['real', 'twin']) {
+    const s = await begun(true), pairs = { real: s.real, twin: { ...s.real, [out]: 'txn_twin_out_' + s.refund.id, [back]: 'txn_twin_back_' + s.refund.id } };
+    for (const field of [out, back]) rt.records.set('balance_transactions/' + pairs.twin[field], { ...rt.records.get('balance_transactions/' + s.real[field]), id: pairs.twin[field] });
+    const second = first === 'real' ? 'twin' : 'real', wrong = right === 'real' ? 'twin' : 'real';
+    // The balance lists only the first pair for now. That pair is complete, and it is recorded.
+    const listed = [back, out].map(field => rt.records.get('balance_transactions/' + pairs[first][field]));
+    rt.records.set(s.movements, { ...empty, data: listed });
+    await recovered(s, pairs[first]);
+    // Then the same refund gets the second pair. No answer takes either one back.
+    s.names(pairs[second]);
+    await held(s, [s.tell('refund.failed'), s.tell('refund.updated')]);
+    for (const pair of [first, second]) {
+      s.names(pairs[pair]);
+      await held(s, [s.tell('refund.failed')]);
+    }
+    rt.records.delete(s.movements);
+    await held(s, [s.tell('refund.failed')]);
+    for (const field of [out, back]) reassign(rt.records, pairs[wrong][field]);
+    await recovered(s, pairs[right]);
+  }
+  // The balance lists both pairs at once, so neither one is recorded.
+  const s = await begun(true), twins = [out, back].map(field => ({ ...rt.records.get('balance_transactions/' + s.real[field]), id: 'txn_both_' + s.real[field].slice(4) }));
+  for (const twin of twins) rt.records.set('balance_transactions/' + twin.id, twin);
+  await held(s, [s.tell('refund.failed')], -wallet.cents);
+  for (const twin of twins) reassign(rt.records, twin.id);
+  await recovered(s);
+  console.log('M7 rival movement recorded first=2 right=2 orders, and both at once=1. Stopped until one pair belonged elsewhere, then each recovered once, postings=' + count());
 }
 
 // The Worker stops, or loses an answer, between the seat reservation and the account's decision.
@@ -1088,7 +1162,7 @@ async function handoff(makeOwner) {
 }
 
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden, rival].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -1136,6 +1210,7 @@ export async function runPaired(makeOwner) {
     await unmatched(rt, makeOwner);
     await failedRefund(rt, makeOwner);
     await lateMovement(rt, makeOwner);
+    await rivalMovement(rt, makeOwner);
     await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }

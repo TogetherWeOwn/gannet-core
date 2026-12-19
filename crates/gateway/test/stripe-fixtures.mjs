@@ -79,6 +79,16 @@ export const movementsOf = (records, refund) => ({
   data: [...records].filter(([path, r]) => path.startsWith('balance_transactions/') && r?.source === refund).map(([, r]) => r).reverse(),
 });
 
+// Gives a transaction to another refund. Its own record and the record of that refund both say so.
+export function reassign(records, transaction, owner = 're_other') {
+  const path = 'balance_transactions/' + transaction, record = { ...records.get(path), source: owner };
+  records.set(path, record);
+  records.set('refunds/' + owner, {
+    ...(records.get('refunds/' + owner) ?? { object: 'refund', id: owner, livemode: false }),
+    [record.type === 'refund' ? 'balance_transaction' : 'failure_balance_transaction']: transaction,
+  });
+}
+
 // The refunds of one charge. A refund that fails keeps its record and gains the balance
 // transaction that took the money back. The charge then stops counting it. A pending refund
 // counts as well, and names no transaction yet. If it fails, the money left in between.
@@ -92,6 +102,15 @@ export function refundsOf(sale, records) {
     Object.assign(charge, { amount_refunded: returned, refunded: returned === charge.amount });
     records.set('charges/' + charge.id + '/refunds', { object: 'list', has_more: false, data: rows });
   };
+  // It failed, and the money that left has not come back yet.
+  const leave = refund => {
+    if (!refund.balance_transaction) {
+      refund.balance_transaction = 'txn_out_late_' + refund.id;
+      move(refund.balance_transaction, 'refund', refund, -refund.amount);
+    }
+    refund.status = 'failed';
+    settle();
+  };
   return {
     add(amount, status = 'succeeded') {
       const tag = rows.length + '_' + sale.refund.id, out = status === 'succeeded' ? 'txn_out_' + tag : null;
@@ -102,17 +121,15 @@ export function refundsOf(sale, records) {
       settle();
       return refund;
     },
+    leave,
     fail(refund) {
-      if (!refund.balance_transaction) {
-        refund.balance_transaction = 'txn_out_late_' + refund.id;
-        move(refund.balance_transaction, 'refund', refund, -refund.amount);
-      }
-      Object.assign(refund, { status: 'failed', failure_balance_transaction: refund.balance_transaction.replace('out', 'back') });
+      leave(refund);
+      refund.failure_balance_transaction = refund.balance_transaction.replace('out', 'back');
       move(refund.failure_balance_transaction, 'refund_failure', refund, refund.amount);
       settle();
     },
-    // Its record now says with two explicit nulls that no money moved. That is true only if the
-    // refund was still pending.
+    // The processor's word is canceled, and its record says with two explicit nulls that no money
+    // moved. That is true only if the refund was still pending.
     cancel(refund) {
       Object.assign(refund, { status: 'canceled', balance_transaction: null });
       settle();
