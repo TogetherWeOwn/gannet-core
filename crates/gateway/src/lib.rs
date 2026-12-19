@@ -24,6 +24,7 @@ mod relay;
 mod stripe;
 mod system;
 mod web;
+mod writer;
 
 use std::time::Duration;
 

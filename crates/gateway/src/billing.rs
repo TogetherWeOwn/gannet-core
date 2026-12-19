@@ -14,6 +14,7 @@ use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
 use crate::handoff::Handoff;
 use crate::ledger::{Ledger, LedgerError};
+use crate::writer;
 
 const VERSION: &str = "2+billing-v1";
 /// A processor purchase is registered. An earlier Worker would take less for proof about a refund,
@@ -219,6 +220,7 @@ pub fn apply(
     }
     // The same key joins an M1 posting to its originating command or delivery.
     // A replay, a quote and a preflight never append to this history.
+    writer::open(sql)?;
     let event = format!("billing {}", book.revision());
     let reference = reference.ok_or(Fail::Http(500, "missing_billing_reference"))?;
     sql.exec(

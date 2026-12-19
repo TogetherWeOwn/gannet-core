@@ -32,13 +32,13 @@ use crate::exact::{self, int};
 use crate::handoff::Handoff;
 use crate::ledger::{Credit, Hold, Ledger, LedgerError, M1_SCHEMA};
 use crate::limits::{self, Band, Limits, WINDOW_MS};
-use crate::{access, billing};
+use crate::{access, billing, writer};
 
 pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
 /// How long an alarm waits while a handoff lasts.
-const HANDOFF_MS: i64 = 30_000;
+pub const HANDOFF_MS: i64 = 30_000;
 const GATEWAY_SCHEMA: &str = "
 CREATE TABLE gateway_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 CREATE TABLE system_nonce (nonce TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;
@@ -434,6 +434,8 @@ pub struct Account {
     state: State,
     env: Env,
     ready: Cell<bool>,
+    /// The claim of this object on its store. Zero is never a claim.
+    claim: Cell<i64>,
 }
 
 impl DurableObject for Account {
@@ -442,6 +444,7 @@ impl DurableObject for Account {
             state,
             env,
             ready: Cell::new(false),
+            claim: Cell::new(0),
         }
     }
 
@@ -499,7 +502,7 @@ impl Account {
     }
 
     fn tx<T: 'static>(&self, f: impl FnOnce() -> Result<T, Fail> + 'static) -> Result<T, Fail> {
-        transaction(&self.state, f)
+        writer::change(&self.state, self.claim.get(), &writer::ACCOUNT, f)
     }
 
     fn ensure_schema(&self) -> Result<(), Fail> {
@@ -520,7 +523,7 @@ impl Account {
                 .flat_map(statements)
                 .map(str::to_owned)
                 .collect();
-            self.tx(move || {
+            transaction(&self.state, move || {
                 for stmt in &schema {
                     sql.exec(stmt, None)?;
                 }
@@ -534,7 +537,17 @@ impl Account {
             return Err(Fail::Http(503, "sandbox_required"));
         }
         let sql = self.sql();
-        self.tx(move || access::upgrade(&sql))?;
+        // Behind the fence of a handoff nobody claims the store, so every change is refused.
+        let serves = Handoff::read(&self.env)?.is_none();
+        let claim = transaction(&self.state, move || {
+            access::upgrade(&sql)?;
+            if serves {
+                writer::claim(&sql, &writer::ACCOUNT)
+            } else {
+                Ok(0)
+            }
+        })?;
+        self.claim.set(claim);
         self.ready.set(true);
         Ok(())
     }
@@ -575,7 +588,8 @@ impl Account {
         }
         self.ensure_schema()?;
         let sql = self.sql();
-        self.tx(move || remember_nonce(&sql, &input.nonce, now))?;
+        // The checks of a handoff are signed too, and they come while nobody holds the claim.
+        transaction(&self.state, move || remember_nonce(&sql, &input.nonce, now))?;
         Ok(json(200, &serde_json::json!({}))?)
     }
 
@@ -935,13 +949,19 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !computers::guarded(&sql, &id, &ledger, now)? {
-                    return Err(Fail::Http(409, "computers_require_recovery"));
-                }
-                if !access::guarded(&sql)? {
-                    return Err(Fail::Http(409, "unsafe_downgrade"));
-                }
-                billing::check_downgrade(&sql, handoff.as_ref())?;
+                let handoff = transaction(&self.state, move || {
+                    if !computers::guarded(&sql, &id, &ledger, now)? {
+                        return Err(Fail::Http(409, "computers_require_recovery"));
+                    }
+                    if !access::guarded(&sql)? {
+                        return Err(Fail::Http(409, "unsafe_downgrade"));
+                    }
+                    billing::check_downgrade(&sql, handoff.as_ref())?;
+                    if handoff.is_some() {
+                        writer::release(&sql, &writer::ACCOUNT)?;
+                    }
+                    Ok(handoff)
+                })?;
                 Ok(json(
                     200,
                     &serde_json::json!({ "guarded": true, "handoff": handoff }),

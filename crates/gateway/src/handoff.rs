@@ -1,8 +1,8 @@
 //! A handoff gives the stored objects to another build of this Worker. The operator first
 //! starts this build again with the variable `HANDOFF`. Every operation is then refused
 //! except the two checks, so no account or pool changes. Each passing check repeats the
-//! variable. An answer without it, or with another one, was given while something could
-//! still change, and permits nothing.
+//! variable and releases that object to the next Worker. An answer without it, or with another
+//! one, was given while something could still change, and permits nothing.
 
 use js_sys::Reflect;
 use serde::{Deserialize, Serialize};

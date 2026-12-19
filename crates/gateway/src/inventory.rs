@@ -21,6 +21,7 @@ use worker::{Env, Response, ScheduledTime, SqlStorage, State};
 
 use crate::account::{Fail, json, transaction, var_i64};
 use crate::exact::{self, int};
+use crate::writer::{self, change};
 use crate::{CallError, Gate, error, passthrough, raw_json};
 
 pub const POT: &str = "billing";
@@ -94,7 +95,8 @@ struct Checkouts {
 const PAUSE: &str = "CREATE TRIGGER IF NOT EXISTS seat_pause BEFORE INSERT ON seat_attempt
     BEGIN SELECT RAISE(ABORT, 'seat checkouts are paused'); END";
 
-fn tables(state: &State) -> Result<(), Fail> {
+/// Prepares the tables. The pool is claimed unless a handoff is under way, and then the claim is zero.
+pub fn prepare(state: &State, serves: bool) -> Result<i64, Fail> {
     let sql = state.storage().sql();
     transaction(state, move || {
         sql.exec(
@@ -130,12 +132,15 @@ fn tables(state: &State) -> Result<(), Fail> {
                 None,
             )?;
         }
-        Ok(())
+        if serves {
+            writer::claim(&sql, &writer::POOL)
+        } else {
+            Ok(0)
+        }
     })
 }
 
-pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
-    tables(state)?;
+pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Response, Fail> {
     let sql = state.storage().sql();
     let update = match op {
         "capacity/inventory" => Command::Set(from_wire(body.as_bytes())?),
@@ -144,7 +149,7 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
         _ => return Err(Fail::Http(404, "unknown_op")),
     };
     let now = worker::Date::now().as_millis() as i64;
-    transaction(state, move || {
+    change(state, claim, &writer::POOL, move || {
         let setting = matches!(update, Command::Set(_));
         let attempt = match update {
             Command::Set(limit) => {
@@ -203,14 +208,15 @@ fn checkouts(sql: &SqlStorage) -> Result<Checkouts, Fail> {
 }
 
 /// Whether a previous Worker may serve this pool. Only a resume can undo a passing answer,
-/// because a paused pool opens no attempt.
-pub fn check_downgrade(state: &State) -> Result<(), Fail> {
-    tables(state)?;
-    match checkouts(&state.storage().sql())? {
+/// because a paused pool opens no attempt. A handoff then releases the pool.
+pub fn check_downgrade(state: &State, handoff: bool) -> Result<(), Fail> {
+    let sql = state.storage().sql();
+    transaction(state, move || match checkouts(&sql)? {
         Checkouts { paused: 0, .. } => Err(Fail::Http(409, "seat_checkouts_not_paused")),
-        Checkouts { open: 0, .. } => Ok(()),
-        _ => Err(Fail::Http(409, "seat_checkouts_open")),
-    }
+        Checkouts { open: 1.., .. } => Err(Fail::Http(409, "seat_checkouts_open")),
+        _ if handoff => writer::release(&sql, &writer::POOL),
+        _ => Ok(()),
+    })
 }
 
 fn number(n: u64) -> Result<i64, Fail> {
@@ -324,7 +330,7 @@ pub async fn watch(state: &State, env: &Env) -> Result<(), Fail> {
 }
 
 /// The pool's alarm. It asks each account about attempts that nobody finished.
-pub async fn recover(state: &State, env: &Env) -> Result<(), Fail> {
+pub async fn recover(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
     #[derive(Deserialize)]
     struct Open {
         account: AccountId,
@@ -333,7 +339,6 @@ pub async fn recover(state: &State, env: &Env) -> Result<(), Fail> {
         #[serde(deserialize_with = "exact::de")]
         revision: i64,
     }
-    tables(state)?;
     let sql = state.storage().sql();
     let now = worker::Date::now().as_millis() as i64;
     let due = vec![int(now - check_ms(env))];
@@ -346,10 +351,14 @@ pub async fn recover(state: &State, env: &Env) -> Result<(), Fail> {
         )?
         .to_array()?;
     // Schedule the next check first. A stop in the middle then only repeats this one.
-    sql.exec(
-        "UPDATE seat_attempt SET at_ms = ?2 WHERE at_ms <= ?1",
-        [due, vec![int(now)]].concat(),
-    )?;
+    let stored = sql.clone();
+    change(state, claim, &writer::POOL, move || {
+        stored.exec(
+            "UPDATE seat_attempt SET at_ms = ?2 WHERE at_ms <= ?1",
+            [due, vec![int(now)]].concat(),
+        )?;
+        Ok(())
+    })?;
     watch(state, env).await?;
     for Open {
         account,
@@ -370,7 +379,9 @@ pub async fn recover(state: &State, env: &Env) -> Result<(), Fail> {
         // No answer, or one that contradicts the pool, releases nothing.
         if let Ok(stock) = closed {
             let sql = sql.clone();
-            let _ = transaction(state, move || settle(&sql, gate.account.as_str(), stock));
+            let _ = change(state, claim, &writer::POOL, move || {
+                settle(&sql, gate.account.as_str(), stock)
+            });
         }
     }
     watch(state, env).await

@@ -20,7 +20,7 @@ use gannet_core::receipt::{AccountId, RequestKey};
 use serde::{Deserialize, Serialize};
 use worker::{DurableObject, Env, Request, Response, SqlStorage, State, durable_object};
 
-use crate::account::{Fail, controlled_clock, json, remember_nonce, transaction};
+use crate::account::{Fail, HANDOFF_MS, controlled_clock, json, remember_nonce, transaction};
 use crate::exact::{self, int};
 use crate::handoff::Handoff;
 use crate::limits::WINDOW_MS;
@@ -495,6 +495,8 @@ pub struct Capacity {
     state: State,
     env: Env,
     ready: Cell<bool>,
+    /// The claim of the seat pool on its store, once its tables are ready.
+    claim: Cell<Option<i64>>,
 }
 
 impl DurableObject for Capacity {
@@ -503,6 +505,7 @@ impl DurableObject for Capacity {
             state,
             env,
             ready: Cell::new(false),
+            claim: Cell::new(None),
         }
     }
 
@@ -527,9 +530,17 @@ impl DurableObject for Capacity {
 
     async fn alarm(&self) -> worker::Result<Response> {
         if crate::synthetic(&self.env) {
-            crate::inventory::recover(&self.state, &self.env)
+            let failed = |e| worker::Error::RustError(format!("seat recovery failed: {e:?}"));
+            // The next Worker closes what is open, so the alarm has to stay set.
+            if !matches!(Handoff::read(&self.env), Ok(None)) {
+                let later = std::time::Duration::from_millis(HANDOFF_MS as u64);
+                self.state.storage().set_alarm(later).await?;
+                return Response::ok("ok");
+            }
+            let claim = self.claim().map_err(failed)?;
+            crate::inventory::recover(&self.state, claim, &self.env)
                 .await
-                .map_err(|e| worker::Error::RustError(format!("seat recovery failed: {e:?}")))?;
+                .map_err(failed)?;
         }
         Response::ok("ok")
     }
@@ -541,6 +552,17 @@ impl Capacity {
             op,
             "capacity/inventory" | "capacity/pause" | "inventory/apply"
         ) && self.sells(subject)
+    }
+
+    /// The claim of this object on the seat pool. It is made once.
+    fn claim(&self) -> Result<i64, Fail> {
+        if let Some(claim) = self.claim.get() {
+            return Ok(claim);
+        }
+        let serves = Handoff::read(&self.env)?.is_none();
+        let claim = crate::inventory::prepare(&self.state, serves)?;
+        self.claim.set(Some(claim));
+        Ok(claim)
     }
 
     /// Whether this is the seat pool.
@@ -570,7 +592,9 @@ impl Capacity {
         }
         let now = worker::Date::now().as_millis() as i64;
         match op {
-            op if self.seats(op, subject) => crate::inventory::handle(&self.state, op, body),
+            op if self.seats(op, subject) => {
+                crate::inventory::handle(&self.state, self.claim()?, op, body)
+            }
             "nonce" => {
                 #[derive(Deserialize)]
                 struct In {
@@ -601,7 +625,8 @@ impl Capacity {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
                 if self.sells(subject) {
-                    crate::inventory::check_downgrade(&self.state)?;
+                    self.claim()?;
+                    crate::inventory::check_downgrade(&self.state, handoff.is_some())?;
                 }
                 Ok(json(
                     200,
