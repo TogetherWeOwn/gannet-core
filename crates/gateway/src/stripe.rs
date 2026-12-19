@@ -527,6 +527,10 @@ fn has_failed(refund: &Value) -> bool {
     matches!(refund["status"].as_str(), Some("failed" | "canceled"))
 }
 
+/// The transaction that took a refund's money, and the one that brought it back.
+const OUT: &str = "balance_transaction";
+const BACK: &str = "failure_balance_transaction";
+
 /// One movement of the processor's balance that belongs to a refund. It carries no fee.
 async fn movement<'a>(
     api: &Api,
@@ -562,13 +566,19 @@ async fn refund_event(
     )?;
     let cents = refund_of(&refund, link)?;
     let key = link.key.clone();
-    // The notice may be older than the failure. Only the complete list can say what changed.
+    // The notice may be older than the failure, but a transaction that it names is final. Only
+    // the complete list can say what a failure changed.
+    require(
+        [OUT, BACK]
+            .iter()
+            .all(|f| snapshot[*f].is_null() || snapshot[*f] == refund[*f]),
+    )?;
     if has_failed(&refund) {
         return Ok(Event::Pending { key });
     }
     require(refund["status"] == "succeeded" && cents <= refunded)?;
     let debit = -i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
-    movement(api, &refund, "balance_transaction", "refund", debit).await?;
+    movement(api, &refund, OUT, "refund", debit).await?;
     Ok(Event::Refund {
         key,
         payment: link.intent.clone(),
@@ -577,29 +587,22 @@ async fn refund_event(
     })
 }
 
-/// Every refund of the charge. One that failed after it took money must show both balance
-/// transactions. A partial list proves nothing.
+/// Every refund of the charge. A partial list proves nothing. Neither does a row that differs
+/// from the refund's own record.
 async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, ChargeRefund>> {
     let list = api.get(&format!("charges/{}/refunds", link.charge)).await?;
     fields(&list, json!({"object":"list","has_more":false}))?;
     let mut refunds = BTreeMap::new();
-    for refund in list["data"].as_array().ok_or(Reject::Mismatch)? {
-        let refund_id = name(&refund["id"], "re_")?;
-        let cents = refund_of(refund, link)?;
-        let state = if has_failed(refund) {
-            let moved = ["balance_transaction", "failure_balance_transaction"]
-                .iter()
-                .any(|field| !refund[field].is_null());
-            let reversal = if moved {
-                let credit = i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
-                movement(api, refund, "balance_transaction", "refund", -credit).await?;
-                let kind = "refund_failure";
-                let back = movement(api, refund, "failure_balance_transaction", kind, credit);
-                Some(back.await?.to_owned())
-            } else {
-                None
-            };
-            RefundState::Failed { reversal }
+    for row in list["data"].as_array().ok_or(Reject::Mismatch)? {
+        let refund_id = name(&row["id"], "re_")?;
+        let cents = refund_of(row, link)?;
+        let refund = api.object("refunds", "refund", refund_id).await?;
+        let same = |field| row.get(field) == refund.get(field);
+        require(refund_of(&refund, link)? == cents && same("status") && same(OUT) && same(BACK))?;
+        let state = if has_failed(&refund) {
+            RefundState::Failed {
+                reversal: reversal(api, &refund, cents).await?,
+            }
         } else {
             require(matches!(
                 refund["status"].as_str(),
@@ -614,7 +617,22 @@ async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, Cha
     Ok(refunds)
 }
 
-/// The event to apply, and what the charge shows. The second does not depend on the first.
+/// The transaction that brought the money of a failed refund back. There is none only if the
+/// record says with explicit nulls that no money moved. An absent field says nothing.
+async fn reversal(api: &Api, refund: &Value, cents: u64) -> Check<Option<String>> {
+    if [OUT, BACK]
+        .iter()
+        .all(|f| refund.get(*f) == Some(&Value::Null))
+    {
+        return Ok(None);
+    }
+    let cents = i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
+    movement(api, refund, OUT, "refund", -cents).await?;
+    let back = movement(api, refund, BACK, "refund_failure", cents).await?;
+    Ok(Some(back.to_owned()))
+}
+
+/// The event to apply, and what the charge shows. A larger return counts without the event.
 type Observed = (Check<Event>, ChargeRead);
 
 async fn reconcile(
@@ -786,11 +804,15 @@ async fn reconcile(
     let returned = amount(refunded)?;
     let change = paid_event(api, link, kind, snapshot, &charge, refunded).await;
     // A refund that the account can record explains itself. Any other return that differs from
-    // what the account knows, and every refund that failed, needs the complete list.
-    let failed = kind.starts_with("refund.") && matches!(change, Ok(Event::Pending { .. }));
+    // what the account knows, and every refund that failed, needs the complete list. An event
+    // that contradicts the processor's records restores nothing.
     let known = [expected.since.total, expected.since.recorded];
-    let differs = known != [returned; 2] && !matches!(change, Ok(Event::Refund { .. }));
-    if !failed && !differs {
+    let unexplained = match &change {
+        Err(_) | Ok(Event::Refund { .. }) => false,
+        Ok(Event::Pending { .. }) if kind.starts_with("refund.") => true,
+        Ok(_) => known != [returned; 2],
+    };
+    if !unexplained {
         return Ok(Some((change, read(returned, None))));
     }
     Ok(Some(match refund_list(api, link).await {

@@ -64,8 +64,8 @@ pub struct ChargeRefund {
 pub enum RefundState {
     /// Succeeded or still under way.
     Standing,
-    /// Final. The reversal is the balance transaction that took the money back. There is
-    /// none if the money never left.
+    /// Final. The reversal is the balance transaction that brought the money back. There is
+    /// none only if the processor's records agree that the money never left.
     Failed { reversal: Option<String> },
 }
 
@@ -331,7 +331,11 @@ impl Billing {
             match &refund.state {
                 RefundState::Standing if prior.is_some() => return Err(Error::Stale),
                 RefundState::Standing => standing = standing.checked_add(refund.amount)?,
-                RefundState::Failed { .. } if prior.is_some() => {}
+                RefundState::Failed { reversal } if prior.is_some() => {
+                    if prior.is_some_and(|f| f.reversal != *reversal) {
+                        return Err(Error::Conflict);
+                    }
+                }
                 // A refund recorded here did move money, so its failure has to show the way back.
                 RefundState::Failed { reversal: None } if recorded.is_some() => {
                     return Err(Error::Conflict);
