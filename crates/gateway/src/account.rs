@@ -676,6 +676,17 @@ impl Account {
                 }
                 Ok(json(200, &reserved)?)
             }
+            op if op.starts_with("web/") => {
+                let op = op.to_owned();
+                let input: crate::web::Input = serde_json::from_str(body)?;
+                self.tx(move || crate::web::handle(&sql, &ledger, now, &id, &op, input))
+            }
+            "receipts" => {
+                let key = key()?;
+                let input: RequestRef = serde_json::from_str(body)?;
+                let (reader, _) = access::authenticate(&sql, &id, &key)?;
+                crate::web::receipts(&sql, &ledger, &id, &reader, &input.request)
+            }
             "status" => {
                 let key = key()?;
                 let input: RequestRef = serde_json::from_str(body)?;

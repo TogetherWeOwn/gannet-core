@@ -506,6 +506,14 @@ impl Ledger {
     }
 
     pub fn receipts(&self, request: &RequestKey) -> Result<Vec<Receipt>, LedgerError> {
+        self.receipts_with(request, parse)
+    }
+
+    pub(crate) fn receipts_with<T>(
+        &self,
+        request: &RequestKey,
+        decode: fn(&str) -> Result<T, LedgerError>,
+    ) -> Result<Vec<T>, LedgerError> {
         let rows: Vec<ReceiptRow> = self
             .sql
             .exec(
@@ -516,7 +524,7 @@ impl Ledger {
                 vec![request.as_str().into()],
             )?
             .to_array()?;
-        rows.iter().map(|r| parse(&r.receipt)).collect()
+        rows.iter().map(|r| decode(&r.receipt)).collect()
     }
 
     /// Raw receipt JSON exactly as stored, for byte comparisons.
