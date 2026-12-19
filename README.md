@@ -210,3 +210,33 @@ operations. Resume with the matching writer to reconcile intervening refunds.
 Never serve with a preview writer. A matching pair proves consistency only.
 Verify the backup, replay later durable events including membership changes,
 and verify a single active writer before resuming service.
+
+### Private developer journey
+
+The gateway exposes authenticated `GET /v1/receipts/{request}` with the unchanged
+rc.4 history and error formats. Dot keys use the query form above. An owner
+can read all requests. A member can read only their own, including denials
+that never reached a supplier.
+
+In isolated synthetic mode, bind Web privately to this Worker. Give the
+two Workers a distinct shared `WEB_KEY` of at least 32 random bytes. Keep
+`SYSTEM_KEY` with Core and the test controller. Equal keys disable both doors.
+Web signs POST requests under `/web/` with the exact path and body, as in
+`crates/gateway/src/system.rs`. The body identifies the session's user
+(`by`) and membership `generation` as a decimal string. Each operation
+checks the current grant inside the account transaction.
+
+- `dashboard` returns the account balance, active models key IDs and the
+  last 20 visible requests with event identities. Supply `request` to look
+  up an older manifest.
+- `receipts` requires `request` and returns the same rc.4 array.
+- `keys/issue` creates a models key. `keys/rotate` and `keys/revoke` take
+  the public `key` ID of the caller's own models key. Only issue and rotate
+  return a bearer token. A lost response requires checking the key list.
+
+After building the Worker and installing the locked gateway dependencies,
+run `node test/run.mjs --only t5_web --routes direct,proxy --no-lossy --out "$(mktemp -d)/state"`
+from `crates/gateway` for the focused synthetic check. Keep its temporary
+data private. The path must be fresh as the runner clears it. No schema or
+checkpoint changes are needed. Keep deployments, real suppliers and final
+liability for indeterminate usage on hold.

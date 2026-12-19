@@ -1,12 +1,11 @@
-//! Signed system calls: the billing system, the web server and the operator reach
-//! account controls, credits and reconciliation only with an HMAC-SHA256 over the
-//! whole request under `SYSTEM_KEY`. Each nonce is accepted once by the account object.
+//! Signed calls use HMAC-SHA256 over the whole request under the key for that
+//! surface. Each nonce is accepted once by the account object.
 
 use sha2::{Digest, Sha256};
 
 /// How far a signature's time may sit from the Worker's clock.
 pub const WINDOW_MS: i64 = 300_000;
-/// The shortest `SYSTEM_KEY` the Worker accepts. Shorter or absent disables `/system`.
+/// An absent or shorter key disables its signed routes.
 pub const MIN_KEY_BYTES: usize = 32;
 
 /// What is signed. The body enters as its SHA-256, so any byte change breaks the signature.
