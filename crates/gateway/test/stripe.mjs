@@ -1105,9 +1105,16 @@ async function handoff(makeOwner) {
     // Without a fence the only target is the Worker from before billing, and it cannot read these accounts.
     assert.equal(permits(await ask(managed), await rt.stored(), next(1)), false);
     await start(next(1));
+    const everyone = [...names, 'billing'].sort();
+    assert.deepEqual(await rt.closed(), everyone);
+    await rt.system('billing', 'capacity/guard');
+    for (const name of names.slice(1)) await rt.system(name, 'downgrade/check');
+    assert.deepEqual(await rt.closed(), [paid.account]);
     const before = await rt.stored(), first = await ask();
     assert.deepEqual(before.filter(o => o.kind === 'account').map(o => o.name).sort(), [...names].sort());
     assert.equal(permits(first, before, next(1)), true);
+    // Each passing check gave its store to the target. One that nobody asked stays closed to it.
+    assert.deepEqual(await rt.closed(), []);
     assert.equal(before.find(o => o.name === open_refund.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'schema').v, '2+billing-v8');
     // Nobody can change anything now, the operator included.
     const hold = { request: 'hold-during-handoff', item: { kind: 'machine', size: 'default' }, max: usd(100) };
@@ -1129,7 +1136,7 @@ async function handoff(makeOwner) {
     await start(next(2));
     assert.deepEqual([permits(first, before, next(2)), permits([...first.slice(1), ...await ask()], before, next(2)), permits(await ask(), before, next(2))], [false, false, true]);
     // A build that cannot keep the billing records is refused, whoever asks for it.
-    const others = ['01eedd5d383cca43dbb04fd3a28e44da8adfaf90', '6952d3f', 'f11e3d255d698737e401afddeddb2d5980c56e84', '09d5567c14d279f3449800193164e9f8cd207a27', '7845796e002bea743fb701486e31128e0405e20f', '89c3effdd049e17168d2d1435b9b160aed841acf', '81db92ddddb8112911668cecebd5adcaaca26dd9', 'd1dbcd0c1961dff9177ffa57585d330fecee7728', '3e7348045fc6114c20f0536721b35cd07c6cd8a9', '038c280131e9a383e5698ce6041f35b47491e735', target.slice(0, 12)];
+    const others = ['3dea3bd75c5a74b4381ac9e6400a659fa9ef9c92', '01eedd5d383cca43dbb04fd3a28e44da8adfaf90', '6952d3f', 'f11e3d255d698737e401afddeddb2d5980c56e84', '09d5567c14d279f3449800193164e9f8cd207a27', '7845796e002bea743fb701486e31128e0405e20f', '89c3effdd049e17168d2d1435b9b160aed841acf', '81db92ddddb8112911668cecebd5adcaaca26dd9', 'd1dbcd0c1961dff9177ffa57585d330fecee7728', '3e7348045fc6114c20f0536721b35cd07c6cd8a9', '038c280131e9a383e5698ce6041f35b47491e735', target.slice(0, 12)];
     for (const other of others) {
       const wrong = { id: 'synthetic-handoff-3', target: other };
       await start(wrong);
@@ -1146,6 +1153,7 @@ async function handoff(makeOwner) {
     // The handoff is called off. Everything that was refused works, once.
     await start();
     assert.equal(permits(await ask(managed), before, next(1)), false);
+    assert.deepEqual(await rt.closed(), everyone);
     await pay(rt, pending);
     await rt.send(paid.sale.event);
     await paid.compare('paid', true);
@@ -1159,6 +1167,62 @@ async function handoff(makeOwner) {
     assert.equal(await seats(), 3);
     console.log('M7 handoff to ' + target.slice(0, 7) + ' accounts=4 managed=3 pools=2 open refunds=1 passed behind the fence. Writes, missing, stale and refused checks, unreadable values and ' + others.length + ' other targets stopped it');
   } finally { await rt.close(); }
+}
+
+// A replaced Worker still runs, and calls that began before the switch reach its objects. Only the
+// Worker that claimed a store last may change it.
+async function replaced(makeOwner) {
+  const row = tag => ({ ...(tag === 'pack' ? wallet : plans[0]), tag: 'late_' + tag }), tags = ['plan', 'pack', 'idle'];
+  const accounts = tags.map(row).map(accountFor), tiers = plans.map(p => p.tier);
+  const old = runtime(tiers, accounts), next = runtime(tiers, accounts, { beside: old });
+  try {
+    await old.start();
+    await old.system('billing', 'capacity/inventory', { seats: 2 });
+    const [plan, pack] = await Promise.all(['plan', 'pack'].map(tag => begin(old, row(tag), makeOwner)));
+    await plan.register(); await pack.register();
+    for (const c of [plan, pack]) c.sale.balance.status = 'available';
+    const idle = await open(old, row('idle'), makeOwner);
+    await old.send(plan.sale.event);
+    const hold = request => [plan.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }];
+    await old.user(...hold('before'));
+    const purchase = { kind: 'subscribe', tier: plans[0].tier, seats: 1 };
+    const order = async (rt, { account }) => {
+      const call = rt.owner(account, makeOwner), { quote, revision } = await call({ op: 'quote', purchase });
+      const action = { op: 'checkout', key: randomUUID(), purchase, ...confirmed(quote) };
+      return (by = call) => by(action, revision);
+    };
+    const late = await order(old, idle), reload = { op: 'configure', key: randomUUID(), amount: usd(wallet.cents), cap: usd(wallet.cents) }, { revision } = await plan.call({ op: 'view' });
+
+    // The new one answers for each store once. Both processes live, and the late calls arrive.
+    await next.start();
+    for (const account of accounts) await next.system(account, 'ledger/state');
+    await next.system('billing', 'capacity/inventory', { seats: 2 });
+    const books = async rt => JSON.stringify([await Promise.all(accounts.map(async a => [await rt.system(a, 'ledger/state'), (await rt.owner(a, makeOwner)({ op: 'view' })).invoices])), (await rt.system('billing', 'capacity/inventory', { seats: 2 })).reserved]);
+    const before = await books(next);
+    for (let n = 0; n < 2; n++) {
+      await old.send(pack.sale.event, 503);
+      await assert.rejects(late(), /503/);
+      await assert.rejects(plan.call(reload, revision), /503/);
+      assert.equal((await old.user(...hold('late'), 503)).error, 'stale_writer');
+      for (const [op, body] of [['capacity/inventory', { seats: 9 }], ['capacity/pause', { paused: true }]]) assert.equal((await old.system('billing', op, body, 503)).error, 'stale_writer');
+      assert.equal((await old.system(plan.account, 'billing/stripe-link', pack.sale.link, 503)).error, 'stale_writer');
+      assert.equal(await books(next), before);
+    }
+    // The callers come back to the writer, and each call counts once.
+    for (let n = 0; n < 2; n++) {
+      await next.send(pack.sale.event);
+      await late(next.owner(idle.account, makeOwner));
+      await next.user(...hold('late'));
+      await next.owner(plan.account, makeOwner)(reload, revision);
+    }
+    const ends = await Promise.all([plan, pack].map(async c => (await next.system(c.account, 'ledger/state')).entries.length));
+    assert.deepEqual([ends, (await next.system('billing', 'capacity/inventory', { seats: 2 })).reserved], [[3, 1], 2]);
+    // The old Worker starts again. It is then the last to claim, and the other one stops.
+    await old.hand();
+    await old.user(...hold('again'));
+    assert.equal((await next.user(...hold('other'), 503)).error, 'stale_writer');
+    console.log('M7 replaced Worker late notice, checkout, settings, spend, link, seat limit and pause=503 with unchanged books. The writer took each once');
+  } finally { try { await next.close(); } finally { await old.close(); } }
 }
 
 export async function runPaired(makeOwner) {
@@ -1214,6 +1278,7 @@ export async function runPaired(makeOwner) {
     await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }
+  await replaced(makeOwner);
   await abandoned(makeOwner);
   await handoff(makeOwner);
 }

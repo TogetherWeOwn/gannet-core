@@ -43,24 +43,26 @@ const relay = target => class extends DurableObject {
 export const Account = relay('ACCOUNT'), Capacity = relay('CAPACITY');
 export default {};`;
 
-export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
-  const root = mkdtempSync(join(tmpdir(), 'gannet-m7-'));
+// `beside` is another runtime. This one is then a second live process on the same store, as a
+// Worker that was replaced and still runs. Only the files and the processor are shared.
+export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) {
+  const root = beside?.shared.root ?? mkdtempSync(join(tmpdir(), 'gannet-m7-'));
   const storage = join(root, 'storage');
   const backup = join(root, 'checkpoint');
-  const systemKey = random(), ownerKey = random(), signing = 'whsec_' + random(), previous = 'whsec_' + random();
+  const shared = beside?.shared ?? { root, systemKey: random(), ownerKey: random(), signing: 'whsec_' + random(), previous: 'whsec_' + random(), keys: new Map() };
+  const { systemKey, ownerKey, signing, previous, keys } = shared;
   const config = {
     sandbox: 'acct_gannet_fixture', destination: 'we_test',
     customers: Object.fromEntries(accounts.map(account => ['cus_' + account, account])),
     prices: Object.fromEntries(plans.map(tier => [tier, 'price_' + tier])),
   };
-  const records = new Map([
+  const records = beside?.records ?? new Map([
     ['account', { object: 'account', id: config.sandbox }],
     ['webhook_endpoints/we_test', {
       object: 'webhook_endpoint', id: 'we_test', api_version: '2025-02-24.acacia', status: 'enabled',
       livemode: false, url: base + path, enabled_events: events,
     }],
   ]);
-  const keys = new Map();
   let reads = 0, egress = 0, mf, core, handoff;
   async function lookup(request) {
     reads++;
@@ -136,9 +138,14 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
           if (mode === 'damage' && has('access_account') && db.prepare('SELECT account FROM access_account').get()?.account === target) {
             found += db.prepare("DELETE FROM gateway_meta WHERE k='stripe_links'").run().changes;
           }
-          // What a previous Worker stores for a seat checkout. A paused pool refuses it.
+          // What a previous Worker stores for a seat checkout. A paused pool refuses it, also
+          // while that Worker may write.
           if (mode === 'insert' && has('seat_attempt')) {
-            assert.throws(() => db.exec("INSERT INTO seat_attempt (account, revision, units) VALUES ('old', 1, 1)"), /paused/);
+            const attempt = () => db.exec("INSERT INTO seat_attempt (account, revision, units) VALUES ('old', 1, 1)");
+            assert.throws(attempt, /stale writer|paused/);
+            db.exec('UPDATE writer SET open = 1');
+            assert.throws(attempt, /paused/);
+            db.exec('UPDATE writer SET open = 0');
             found++;
           }
         } finally { db.close(); }
@@ -153,7 +160,34 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
     handoff = value;
     await start();
   }
-  // Every stored object with its rows. Only the nonces of signed calls are left out.
+  // The stored objects that refuse what an earlier Worker would write. It knows nothing of the claim.
+  async function closed() {
+    await stop();
+    const names = [];
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(storage, file));
+      try {
+        const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
+        const name = has('access_account') ? db.prepare('SELECT account FROM access_account').get()?.account : has('seat_limit') && 'billing';
+        if (!name) continue;
+        // The first billing record counts for every account. Other entries count once there is one.
+        const managed = name !== 'billing' && db.prepare("SELECT 1 FROM gateway_meta WHERE k = 'billing'").get();
+        const late = name === 'billing' ? ['INSERT INTO seat_limit DEFAULT VALUES', 'INSERT INTO seat_claim DEFAULT VALUES']
+          : ["INSERT INTO gateway_meta VALUES ('billing', '{}')", ...(managed ? ['INSERT INTO entry DEFAULT VALUES'] : [])];
+        const refused = late.map(write => {
+          db.exec('BEGIN');
+          try { db.exec(write); } catch (e) { return /stale writer/.test(e.message); } finally { db.exec('ROLLBACK'); }
+          return false;
+        });
+        assert.equal(new Set(refused).size, 1, name);
+        if (refused[0]) names.push(name);
+      } finally { db.close(); }
+    }
+    await start();
+    return names.sort();
+  }
+  // Every stored object with its rows. Only the nonces of signed calls and the claim of the
+  // writer are left out.
   async function stored() {
     await stop();
     const objects = [];
@@ -165,7 +199,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
         if (!kind) continue;
         // Only the seat pool sells seats. The other pot here is the one for bursts.
         const name = kind === 'account' ? db.prepare('SELECT account FROM access_account').get().account : tables.includes('seat_limit') ? 'billing' : 'burst';
-        const rows = tables.filter(t => !/^(_cf_|system_nonce)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
+        const rows = tables.filter(t => !/^(_cf_|system_nonce|writer$)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
         objects.push({ kind, name, rows });
       } finally { db.close(); }
     }
@@ -173,8 +207,9 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
     return objects;
   }
   async function close() {
-    try { await stop(); } finally { rmSync(root, { recursive: true, force: true }); }
+    try { await stop(); } finally { if (!beside) rmSync(root, { recursive: true, force: true }); }
     assert.equal(egress, 0);
+    if (beside) return;
     console.log('M7 private cleanup removed temporary SQLite and checkpoints, external calls=0');
   }
   async function system(account, op, data = {}, status = 200) {
@@ -239,5 +274,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { start, reopen, hand, stored, close, system, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, closed, stored, close, system, user, owner, publish, send, records };
 }
