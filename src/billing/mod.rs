@@ -18,7 +18,7 @@ use crate::receipt::{AccountId, Balance};
 
 pub use notifications::{Event, Notification, Report};
 pub use pricing::{Purchase, Quote};
-pub use processor::{ChargeRead, Movement, RefundSeen, Returns, StripeLink};
+pub use processor::{ChargeRead, Names, Proof, RefundSeen, Returns, StripeLink};
 
 const CENT: u64 = 10_000_000_000;
 pub const TERM_MS: i64 = 30 * 86_400_000;
@@ -196,7 +196,8 @@ struct Order {
     #[serde(default, skip_serializing_if = "none_returned")]
     processor_returned: Amount,
     /// What verified notices said about each refund, also when they were refused. It is kept
-    /// until the refund is recorded as failed, because a later notice can say less.
+    /// until the refund is recorded as failed, because a later notice can say less. It comes back
+    /// if a notice contradicts that record.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     refunds_seen: BTreeMap<String, RefundSeen>,
     /// The payment of this wallet order arrived after its refund, so its credit was never
@@ -214,8 +215,14 @@ fn none_returned(amount: &Amount) -> bool {
 struct Failure {
     key: String,
     amount: Amount,
+    /// The balance transaction that took the money out. An earlier build did not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    out: Option<String>,
     /// The balance transaction that took the money back. None if no money had moved.
     reversal: Option<String>,
+    /// The word on how it ended, as in `RefundSeen`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canceled: Option<bool>,
     /// The billing revision that recorded it, which names the delivery.
     revision: u64,
 }

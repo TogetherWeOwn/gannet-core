@@ -1063,10 +1063,10 @@ async function abandoned(makeOwner) {
 }
 
 // A rollback with managed accounts. The Worker starts again with HANDOFF, and nothing changes from
-// then on, so its checks still hold when the target starts. The target reads every billing record,
-// also what was said about a refund that is still open.
+// then on, so its checks still hold when the target starts. No earlier Worker asks for enough proof
+// about a failed refund, so for now the managed accounts refuse each target.
 async function handoff(makeOwner) {
-  const target = 'd1dbcd0c1961dff9177ffa57585d330fecee7728';
+  const target = 'd1dbcd0c1961dff9177ffa57585d330fecee7728', kept = false;
   const row = tag => ({ ...plans[0], tag: 'hand_' + tag }), teams = ['paid', 'pending', 'plain', 'new'];
   const refunded = { ...wallet, tag: 'hand_refunded' };
   const rt = runtime(plans.map(p => p.tier), [...teams.map(row), refunded].map(accountFor));
@@ -1100,15 +1100,15 @@ async function handoff(makeOwner) {
       }
       return asked;
     };
-    const managed = { [paid.account]: 409, [pending.account]: 409, [open_refund.account]: 409 };
+    const managed = { [paid.account]: 409, [pending.account]: 409, [open_refund.account]: 409 }, fenced = kept ? {} : managed;
 
     // Without a fence the only target is the Worker from before billing, and it cannot read these accounts.
     assert.equal(permits(await ask(managed), await rt.stored(), next(1)), false);
     await start(next(1));
-    const before = await rt.stored(), first = await ask();
+    const before = await rt.stored(), first = await ask(fenced);
     assert.deepEqual(before.filter(o => o.kind === 'account').map(o => o.name).sort(), [...names].sort());
-    assert.equal(permits(first, before, next(1)), true);
-    assert.equal(before.find(o => o.name === open_refund.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'schema').v, '2+billing-v4');
+    assert.equal(permits(first, before, next(1)), kept);
+    assert.equal(before.find(o => o.name === open_refund.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'schema').v, '2+billing-v6');
     // Nobody can change anything now, the operator included.
     const hold = { request: 'hold-during-handoff', item: { kind: 'machine', size: 'default' }, max: usd(100) };
     for (const [account, op, body] of [
@@ -1121,15 +1121,15 @@ async function handoff(makeOwner) {
     await rt.send(paid.sale.event, 503);
     await rt.send(pending.sale.event, 503);
     assert.deepEqual(await rt.stored(), before);
-    assert.equal(permits([...first, ...await ask()], before, next(1)), true);
+    assert.equal(permits([...first, ...await ask(fenced)], before, next(1)), kept);
     // An answer that is missing, refused or from another start permits nothing.
     for (const { kind, name } of first) assert.equal(permits(first.filter(a => a.name !== name || a.kind !== kind), before, next(1)), false, name);
     assert.equal(permits(first, [...before, { kind: 'account', name: accountFor(row('new')) }], next(1)), false);
     assert.equal(permits([...first, { ...first[0], status: 503, body: null }], before, next(1)), false);
     await start(next(2));
-    assert.deepEqual([permits(first, before, next(2)), permits([...first.slice(1), ...await ask()], before, next(2)), permits(await ask(), before, next(2))], [false, false, true]);
+    assert.deepEqual([permits(first, before, next(2)), permits([...first.slice(1), ...await ask(fenced)], before, next(2)), permits(await ask(fenced), before, next(2))], [false, false, kept]);
     // A build that cannot keep the billing records is refused, whoever asks for it.
-    const others = ['01eedd5d383cca43dbb04fd3a28e44da8adfaf90', '6952d3f', 'f11e3d255d698737e401afddeddb2d5980c56e84', '09d5567c14d279f3449800193164e9f8cd207a27', '7845796e002bea743fb701486e31128e0405e20f', '89c3effdd049e17168d2d1435b9b160aed841acf', target.slice(0, 12)];
+    const others = ['01eedd5d383cca43dbb04fd3a28e44da8adfaf90', '6952d3f', 'f11e3d255d698737e401afddeddb2d5980c56e84', '09d5567c14d279f3449800193164e9f8cd207a27', '7845796e002bea743fb701486e31128e0405e20f', '89c3effdd049e17168d2d1435b9b160aed841acf', '81db92ddddb8112911668cecebd5adcaaca26dd9', target.slice(0, 12)];
     for (const other of others) {
       const wrong = { id: 'synthetic-handoff-3', target: other };
       await start(wrong);
@@ -1157,7 +1157,7 @@ async function handoff(makeOwner) {
     await rt.system('billing', 'capacity/pause', { paused: false });
     await begin(rt, row('new'), makeOwner);
     assert.equal(await seats(), 3);
-    console.log('M7 handoff to ' + target.slice(0, 7) + ' accounts=4 managed=3 pools=2 open refunds=1 passed behind the fence. Writes, missing, stale and refused checks, unreadable values and ' + others.length + ' other targets stopped it');
+    console.log('M7 handoff to ' + target.slice(0, 7) + ' accounts=4 managed=3 pools=2 open refunds=1 permitted=' + kept + '. Writes, missing, stale and refused checks, unreadable values and ' + others.length + ' other targets stopped it');
   } finally { await rt.close(); }
 }
 

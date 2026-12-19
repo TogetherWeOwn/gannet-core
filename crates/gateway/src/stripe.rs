@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use futures_util::StreamExt;
 use gannet_core::api::from_wire;
 use gannet_core::billing::{
-    ChargeRead, Error, Event, Movement, Notification, RefundSeen, Returns, StripeLink,
+    ChargeRead, Error, Event, Names, Notification, Proof, RefundSeen, Returns, StripeLink,
 };
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::Amount;
@@ -168,10 +168,10 @@ struct Api {
     refunds: RefCell<BTreeMap<String, Value>>,
     /// Every answer about a refund, in the order of the reads.
     answers: RefCell<Vec<Value>>,
-    /// What the account kept from earlier notices about the refunds of this purchase.
+    /// What the account knows about the refunds of this purchase.
     known: BTreeMap<String, RefundSeen>,
-    /// The transactions that were read and proven, by refund.
-    proven: RefCell<BTreeMap<String, Vec<Movement>>>,
+    /// What the transactions' own records proved, by refund.
+    proven: RefCell<BTreeMap<String, Proof>>,
 }
 
 impl Api {
@@ -244,7 +244,10 @@ impl Api {
     fn seen(&self, link: &StripeLink) -> BTreeMap<String, RefundSeen> {
         let mut refunds = BTreeMap::new();
         for refund in self.told.iter().chain(self.answers.borrow().iter()) {
-            let named = |field| name(&refund[field], "txn_").ok().map(str::to_owned);
+            let named = |field| -> Names {
+                let name = name(&refund[field], "txn_").ok();
+                name.map(str::to_owned).into_iter().collect()
+            };
             let (Ok(id), Ok(amount)) = (
                 name(&refund["id"], "re_"),
                 refund_of(refund, link).and_then(amount),
@@ -254,15 +257,63 @@ impl Api {
             let said = RefundSeen {
                 amount,
                 failed: has_failed(refund),
+                canceled: match refund["status"].as_str() {
+                    Some("canceled") => Some(true),
+                    Some("failed" | "succeeded") => Some(false),
+                    _ => None,
+                },
                 out: named(OUT),
                 back: named(BACK),
             };
             refunds
                 .entry(id.to_owned())
                 .or_insert_with(|| said.clone())
-                .add(&said, &[]);
+                .add(&said, &Proof::default());
         }
         refunds
+    }
+
+    /// Looks for the owner of every name that was not proven for its refund. Only a name with
+    /// another owner is taken out. False means that a record could not be read now.
+    async fn attribute(&self, refunds: &mut BTreeMap<String, RefundSeen>) -> bool {
+        let mut read = true;
+        for (id, seen) in refunds {
+            let mut proof = self.proven.borrow_mut().remove(id).unwrap_or_default();
+            let known = self.known.get(id);
+            for (field, named, known, own, foreign) in [
+                (
+                    OUT,
+                    &mut seen.out,
+                    known.map(|k| &k.out),
+                    &proof.out,
+                    &mut proof.not_out,
+                ),
+                (
+                    BACK,
+                    &mut seen.back,
+                    known.map(|k| &k.back),
+                    &proof.back,
+                    &mut proof.not_back,
+                ),
+            ] {
+                let all: Names = named
+                    .iter()
+                    .chain(known.into_iter().flatten())
+                    .cloned()
+                    .collect();
+                for transaction in all.difference(own) {
+                    match belongs_elsewhere(self, id, field, transaction).await {
+                        Ok(()) => {
+                            named.remove(transaction);
+                            foreign.insert(transaction.clone());
+                        }
+                        Err(reject) => read &= !matches!(reject, Reject::Unavailable),
+                    }
+                }
+            }
+            self.proven.borrow_mut().insert(id.clone(), proof);
+        }
+        read
     }
 }
 
@@ -410,8 +461,9 @@ async fn settle(
         Option<(TierId, u64)>,
         Returns,
         BTreeMap<String, RefundSeen>,
+        bool,
     );
-    let (link, paid_seats, unpaid, since, known): Purchase =
+    let (link, paid_seats, unpaid, since, known, reread): Purchase =
         gate.call("stripe/link", &key).await.map_err(|e| {
             if e.status >= 500 {
                 Reject::Unavailable
@@ -431,15 +483,17 @@ async fn settle(
             None => None,
         },
         since,
+        reread,
     };
     let observed = reconcile(api, &link, kind, snapshot, expected).await;
-    let refunds = api.seen(&link);
     let (change, returned, complete) = match observed {
         Ok(Some(observed)) => observed,
         Ok(None) => return Ok(true),
         // The charge was not read, so nothing is known to have changed on it.
         Err(reject) => (Err(reject), since.total, false),
     };
+    let mut refunds = api.seen(&link);
+    let attributed = api.attribute(&mut refunds).await;
     // The account must learn of a return, and of everything that was said about a refund, even
     // when the event cannot be used.
     let (event, rejected) = match change {
@@ -478,7 +532,11 @@ async fn settle(
     if let Some(reject) = rejected {
         return Err(reject);
     }
-    require(response.status_code() == 200).map(|()| true)
+    match response.status_code() {
+        200 => Ok(true),
+        _ if !attributed => Err(Reject::Unavailable),
+        _ => Err(Reject::Mismatch),
+    }
 }
 
 fn metadata(record: &Value, link: &StripeLink) -> Check<()> {
@@ -505,6 +563,8 @@ struct Expected<'a> {
     paid: Option<u64>,
     unpaid: Option<(&'a str, u64)>,
     since: Returns,
+    /// The refunds have to be read again, whatever the charge shows.
+    reread: bool,
 }
 
 fn price(item: &Value, price: Option<&str>) -> Check<()> {
@@ -646,10 +706,7 @@ fn has_failed(refund: &Value) -> bool {
 const OUT: &str = "balance_transaction";
 const BACK: &str = "failure_balance_transaction";
 
-/// One movement of the processor's balance that belongs to a refund. It carries no fee. An
-/// earlier notice may have named another one. That name stands until its own complete record says
-/// that it is of another kind or belongs to something else. No record, or one that cannot be
-/// read, says nothing.
+/// One movement of the processor's balance that belongs to a refund. It carries no fee.
 async fn movement(api: &Api, refund: &Value, field: &str, kind: &str, cents: i64) -> Check<()> {
     let transaction = name(&refund[field], "txn_")?;
     let record = api
@@ -660,52 +717,36 @@ async fn movement(api: &Api, refund: &Value, field: &str, kind: &str, cents: i64
         json!({"type":kind,"currency":"usd","source":refund["id"],
         "amount":cents,"fee":0,"net":cents}),
     )?;
-    let refund_id = name(&refund["id"], "re_")?;
-    let earlier = api.known.get(refund_id).and_then(|seen| match field {
-        OUT => seen.out.as_ref(),
-        _ => seen.back.as_ref(),
-    });
-    let instead_of = earlier.filter(|id| *id != transaction);
-    if let Some(earlier) = instead_of {
-        let record = api
-            .object("balance_transactions", "balance_transaction", earlier)
-            .await?;
-        let (other_kind, source) = (name(&record["type"], "")?, name(&record["source"], "")?);
-        require(other_kind != kind || source != refund_id)?;
-    }
     let mut proven = api.proven.borrow_mut();
-    proven
-        .entry(refund_id.to_owned())
-        .or_default()
-        .push(Movement {
-            transaction: transaction.to_owned(),
-            instead_of: instead_of.cloned(),
-        });
+    let proof = proven
+        .entry(name(&refund["id"], "re_")?.to_owned())
+        .or_default();
+    let names = match field {
+        OUT => &mut proof.out,
+        _ => &mut proof.back,
+    };
+    names.insert(transaction.to_owned());
     Ok(())
 }
 
-/// No money moved for this refund. Its records can say so before they know of a movement, so the
-/// processor's balance has to say it as well. Every movement that it shows instead is kept.
-async fn unmoved(api: &Api, refund: &Value) -> Check<()> {
-    let refund_id = name(&refund["id"], "re_")?;
-    let list = api
-        .get(&format!("balance_transactions?source={refund_id}"))
+/// Passes only if a transaction that was named for this refund belongs to something else. Its own
+/// record has to name an owner that can have such a transaction, and the record of that owner has
+/// to name the transaction. An unfamiliar source or type proves no other owner. No record, or one
+/// that cannot be read, says nothing.
+async fn belongs_elsewhere(api: &Api, refund: &str, field: &str, transaction: &str) -> Check<()> {
+    let record = api
+        .object("balance_transactions", "balance_transaction", transaction)
         .await?;
-    for row in list["data"].as_array().ok_or(Reject::Mismatch)? {
-        fields(
-            row,
-            json!({"object":"balance_transaction","source":refund_id}),
-        )?;
-        let field = match row["type"].as_str() {
-            Some("refund") => OUT,
-            Some("refund_failure") => BACK,
-            _ => continue,
-        };
-        let mut moved = refund.clone();
-        moved[field] = row["id"].clone();
-        api.answers.borrow_mut().push(moved);
-    }
-    fields(&list, json!({"object":"list","has_more":false,"data":[]}))
+    let (path, kind, prefix, named) = match record["type"].as_str() {
+        Some("charge") => ("charges", "charge", "ch_", OUT),
+        Some("refund") => ("refunds", "refund", "re_", OUT),
+        Some("refund_failure") => ("refunds", "refund", "re_", BACK),
+        _ => return Err(Reject::Mismatch),
+    };
+    let owner = name(&record["source"], prefix)?;
+    require((owner, named) != (refund, field))?;
+    let owner = api.object(path, kind, owner).await?;
+    fields(&owner, json!({named:transaction}))
 }
 
 async fn refund_event(
@@ -768,14 +809,41 @@ async fn refund_list(api: &Api, link: &StripeLink) -> Check<()> {
     require(known.all(|id| listed.contains(id)))
 }
 
-/// The transaction that brought the money of a failed refund back. There is none only if the
-/// record says so with explicit nulls and no money moved. An absent field says nothing.
+/// Proves how a failed refund got its money back. The processor's balance can show a movement that
+/// the records do not name, so it is always asked, and every movement that it shows is kept.
 async fn reversal(api: &Api, refund: &Value, cents: u64) -> Check<()> {
+    let refund_id = name(&refund["id"], "re_")?;
+    let list = api
+        .get(&format!("balance_transactions?source={refund_id}"))
+        .await?;
+    let mut familiar = true;
+    for row in list["data"].as_array().ok_or(Reject::Mismatch)? {
+        fields(
+            row,
+            json!({"object":"balance_transaction","source":refund_id}),
+        )?;
+        let field = match (row["type"].as_str(), name(&row["id"], "txn_")) {
+            (Some("refund"), Ok(_)) => OUT,
+            (Some("refund_failure"), Ok(_)) => BACK,
+            _ => {
+                familiar = false;
+                continue;
+            }
+        };
+        let mut moved = refund.clone();
+        moved[field] = row["id"].clone();
+        api.answers.borrow_mut().push(moved);
+    }
+    fields(&list, json!({"object":"list","has_more":false}))?;
+    require(familiar)?;
+    // There was no movement only if the processor calls the refund canceled, its record says so
+    // with explicit nulls, and the balance shows none. An absent field says nothing. "failed"
+    // with nulls reads the same while the money is out and nothing shows that yet.
     if [OUT, BACK]
         .iter()
         .all(|f| refund.get(*f) == Some(&Value::Null))
     {
-        return unmoved(api, refund).await;
+        return require(refund["status"] == "canceled" && list["data"] == json!([]));
     }
     let cents = i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
     movement(api, refund, OUT, "refund", -cents).await?;
@@ -951,14 +1019,15 @@ async fn reconcile(
     let change = paid_event(api, link, kind, snapshot, &charge, refunded).await;
     // A refund that the account can record explains itself. Any other return that differs from
     // what the account knows, and every refund that failed, needs the complete list. An earlier
-    // failure counts until its movement is recorded. An event that contradicts the processor's
-    // records restores nothing.
+    // one counts until it is settled. An event that contradicts the processor's records restores
+    // nothing.
     let known = [expected.since.total, expected.since.recorded];
-    let failed = |refunds: &BTreeMap<String, RefundSeen>| refunds.values().any(|r| r.failed);
     let unexplained = match &change {
         Err(_) | Ok(Event::Refund { .. }) => false,
         Ok(Event::Pending { .. }) if kind.starts_with("refund.") => true,
-        Ok(_) => known != [returned; 2] || failed(&api.known) || failed(&api.seen(link)),
+        Ok(_) => {
+            known != [returned; 2] || expected.reread || api.seen(link).values().any(|r| r.failed)
+        }
     };
     if !unexplained {
         return Ok(Some((change, returned, false)));

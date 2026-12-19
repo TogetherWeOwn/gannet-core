@@ -16,12 +16,16 @@ use crate::handoff::Handoff;
 use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
-const LINKED: &str = "2+billing-v2";
+/// A processor purchase is registered. An earlier Worker would take less for proof about a refund,
+/// so it must not serve this account.
+const LINKED: &str = "2+billing-v5";
 /// Something that was said about a refund still has to be explained, and spending waits for it.
-/// An earlier Worker would take less for proof.
-const OPEN_REFUNDS: &str = "2+billing-v4";
-/// The same in the rows of an earlier build, whose stored cutoff may still allow spending.
-const EARLIER_OPEN_REFUNDS: &str = "2+billing-v3";
+const OPEN_REFUNDS: &str = "2+billing-v6";
+/// The rows of earlier builds. The first one can hold a failed refund that was recorded without any
+/// proof. The other two stand for an open refund, and the cutoff stored with the second one may
+/// still allow spending.
+const EARLIER_LINKED: &str = "2+billing-v2";
+const EARLIER_OPEN: [&str; 2] = ["2+billing-v3", "2+billing-v4"];
 
 fn version_of(book: &Billing) -> &'static str {
     match (book.has_stripe_links(), book.has_open_refunds()) {
@@ -49,12 +53,11 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         .exec("SELECT v FROM gateway_meta WHERE k = 'schema'", None)?
         .to_array()?;
     // A later release can change any other table, so its marker is read alone.
-    let version = match marker.first().map(|m| m.v.as_str()) {
-        Some(
-            version @ (SCHEMA_VERSION | VERSION | LINKED | EARLIER_OPEN_REFUNDS | OPEN_REFUNDS),
-        ) => version,
-        _ => return Err(mismatch()),
-    };
+    let version = marker.first().map_or("", |m| m.v.as_str());
+    let earlier = version == EARLIER_LINKED || EARLIER_OPEN.contains(&version);
+    if !earlier && ![SCHEMA_VERSION, VERSION, LINKED, OPEN_REFUNDS].contains(&version) {
+        return Err(mismatch());
+    }
     #[derive(Deserialize)]
     struct Row {
         billing: Option<String>,
@@ -88,15 +91,21 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         {
             Ok(None)
         }
-        (VERSION | LINKED | EARLIER_OPEN_REFUNDS | OPEN_REFUNDS, Some(data)) => {
+        (version, Some(data)) if version != SCHEMA_VERSION => {
             let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
             let linked = book.has_stripe_links();
-            let earlier = version == EARLIER_OPEN_REFUNDS;
+            let open = book.has_open_refunds();
+            let expected = match version_of(&book) {
+                LINKED if earlier => EARLIER_LINKED,
+                // An earlier build could close an account that this one keeps open.
+                OPEN_REFUNDS if earlier => version,
+                now => now,
+            };
             if book.revision() == 0
-                || version_of(&book) != if earlier { OPEN_REFUNDS } else { version }
+                || version != expected
                 || row.links != linked.then(|| book.stripe_link_count().to_string())
                 || row.revisions != book.revision().to_string()
-                || (!earlier && row.stop_at != Some(book.stop_at().to_string()))
+                || (!(earlier && open) && row.stop_at != Some(book.stop_at().to_string()))
                 || row.posting.is_some_and(|key| {
                     key.strip_prefix("billing ")
                         .and_then(|n| n.parse::<u64>().ok())
@@ -158,11 +167,18 @@ pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), LedgerError> {
         #[serde(deserialize_with = "crate::exact::de_opt")]
         stop: Option<i64>,
     }
+    // The next change rewrites a row of an earlier build. Until then its cutoff can be wrong. Such
+    // a build wrote null for a failed refund that no transaction explains.
+    let [open, also_open] = EARLIER_OPEN;
     let gate: Gate = sql
         .exec(
-            "SELECT (SELECT CASE (SELECT v FROM gateway_meta WHERE k = 'schema') WHEN ?1 THEN '0' ELSE v END
+            "SELECT (SELECT CASE (SELECT v FROM gateway_meta WHERE k = 'schema')
+                       WHEN ?1 THEN '0' WHEN ?2 THEN '0'
+                       WHEN ?3 THEN CASE WHEN (SELECT instr(v, '\"reversal\":null') FROM gateway_meta
+                                               WHERE k = 'billing') THEN '0' ELSE v END
+                       ELSE v END
                      FROM gateway_meta WHERE k = 'billing_stop') AS stop",
-            vec![EARLIER_OPEN_REFUNDS.into()],
+            vec![open.into(), also_open.into(), EARLIER_LINKED.into()],
         )?
         .one()?;
     if gate.stop.is_some_and(|stop| now >= stop) {

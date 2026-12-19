@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    AccountId, Amount, Billing, Context, Error, Event, Failure, Notification, Purchase, State,
-    TierId, View, cents, check_key,
+    AccountId, Amount, Billing, Context, Error, Event, Failure, Notification, Order, Purchase,
+    State, TierId, View, cents, check_key,
 };
 
 /// The trusted checkout record. Only the system can register it, before any
@@ -40,48 +40,125 @@ pub struct Returns {
     pub failed: u64,
 }
 
-/// What the processor said about one refund. The first word on each point stands until the
-/// processor's own transaction proves another one.
+/// Balance transactions that were named for one movement of a refund.
+pub type Names = BTreeSet<String>;
+
+/// Everything the processor said about one refund. Two names for the same movement contradict each
+/// other, and both stay until one is proven to belong to something else.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefundSeen {
     pub amount: Amount,
     pub failed: bool,
-    /// The balance transaction that took the money out.
-    pub out: Option<String>,
-    /// The balance transaction that brought it back.
-    pub back: Option<String>,
+    /// Whether "canceled" is the only word on how it ended. "failed" and "succeeded" deny that.
+    /// None if no such word came, or if an earlier build did not keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canceled: Option<bool>,
+    /// Named as the one that took the money out.
+    #[serde(deserialize_with = "names")]
+    pub out: Names,
+    /// Named as the one that brought it back.
+    #[serde(deserialize_with = "names")]
+    pub back: Names,
+}
+
+/// An earlier build kept one name or null.
+fn names<'de, D: Deserializer<'de>>(stored: D) -> Result<Names, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        One(Option<String>),
+        All(Names),
+    }
+    Ok(match Stored::deserialize(stored)? {
+        Stored::One(name) => name.into_iter().collect(),
+        Stored::All(names) => names,
+    })
 }
 
 impl RefundSeen {
-    /// Adds a later answer. `proven` are the transactions that were read for this refund.
-    pub fn add(&mut self, later: &Self, proven: &[Movement]) {
-        let proof = |name: &Option<String>| {
-            proven
-                .iter()
-                .find(|movement| Some(&movement.transaction) == name.as_ref())
-        };
+    /// Adds a later answer, and takes out the names that were proven to belong elsewhere.
+    pub fn add(&mut self, later: &Self, proof: &Proof) {
         self.failed |= later.failed;
+        self.canceled = match (self.canceled, later.canceled) {
+            (Some(known), Some(word)) => Some(known && word),
+            (known, word) => known.or(word),
+        };
         // The transaction that took the money carries the amount.
-        if proof(&later.out).is_some() {
+        if !proof.out.is_empty() {
             self.amount = later.amount;
         }
-        for (known, named) in [(&mut self.out, &later.out), (&mut self.back, &later.back)] {
-            if known.is_none() || proof(named).is_some_and(|movement| movement.instead_of == *known)
-            {
-                known.clone_from(named);
-            }
+        for (names, said, foreign) in [
+            (&mut self.out, &later.out, &proof.not_out),
+            (&mut self.back, &later.back, &proof.not_back),
+        ] {
+            names.extend(said.iter().cloned());
+            names.retain(|name| !foreign.contains(name));
         }
+    }
+
+    /// The transactions of a refund that failed, once they are proven and nothing else is named.
+    /// There are none if it was canceled and nobody ever named one. "failed" without a name does
+    /// not say that. It reads the same while the money is still out.
+    fn ended(&self, proof: &Proof) -> Option<(Option<String>, Option<String>)> {
+        let only = |names: &Names, proven: &Names| {
+            let name = names.first().filter(|name| proven.contains(*name));
+            name.filter(|_| names.len() == 1).cloned()
+        };
+        if self.out.is_empty() && self.back.is_empty() && self.canceled == Some(true) {
+            return Some((None, None));
+        }
+        Some((
+            Some(only(&self.out, &proof.out)?),
+            Some(only(&self.back, &proof.back)?),
+        ))
     }
 }
 
-/// A balance transaction whose own record shows that it moved the money of a refund.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What the transactions' own records proved about the names of one refund.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Movement {
-    pub transaction: String,
-    /// The name that an earlier notice gave. Its own record shows that it is something else.
-    pub instead_of: Option<String>,
+pub struct Proof {
+    /// These moved its money.
+    pub out: Names,
+    pub back: Names,
+    /// These belong to something else, and the record of their owner says so too.
+    pub not_out: Names,
+    pub not_back: Names,
+}
+
+impl Failure {
+    fn seen(&self) -> RefundSeen {
+        RefundSeen {
+            amount: self.amount,
+            failed: true,
+            canceled: self.canceled,
+            out: self.out.iter().cloned().collect(),
+            back: self.reversal.iter().cloned().collect(),
+        }
+    }
+
+    /// False for a record of an earlier build that took nulls for proof.
+    fn settled(&self) -> bool {
+        self.reversal.is_some() || self.canceled == Some(true)
+    }
+
+    /// True if `seen` says nothing against this record. An earlier build proved both transactions
+    /// and kept one of them. The other one is kept once it is named again.
+    fn confirms(&mut self, seen: &RefundSeen) -> bool {
+        let mut full = Self {
+            canceled: seen.canceled,
+            ..self.clone()
+        };
+        if full.reversal.is_some() && full.out.is_none() && seen.out.len() == 1 {
+            full.out = seen.out.first().cloned();
+        }
+        let confirms = self.settled() && full.settled() && full.seen() == *seen;
+        if confirms {
+            *self = full;
+        }
+        confirms
+    }
 }
 
 /// One verified read of a charge.
@@ -96,8 +173,14 @@ pub struct ChargeRead {
     pub refunds: BTreeMap<String, RefundSeen>,
     /// These are all refunds of the charge, and the records prove how each one ended.
     pub complete: bool,
-    /// The transactions that were read and proven, by refund.
-    pub proven: BTreeMap<String, Vec<Movement>>,
+    /// What the read proved about the names, by refund.
+    pub proven: BTreeMap<String, Proof>,
+}
+
+impl ChargeRead {
+    fn proof(&self, refund: &str) -> Proof {
+        self.proven.get(refund).cloned().unwrap_or_default()
+    }
 }
 
 fn object_id(id: &str, prefix: &str) -> Result<(), Error> {
@@ -263,34 +346,46 @@ impl Billing {
         })
     }
 
-    /// What earlier notices said about the refunds of this order, unless a failure is recorded
-    /// with the transaction that brought the money back.
+    /// Everything that is known about the refunds of this order.
     pub fn stripe_refunds(&self, key: &str) -> Option<BTreeMap<String, RefundSeen>> {
         let mut seen = self.orders.get(key)?.refunds_seen.clone();
         for (id, failure) in self.failures.iter().filter(|(_, f)| f.key == key) {
-            if failure.reversal.is_none() {
-                seen.entry(id.clone()).or_insert(RefundSeen {
-                    amount: failure.amount,
-                    failed: true,
-                    out: None,
-                    back: None,
-                });
-            }
+            seen.entry(id.clone()).or_insert_with(|| failure.seen());
         }
         Some(seen)
     }
 
-    /// Whether something that was said about a refund still decides how it ends. New spend waits
-    /// for that. A Worker that does not know this evidence would lose it.
+    /// Whether every later notice of this order has to read its refunds again. A movement can
+    /// still appear for one that was canceled without any.
+    pub fn rereads_refunds(&self, key: &str) -> bool {
+        let unmoved = |f: &Failure| f.key == key && f.reversal.is_none();
+        self.has_open_refund(key) || self.failures.values().any(unmoved)
+    }
+
+    /// Whether something that was said about a refund is not explained yet. New spend waits for
+    /// that. An earlier Worker would take less for an explanation.
     pub fn has_open_refunds(&self) -> bool {
-        self.orders.keys().any(|key| self.has_open_refund(key))
+        self.failures.values().any(|f| !f.settled())
+            || self.orders.values().any(|order| self.is_open(order))
     }
 
     fn has_open_refund(&self, key: &str) -> bool {
-        self.orders.get(key).is_some_and(|order| {
-            order.refunds_seen.iter().any(|(id, seen)| {
-                seen.failed || seen.back.is_some() || !self.refunds.contains_key(id)
-            })
+        let unsettled = |f: &Failure| f.key == key && !f.settled();
+        self.failures.values().any(unsettled)
+            || self
+                .orders
+                .get(key)
+                .is_some_and(|order| self.is_open(order))
+    }
+
+    /// A refund that failed has an entry only while something contradicts its record. One that
+    /// stands keeps the name of the transaction that took the money.
+    fn is_open(&self, order: &Order) -> bool {
+        order.refunds_seen.iter().any(|(id, seen)| {
+            seen.failed
+                || !seen.back.is_empty()
+                || seen.out.len() > 1
+                || !self.refunds.contains_key(id)
         })
     }
 
@@ -324,34 +419,28 @@ impl Billing {
         Ok(applied)
     }
 
-    /// True if the read says anything new about a refund. A failure that was recorded without a
-    /// transaction is complete only as long as nobody names one.
+    /// True if the read says anything new about a refund. That also counts for a refund whose
+    /// failure is recorded, because another name contradicts the record.
     fn learn(&mut self, key: &str, read: &ChargeRead) -> Result<bool, Error> {
         let known = self.stripe_refunds(key).ok_or(Error::NotFound)?;
         let order = self.orders.get_mut(key).ok_or(Error::NotFound)?;
         let mut news = false;
         for (id, said) in &read.refunds {
             check_key(id)?;
-            let known = known.get(id);
-            if known.is_none() && self.failures.contains_key(id) {
+            let mut seen = known.get(id).unwrap_or(said).clone();
+            seen.add(said, &read.proof(id));
+            if known.get(id) == Some(&seen) {
                 continue;
             }
-            let mut seen = known.unwrap_or(said).clone();
-            seen.add(said, read.proven.get(id).map_or(&[], Vec::as_slice));
-            if known != Some(&seen) {
+            news = true;
+            let failure = self.failures.get_mut(id);
+            if failure.is_some_and(|failure| failure.confirms(&seen)) {
+                order.refunds_seen.remove(id);
+            } else {
                 order.refunds_seen.insert(id.clone(), seen);
-                news = true;
             }
         }
         Ok(news)
-    }
-
-    /// Whether the read repeats everything that was ever said about this refund.
-    fn repeats(&self, key: &str, refund: &str, read: &ChargeRead) -> bool {
-        self.orders
-            .get(key)
-            .and_then(|order| order.refunds_seen.get(refund))
-            .is_none_or(|seen| read.refunds.get(refund) == Some(seen))
     }
 
     /// A larger return counts by itself. It is kept and stops new spend even when the
@@ -370,7 +459,8 @@ impl Billing {
             if self.failures.contains_key(refund) {
                 return Err(Error::Stale);
             }
-            if !self.repeats(&link.key, refund, read) {
+            let order = self.orders.get(&link.key).ok_or(Error::NotFound)?;
+            if read.refunds.get(refund) != order.refunds_seen.get(refund) {
                 return Err(Error::Conflict);
             }
         }
@@ -430,52 +520,68 @@ impl Billing {
                 Ok(Vec::new())
             };
         }
+        let order = self.orders.get(&link.key).ok_or(Error::NotFound)?;
+        let known_refunds = self.stripe_refunds(&link.key).ok_or(Error::NotFound)?;
         let mut failed = Vec::new();
         let mut standing = Amount::ZERO;
         let mut explained = read.returned;
         for (id, refund) in &read.refunds {
             let recorded = self.refunds.get(id);
             let prior = self.failures.get(id);
+            if prior.is_some() && !refund.failed {
+                return Err(Error::Stale);
+            }
+            // The list has to repeat all that was ever said about this refund. Only the word on
+            // how it ended can differ, because a failure can follow any other word.
+            let seen = known_refunds.get(id).ok_or(Error::NotFound)?;
+            let canceled = refund.canceled;
             if cents(refund.amount)? == 0
                 || recorded.is_some_and(|(key, payment, amount)| {
                     (key, payment, amount) != (&link.key, &link.intent, &refund.amount)
                 })
                 || prior.is_some_and(|f| (&f.key, f.amount) != (&link.key, refund.amount))
-                || !self.repeats(&link.key, id, read)
+                || (RefundSeen {
+                    canceled,
+                    ..seen.clone()
+                }) != *refund
             {
                 return Err(Error::Conflict);
+            }
+            if !refund.failed {
+                standing = standing.checked_add(refund.amount)?;
+                continue;
+            }
+            if prior.is_some_and(Failure::settled) && !order.refunds_seen.contains_key(id) {
+                continue;
+            }
+            let (out, reversal) = seen.ended(&read.proof(id)).ok_or(Error::Conflict)?;
+            // An earlier record of this failure already explained its return, and no credit was
+            // taken for it.
+            if prior.is_none() {
+                // A refund recorded here did move money, so its failure has to show the way back.
+                if recorded.is_some() && reversal.is_none() {
+                    return Err(Error::Conflict);
+                }
+                explained = explained.checked_add(refund.amount)?;
             }
             let failure = Failure {
                 key: link.key.clone(),
                 amount: refund.amount,
-                reversal: refund.back.clone(),
+                out,
+                reversal,
+                canceled: seen.canceled,
                 revision: self.revision + 1,
             };
-            match prior {
-                Some(_) if !refund.failed => return Err(Error::Stale),
-                Some(f) if f.reversal == refund.back => {}
-                // It was recorded without a movement, and now the list proves both. That return
-                // was explained then, and no credit was taken for it.
-                Some(f) if f.reversal.is_none() => failed.push((id.clone(), failure)),
-                Some(_) => return Err(Error::Conflict),
-                None if !refund.failed => standing = standing.checked_add(refund.amount)?,
-                // A refund recorded here did move money, so its failure has to show the way back.
-                None if recorded.is_some() && refund.back.is_none() => {
-                    return Err(Error::Conflict);
-                }
-                None => {
-                    explained = explained.checked_add(refund.amount)?;
-                    failed.push((id.clone(), failure));
-                }
-            }
+            failed.push((id.clone(), failure));
         }
-        let recorded = self
-            .refunds
-            .iter()
-            .filter(|(_, (key, ..))| key == &link.key);
-        let seen = self.stripe_refunds(&link.key).unwrap_or_default();
-        let mut known_refunds = recorded.map(|(id, _)| id).chain(seen.keys());
-        let unlisted = known_refunds.any(|id| !read.refunds.contains_key(id));
+        let recorded = self.refunds.iter().filter(|(_, r)| r.0 == link.key);
+        let unsettled = |(_, f): &(&String, &Failure)| f.key == link.key && !f.settled();
+        let mut named = order
+            .refunds_seen
+            .keys()
+            .chain(recorded.map(|(id, _)| id))
+            .chain(self.failures.iter().filter(unsettled).map(|(id, _)| id));
+        let unlisted = named.any(|id| !read.refunds.contains_key(id));
         if unlisted || standing != read.returned || explained < known {
             return Err(Error::Conflict);
         }
