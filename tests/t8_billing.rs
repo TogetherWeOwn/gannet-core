@@ -1,7 +1,7 @@
 use gannet_core::access::UserId;
 use gannet_core::billing::{
-    Action, Billing, Context, Error, Event, Notification, Owner, Purchase, Quote, State,
-    StripeLink, TERM_MS, View, wallet,
+    Action, Billing, ChargeRead, ChargeRefund, Context, Error, Event, Notification, Owner,
+    Purchase, Quote, RefundState, Returns, State, StripeLink, TERM_MS, View, wallet,
 };
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::{Amount, Total};
@@ -15,6 +15,12 @@ fn money(cents: u64) -> Amount {
 fn total(cents: u64) -> Total {
     money(cents).into()
 }
+
+const NOTHING: Returns = Returns {
+    total: Amount::ZERO,
+    recorded: Amount::ZERO,
+    failed: 0,
+};
 
 struct Account {
     book: Billing,
@@ -91,6 +97,38 @@ impl Account {
         event: Event,
         returned: Amount,
     ) -> Result<View, Error> {
+        let read = link.map(|link| self.read(link, returned, None));
+        self.apply(link, delivery, event, read)
+    }
+
+    /// A read of the charge that starts now.
+    fn read(
+        &self,
+        link: &StripeLink,
+        returned: Amount,
+        refunds: Option<&[(&str, u64, RefundState)]>,
+    ) -> ChargeRead {
+        ChargeRead {
+            since: self.book.stripe_returns(&link.key).unwrap_or(NOTHING),
+            returned,
+            refunds: refunds.map(|list| {
+                list.iter()
+                    .map(|(id, cents, state)| {
+                        let (amount, state) = (money(*cents), state.clone());
+                        (id.to_string(), ChargeRefund { amount, state })
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        link: Option<&StripeLink>,
+        delivery: &str,
+        event: Event,
+        read: Option<ChargeRead>,
+    ) -> Result<View, Error> {
         let before = serde_json::to_vec(&self.book).unwrap();
         let input = Notification {
             delivery: delivery.into(),
@@ -100,10 +138,8 @@ impl Account {
             currency: "USD".into(),
             price_version: PRICE_VERSION.into(),
         };
-        let result = match link {
-            Some(link) => self
-                .book
-                .notify_stripe(&self.ctx, link, Some(input), returned),
+        let result = match link.zip(read) {
+            Some((link, read)) => self.book.notify_stripe(&self.ctx, link, Some(input), &read),
             None => self.book.notify(&self.ctx, input).map(|view| (view, None)),
         };
         let (view, refused) = result.inspect_err(|_| {
@@ -1097,6 +1133,337 @@ fn an_unmatched_return_stops_new_spend_until_its_refunds_are_recorded_once() {
     a.observe(Some(&link), "evt_late", paid, money(20000))
         .unwrap();
     assert!(a.owner(Action::Quote { purchase: topup }).is_ok());
+}
+
+fn standing(id: &str, cents: u64) -> (&str, u64, RefundState) {
+    (id, cents, RefundState::Standing)
+}
+
+fn failed(id: &str, cents: u64) -> (&str, u64, RefundState) {
+    let reversal = Some(format!("txn_{id}"));
+    (id, cents, RefundState::Failed { reversal })
+}
+
+impl Account {
+    /// The notice that a refund failed, with the complete list of refunds.
+    fn fail(
+        &mut self,
+        link: &StripeLink,
+        delivery: &str,
+        returned: u64,
+        refunds: &[(&str, u64, RefundState)],
+    ) -> Result<View, Error> {
+        let read = self.read(link, money(returned), Some(refunds));
+        let key = link.key.clone();
+        self.apply(Some(link), delivery, Event::Pending { key }, Some(read))
+    }
+
+    /// Wallet credit, whether new spend is stopped, refunds, net cash and suspense in cents.
+    fn cash(&self) -> (Amount, bool, Total, i128, i128) {
+        let report = self.book.report().unwrap();
+        let cents = |pico: i128| pico / 10_000_000_000;
+        (
+            self.ctx.balance.wallet,
+            self.book.blocks_spend(self.ctx.now_ms),
+            report.refunds,
+            cents(report.net_pico),
+            cents(report.suspense_pico),
+        )
+    }
+}
+
+#[test]
+fn a_refund_that_fails_leaves_the_same_order_whenever_each_notice_arrives() {
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Paid,
+        Returned,
+        Failed,
+    }
+    use Step::*;
+    for steps in [
+        &[Paid, Returned, Failed][..],
+        &[Returned, Paid, Failed],
+        &[Returned, Failed, Paid],
+        &[Paid, Failed],
+        &[Failed, Paid],
+        &[Returned, Paid, Failed, Returned, Failed, Paid],
+    ] {
+        let mut a = Account::new();
+        let link = wallet_order(&mut a, "wallet");
+        let first = a.read(&link, money(20000), None);
+        let mut gone = false;
+        for (i, step) in steps.iter().enumerate() {
+            // Each notice comes twice, under its own delivery and under another one.
+            for delivery in [format!("evt_{i}"), format!("evt_{i}"), format!("evt_{i}b")] {
+                let result = match step {
+                    Paid if gone || i == 0 => {
+                        let event = payment(&link, 610, true);
+                        a.observe(Some(&link), &delivery, event, Amount::ZERO)
+                    }
+                    Paid => {
+                        let event = payment(&link, 610, true);
+                        a.observe(Some(&link), &delivery, event, money(20000))
+                    }
+                    Returned => {
+                        let event = returned(&link, "re_a", 20000);
+                        // Once it has failed, only a read from before that still shows it.
+                        let read = match gone {
+                            true => first.clone(),
+                            false => a.read(&link, money(20000), None),
+                        };
+                        a.apply(Some(&link), &delivery, event, Some(read))
+                    }
+                    Failed => a.fail(&link, &delivery, 0, &[failed("re_a", 20000)]),
+                };
+                if gone && matches!(step, Returned) {
+                    assert_eq!(result.unwrap_err(), Error::Stale);
+                } else {
+                    result.unwrap();
+                }
+            }
+            gone |= matches!(step, Failed);
+        }
+        let v = a.owner(Action::View).unwrap();
+        assert_eq!((v.invoices[0].state, v.review), (State::Paid, false));
+        let cash = (money(20400), false, total(0), 19390, 0);
+        assert_eq!(a.cash(), cash, "{steps:?}");
+        assert_eq!(a.book.report().unwrap().fees, total(610));
+    }
+}
+
+#[test]
+fn one_failed_refund_of_two_restores_the_credit_and_waits_for_the_rest() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    a.deliver(Some(&link), "evt_paid", payment(&link, 610, true))
+        .unwrap();
+    for (refund, cents, total) in [("re_a", 5000, 5000), ("re_b", 15000, 20000)] {
+        let event = returned(&link, refund, cents);
+        a.observe(Some(&link), refund, event, money(total)).unwrap();
+    }
+    assert_eq!(a.cash(), (money(0), false, total(20000), -610, 0));
+    let mut list = vec![standing("re_a", 5000), failed("re_b", 15000)];
+    for delivery in ["evt_b", "evt_b", "evt_b2"] {
+        let v = a.fail(&link, delivery, 5000, &list).unwrap();
+        assert_eq!(v.invoices[0].state, State::Review);
+        assert_eq!(a.cash(), (money(20400), true, total(5000), 14390, -5000));
+    }
+    // A third refund completes the return. Its credit is taken once.
+    let event = returned(&link, "re_c", 15000);
+    a.observe(Some(&link), "evt_c", event, money(20000))
+        .unwrap();
+    assert_eq!(a.cash(), (money(0), false, total(20000), -610, 0));
+    // Both fail after all, in one read.
+    list = vec![
+        failed("re_a", 5000),
+        failed("re_b", 15000),
+        failed("re_c", 15000),
+    ];
+    a.fail(&link, "evt_both", 0, &list).unwrap();
+    assert_eq!(a.cash(), (money(20400), false, total(0), 19390, 0));
+}
+
+#[test]
+fn a_smaller_return_needs_the_complete_list_and_every_reversal() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let paid = payment(&link, 610, true);
+    a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    let event = returned(&link, "re_a", 5000);
+    a.observe(Some(&link), "evt_a", event, money(5000)).unwrap();
+    a.observe(Some(&link), "evt_late", paid.clone(), money(20000))
+        .unwrap_err();
+    let before = serde_json::to_vec(&a.book).unwrap();
+    let pending = || Event::Pending {
+        key: link.key.clone(),
+    };
+    let unmoved = RefundState::Failed { reversal: None };
+    for (why, returned, list) in [
+        ("total alone", 0, None),
+        ("total alone", 5000, None),
+        ("empty list", 0, Some(vec![])),
+        (
+            "recorded refund is missing",
+            0,
+            Some(vec![failed("re_b", 15000)]),
+        ),
+        (
+            "list and charge differ",
+            0,
+            Some(vec![standing("re_a", 5000), failed("re_b", 15000)]),
+        ),
+        (
+            "list and charge differ",
+            5000,
+            Some(vec![failed("re_a", 5000), failed("re_b", 15000)]),
+        ),
+        ("nothing failed", 5000, Some(vec![standing("re_a", 5000)])),
+        (
+            "part of it is unexplained",
+            5000,
+            Some(vec![standing("re_a", 5000), failed("re_b", 14999)]),
+        ),
+        (
+            "recorded refund has no reversal",
+            0,
+            Some(vec![("re_a", 5000, unmoved.clone()), failed("re_b", 15000)]),
+        ),
+        (
+            "recorded refund has another amount",
+            0,
+            Some(vec![failed("re_a", 4999), failed("re_b", 15001)]),
+        ),
+    ] {
+        for event in [pending(), paid.clone()] {
+            let read = a.read(&link, money(returned), list.as_deref());
+            let refused = a.apply(Some(&link), "evt_less", event, Some(read));
+            assert_eq!(refused.unwrap_err(), Error::Conflict, "{why}");
+            assert_eq!(before, serde_json::to_vec(&a.book).unwrap(), "{why}");
+        }
+    }
+    // A read that began before the last return is stale in both directions.
+    let old = Returns {
+        total: money(5000),
+        ..a.book.stripe_returns(&link.key).unwrap()
+    };
+    let list = [standing("re_a", 5000), failed("re_b", 15000)];
+    for (returned, list) in [(5000, &list[..]), (20000, &[][..])] {
+        let refunds = (!list.is_empty()).then_some(list);
+        let mut read = a.read(&link, money(returned), refunds);
+        read.since = old;
+        if returned == 20000 {
+            // It shows nothing new, so its age does not matter.
+            let refused = a.apply(Some(&link), "evt_old", pending(), Some(read));
+            assert_eq!(refused.unwrap_err(), Error::Conflict);
+        } else {
+            let refused = a.apply(Some(&link), "evt_old", pending(), Some(read));
+            assert_eq!(refused.unwrap_err(), Error::Stale);
+        }
+        assert_eq!(before, serde_json::to_vec(&a.book).unwrap());
+    }
+    assert!(a.book.blocks_spend(a.ctx.now_ms));
+
+    // A refund that never moved money explains its part of the total as well.
+    let list = [standing("re_a", 5000), ("re_b", 15000, unmoved)];
+    a.fail(&link, "evt_b", 5000, &list).unwrap();
+    assert_eq!(a.cash().4, -5000);
+    // The same failure cannot explain a second return of the same size.
+    a.observe(Some(&link), "evt_more", pending(), money(20000))
+        .unwrap_err();
+    assert_eq!(a.cash().4, -20000);
+    assert_eq!(
+        a.fail(&link, "evt_again", 5000, &list).unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(a.cash().4, -20000);
+}
+
+#[test]
+fn a_read_that_still_counts_a_failed_refund_changes_nothing() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let paid = payment(&link, 610, true);
+    a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    let refund = returned(&link, "re_a", 20000);
+    a.observe(Some(&link), "evt_a", refund.clone(), money(20000))
+        .unwrap();
+    a.fail(&link, "evt_failed", 0, &[failed("re_a", 20000)])
+        .unwrap();
+    let healed = a.cash();
+    for (event, list) in [
+        (refund, None),
+        (paid.clone(), Some(vec![standing("re_a", 20000)])),
+    ] {
+        let read = a.read(&link, money(20000), list.as_deref());
+        let refused = a.apply(Some(&link), "evt_before", event, Some(read));
+        assert_eq!(refused.unwrap_err(), Error::Stale);
+        assert_eq!(a.cash(), healed);
+    }
+    // A return that no list explains still counts by itself.
+    a.observe(Some(&link), "evt_new", paid, money(20000))
+        .unwrap_err();
+    assert_eq!((a.cash().1, a.cash().4), (true, -20000));
+}
+
+#[test]
+fn a_failed_refund_never_revives_a_plan_or_a_declined_reload() {
+    let mut a = Account::new();
+    let plan = Purchase::Subscribe {
+        tier: Usd100,
+        seats: 1,
+    };
+    let link = StripeLink {
+        subscription: Some("sub_plan".into()),
+        price: Some("price_usd100".into()),
+        tier: Some(Usd100),
+        amount: money(10000),
+        ..stripe_topup("plan")
+    };
+    for paid_first in [true, false] {
+        a = Account::new();
+        a.checkout("plan", plan, 10000, 10500, 0);
+        a.register(&link).unwrap();
+        let mut steps = [payment(&link, 320, true), returned(&link, "re_a", 10000)];
+        if !paid_first {
+            steps.reverse();
+        }
+        for (i, event) in steps.into_iter().enumerate() {
+            let back = if i == 1 || !paid_first { 10000 } else { 0 };
+            a.observe(Some(&link), &format!("evt_{i}"), event, money(back))
+                .unwrap();
+        }
+        let v = a
+            .fail(&link, "evt_failed", 0, &[failed("re_a", 10000)])
+            .unwrap();
+        // A paid plan simply goes on. If the refund came first, the order gave up its seat.
+        let (state, monthly, units, review) = if paid_first {
+            (State::Paid, 10500, 1, false)
+        } else {
+            (State::Review, 0, 0, true)
+        };
+        assert_eq!(
+            (v.invoices[0].state, v.monthly, v.stock.units, v.review),
+            (state, money(monthly), units, review)
+        );
+    }
+    assert_eq!(a.cash().4, 10000);
+
+    for declined in [true, false] {
+        let mut a = Account::new();
+        let trigger = |key: &str| Event::Trigger { key: key.into() };
+        a.owner(Action::Configure {
+            key: "on".into(),
+            amount: money(20000),
+            cap: money(40000),
+        })
+        .unwrap();
+        a.event("start", trigger("reload")).unwrap();
+        let link = stripe_topup("reload");
+        a.register(&link).unwrap();
+        if declined {
+            let key = link.key.clone();
+            a.deliver(Some(&link), "evt_declined", Event::Failed { key })
+                .unwrap();
+        }
+        let refund = returned(&link, "re_a", 20000);
+        a.observe(Some(&link), "evt_refund", refund, money(20000))
+            .unwrap();
+        let paid = payment(&link, 610, true);
+        a.observe(Some(&link), "evt_paid", paid, money(20000))
+            .unwrap();
+        // The next reload starts in between and must stay the pending one.
+        a.event("next", trigger("second")).unwrap();
+        let v = a
+            .fail(&link, "evt_failed", 0, &[failed("re_a", 20000)])
+            .unwrap();
+        let (state, credit, spent) = match declined {
+            true => (State::Review, 0, 0),
+            false => (State::Paid, 20400, 20000),
+        };
+        assert_eq!((v.invoices[0].state, v.wallet), (state, money(credit)));
+        assert_eq!((v.reload.spent, v.reload.pending), (money(spent), true));
+    }
 }
 
 #[test]

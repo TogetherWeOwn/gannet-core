@@ -229,7 +229,7 @@ async fn update(gate: &Gate, step: Step) -> Result<Option<i64>, CallError> {
 /// Signed system calls only. A replay rechecks current ownership, then returns
 /// the recorded outcome. The account compares the revision again inside its
 /// transaction so a stale preflight can never use a superseded reservation.
-pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Response> {
+pub async fn dispatch(gate: &Gate, op: &str, body: String) -> worker::Result<Response> {
     let mut reading = false;
     let mut attempt = None;
     let reply = if op == "billing/owner" {
@@ -269,7 +269,7 @@ pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Resp
                 // The same checkout may have committed between preflight and
                 // reserve. Once the account advances, the original revision
                 // only permits a replay of the exact recorded command.
-                match update(&gate, step).await {
+                match update(gate, step).await {
                     Ok(held) => attempt = held,
                     Err(e) => {
                         let now = gate.call::<_, Stock>("billing/stock", &()).await;
@@ -284,7 +284,7 @@ pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Resp
         // A refusal from the account committed nothing. Any other failure may
         // have, so its attempt stays held.
         if let (Some(attempt), Err(CallError { status: ..500, .. })) = (attempt, &reply) {
-            let _ = update(&gate, Step::Refused { attempt }).await;
+            let _ = update(gate, Step::Refused { attempt }).await;
         }
         reply
     } else {
@@ -297,7 +297,7 @@ pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Resp
     let view: View = serde_json::from_str(&text)?;
     // Payment evidence reaches the account even during a pool outage. Ask
     // writers to retry the same operation until both writers have acknowledged.
-    if update(&gate, Step::Committed(view.stock)).await.is_err() && !reading {
+    if update(gate, Step::Committed(view.stock)).await.is_err() && !reading {
         return error(503, "inventory_reconciliation_pending");
     }
     raw_json(text)

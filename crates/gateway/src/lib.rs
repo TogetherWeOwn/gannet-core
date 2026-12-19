@@ -460,7 +460,7 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
         op,
         "billing/owner" | "billing/event" | "billing/stripe-link"
     ) {
-        return inventory::dispatch(gate, op, body).await;
+        return inventory::dispatch(&gate, op, body).await;
     }
     if op == "reconcile" {
         return reconcile(gate).await;

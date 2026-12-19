@@ -14,7 +14,7 @@ use gannet_core::access::{
     AccessError, AccountKind, ApiKey, DisplayName, KeyId, Role, Scope, UserId,
 };
 use gannet_core::api::from_wire;
-use gannet_core::billing::{Notification, Owner, StripeLink};
+use gannet_core::billing::{ChargeRead, Notification, Owner, StripeLink};
 use gannet_core::catalog::{Catalog, Item, PRICE_VERSION, Usage};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
@@ -800,14 +800,14 @@ impl Account {
                     billing::load(&sql)?
                         .and_then(|b| {
                             let (link, paid) = b.stripe_purchase(&key)?;
-                            Some((link, paid, b.stripe_unpaid(&key)))
+                            Some((link, paid, b.stripe_unpaid(&key), b.stripe_returns(&key)?))
                         })
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;
                 Ok(json(200, &link)?)
             }
             "stripe/apply" if crate::synthetic(&self.env) => {
-                let (link, event, returned): (StripeLink, Option<Notification>, Amount) =
+                let (link, event, read): (StripeLink, Option<Notification>, ChargeRead) =
                     from_wire(body.as_bytes())?;
                 let (view, refused) = self.tx(move || {
                     let reference = match &event {
@@ -823,7 +823,7 @@ impl Account {
                         false,
                         Some(reference),
                         |book, ctx| {
-                            let (view, error) = book.notify_stripe(ctx, &link, event, returned)?;
+                            let (view, error) = book.notify_stripe(ctx, &link, event, &read)?;
                             refused = error;
                             Ok(view)
                         },

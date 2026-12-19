@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::StreamExt;
 use gannet_core::api::from_wire;
-use gannet_core::billing::{Event, Notification, StripeLink};
+use gannet_core::billing::{
+    ChargeRead, ChargeRefund, Error, Event, Notification, RefundState, Returns, StripeLink,
+};
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::Amount;
 use gannet_core::plan::TierId;
@@ -20,6 +22,8 @@ pub const PATH: &str = "/webhooks/stripe/test/v1";
 const VERSION: &str = "2025-02-24.acacia";
 const MAX_BODY: usize = 262_144;
 const CENT: u64 = 10_000_000_000;
+/// How often one delivery is read again because another one changed what the account knows.
+const READS: usize = 4;
 
 /// Each of these can be the last change that ends a purchase without payment.
 const CLOSING: &[&str] = &[
@@ -287,7 +291,26 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         account,
         authorization: None,
     };
-    let (link, paid_seats, unpaid): (StripeLink, Option<u64>, Option<(TierId, u64)>) =
+    for _ in 0..READS {
+        if settle(&api, &config, &gate, key, (event_id, kind), snapshot).await? {
+            return Ok(());
+        }
+    }
+    Err(Reject::Unavailable)
+}
+
+/// Reads the purchase once and applies what it shows. False means that the account learned
+/// of another return in the meantime, so this read may be older than what it knows.
+async fn settle(
+    api: &Api,
+    config: &Config,
+    gate: &Gate,
+    key: &str,
+    (event_id, kind): (&str, &str),
+    snapshot: &Value,
+) -> Check<bool> {
+    type Purchase = (StripeLink, Option<u64>, Option<(TierId, u64)>, Returns);
+    let (link, paid_seats, unpaid, since): Purchase =
         gate.call("stripe/link", &key).await.map_err(|e| {
             if e.status >= 500 {
                 Reject::Unavailable
@@ -296,7 +319,7 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
             }
         })?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
-    let expected = Seats {
+    let expected = Expected {
         paid: paid_seats,
         unpaid: match unpaid {
             Some((tier, seats)) => {
@@ -305,14 +328,15 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
             }
             None => None,
         },
+        since,
     };
-    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot, expected).await? else {
-        return Ok(());
+    let Some((change, read)) = reconcile(api, &link, kind, snapshot, expected).await? else {
+        return Ok(true);
     };
     // The account must learn of a return even when its event cannot be used.
     let (event, rejected) = match change {
         Ok(event) => (Some(event), None),
-        Err(reject) if returned == Amount::ZERO => return Err(reject),
+        Err(reject) if read.returned == Amount::ZERO => return Err(reject),
         Err(reject) => (None, Some(reject)),
     };
     let delivery = event.map(|event| Notification {
@@ -323,18 +347,23 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         event,
         clock_ms: None,
     });
-    let input =
-        serde_json::to_string(&(link, delivery, returned)).map_err(|_| Reject::Malformed)?;
-    let response = inventory::dispatch(gate, "stripe/apply", input)
+    let input = serde_json::to_string(&(link, delivery, read)).map_err(|_| Reject::Malformed)?;
+    let mut response = inventory::dispatch(gate, "stripe/apply", input)
         .await
         .map_err(|_| Reject::Unavailable)?;
     if response.status_code() >= 500 {
         return Err(Reject::Unavailable);
     }
+    if response.status_code() == 409 {
+        let body: Value = response.json().await.map_err(|_| Reject::Unavailable)?;
+        if body["error"] == Error::Stale.code() {
+            return Ok(false);
+        }
+    }
     if let Some(reject) = rejected {
         return Err(reject);
     }
-    require(response.status_code() == 200)
+    require(response.status_code() == 200).map(|()| true)
 }
 
 fn metadata(record: &Value, link: &StripeLink) -> Check<()> {
@@ -354,11 +383,13 @@ fn single(list: &Value) -> Check<&Value> {
     }
 }
 
-/// What the subscription must show once this pending purchase is paid, or once it
-/// ends unpaid. Neither applies to a closed order.
-struct Seats<'a> {
+/// What the account expects of this purchase. The subscription must show the paid seats
+/// once it is paid, or the unpaid ones once it ends unpaid. Neither applies to a closed
+/// order.
+struct Expected<'a> {
     paid: Option<u64>,
     unpaid: Option<(&'a str, u64)>,
+    since: Returns,
 }
 
 fn price(item: &Value, price: Option<&str>) -> Check<()> {
@@ -481,6 +512,41 @@ async fn ended_unpaid(
     }
 }
 
+fn refund_of(refund: &Value, link: &StripeLink) -> Check<u64> {
+    metadata(refund, link)?;
+    fields(
+        refund,
+        json!({"object":"refund","payment_intent":link.intent,"charge":link.charge,"currency":"usd"}),
+    )?;
+    let cents = refund["amount"].as_u64().ok_or(Reject::Mismatch)?;
+    require(cents > 0 && cents <= link.amount.pico() / CENT)?;
+    Ok(cents)
+}
+
+fn has_failed(refund: &Value) -> bool {
+    matches!(refund["status"].as_str(), Some("failed" | "canceled"))
+}
+
+/// One movement of the processor's balance that belongs to a refund. It carries no fee.
+async fn movement<'a>(
+    api: &Api,
+    refund: &'a Value,
+    field: &str,
+    kind: &str,
+    cents: i64,
+) -> Check<&'a str> {
+    let transaction = name(&refund[field], "txn_")?;
+    let record = api
+        .object("balance_transactions", "balance_transaction", transaction)
+        .await?;
+    fields(
+        &record,
+        json!({"type":kind,"currency":"usd","source":refund["id"],
+        "amount":cents,"fee":0,"net":cents}),
+    )?;
+    Ok(transaction)
+}
+
 async fn refund_event(
     api: &Api,
     link: &StripeLink,
@@ -494,46 +560,78 @@ async fn refund_event(
         json!({"object":"refund","amount":refund["amount"],"currency":"usd",
         "charge":link.charge,"payment_intent":link.intent,"livemode":false}),
     )?;
-    metadata(&refund, link)?;
-    fields(
-        &refund,
-        json!({"payment_intent":link.intent,"charge":link.charge,
-        "currency":"usd","status":"succeeded"}),
-    )?;
-    let cents = refund["amount"].as_u64().ok_or(Reject::Mismatch)?;
-    require(cents > 0 && cents <= refunded)?;
-    let transaction = name(&refund["balance_transaction"], "txn_")?;
-    let reversal = api
-        .object("balance_transactions", "balance_transaction", transaction)
-        .await?;
+    let cents = refund_of(&refund, link)?;
+    let key = link.key.clone();
+    // The notice may be older than the failure. Only the complete list can say what changed.
+    if has_failed(&refund) {
+        return Ok(Event::Pending { key });
+    }
+    require(refund["status"] == "succeeded" && cents <= refunded)?;
     let debit = -i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
-    fields(
-        &reversal,
-        json!({"type":"refund","currency":"usd","source":refund_id,
-        "amount":debit,"fee":0,"net":debit}),
-    )?;
+    movement(api, &refund, "balance_transaction", "refund", debit).await?;
     Ok(Event::Refund {
-        key: link.key.clone(),
+        key,
         payment: link.intent.clone(),
         refund: refund_id.to_owned(),
         amount: amount(cents)?,
     })
 }
 
-/// The event to apply, and the cumulative return on the charge. The second does not
-/// depend on the first.
-type Observed = (Check<Event>, Amount);
+/// Every refund of the charge. One that failed after it took money must show both balance
+/// transactions. A partial list proves nothing.
+async fn refund_list(api: &Api, link: &StripeLink) -> Check<BTreeMap<String, ChargeRefund>> {
+    let list = api.get(&format!("charges/{}/refunds", link.charge)).await?;
+    fields(&list, json!({"object":"list","has_more":false}))?;
+    let mut refunds = BTreeMap::new();
+    for refund in list["data"].as_array().ok_or(Reject::Mismatch)? {
+        let refund_id = name(&refund["id"], "re_")?;
+        let cents = refund_of(refund, link)?;
+        let state = if has_failed(refund) {
+            let moved = ["balance_transaction", "failure_balance_transaction"]
+                .iter()
+                .any(|field| !refund[field].is_null());
+            let reversal = if moved {
+                let credit = i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
+                movement(api, refund, "balance_transaction", "refund", -credit).await?;
+                let kind = "refund_failure";
+                let back = movement(api, refund, "failure_balance_transaction", kind, credit);
+                Some(back.await?.to_owned())
+            } else {
+                None
+            };
+            RefundState::Failed { reversal }
+        } else {
+            require(matches!(
+                refund["status"].as_str(),
+                Some("succeeded" | "pending" | "requires_action")
+            ))?;
+            RefundState::Standing
+        };
+        let amount = amount(cents)?;
+        let refund = ChargeRefund { amount, state };
+        require(refunds.insert(refund_id.to_owned(), refund).is_none())?;
+    }
+    Ok(refunds)
+}
+
+/// The event to apply, and what the charge shows. The second does not depend on the first.
+type Observed = (Check<Event>, ChargeRead);
 
 async fn reconcile(
     api: &Api,
     link: &StripeLink,
     kind: &str,
     snapshot: &Value,
-    expected: Seats<'_>,
+    expected: Expected<'_>,
 ) -> Check<Option<Observed>> {
     metadata(snapshot, link)?;
     let cents = link.amount.pico() / CENT;
     require(amount(cents)? == link.amount)?;
+    let read = |returned, refunds| ChargeRead {
+        since: expected.since,
+        returned,
+        refunds,
+    };
     let issuing = matches!(kind, "invoice.paid" | "payment_intent.succeeded");
     let closing = CLOSING.contains(&kind);
     let paid_seats = expected.paid.filter(|_| !closing);
@@ -649,7 +747,7 @@ async fn reconcile(
             _ if !ended => return Ok(None),
             _ => {}
         }
-        return Ok(Some((Ok(Event::Failed { key }), Amount::ZERO)));
+        return Ok(Some((Ok(Event::Failed { key }), read(Amount::ZERO, None))));
     }
     match kind {
         "invoice.finalized" | "payment_intent.processing" => return Ok(None),
@@ -685,8 +783,20 @@ async fn reconcile(
     )?;
     let refunded = charge["amount_refunded"].as_u64().ok_or(Reject::Mismatch)?;
     require(refunded <= cents && charge["refunded"] == (refunded == cents))?;
+    let returned = amount(refunded)?;
     let change = paid_event(api, link, kind, snapshot, &charge, refunded).await;
-    Ok(Some((change, amount(refunded)?)))
+    // A refund that the account can record explains itself. Any other return that differs from
+    // what the account knows, and every refund that failed, needs the complete list.
+    let failed = kind.starts_with("refund.") && matches!(change, Ok(Event::Pending { .. }));
+    let known = [expected.since.total, expected.since.recorded];
+    let differs = known != [returned; 2] && !matches!(change, Ok(Event::Refund { .. }));
+    if !failed && !differs {
+        return Ok(Some((change, read(returned, None))));
+    }
+    Ok(Some(match refund_list(api, link).await {
+        Ok(refunds) => (change, read(returned, Some(refunds))),
+        Err(reject) => (change.and(Err(reject)), read(returned, None)),
+    }))
 }
 
 async fn paid_event(
@@ -716,7 +826,9 @@ async fn paid_event(
     let key = link.key.clone();
     let payment = link.intent.clone();
     match kind {
-        "refund.created" | "refund.updated" => refund_event(api, link, snapshot, refunded).await,
+        "refund.created" | "refund.updated" | "refund.failed" => {
+            refund_event(api, link, snapshot, refunded).await
+        }
         "charge.refunded" => match single(&charge["refunds"]) {
             Ok(item) => refund_event(api, link, item, refunded).await,
             // Each refund has its own notice. This one is accepted once they are all in.

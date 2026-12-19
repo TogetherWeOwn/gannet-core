@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Amount, Billing, CENT, Context, Error, Next, Order, PRICE_VERSION, Payment, Purchase, Quote,
-    State, Subscription, TERM_MS, View, cents, check_key, period,
+    Amount, Billing, CENT, Context, Error, Failure, Next, Order, PRICE_VERSION, Payment, Purchase,
+    Quote, State, Subscription, TERM_MS, View, cents, check_key, period,
 };
 use crate::money::Total;
 use crate::receipt::AccountId;
@@ -202,6 +202,11 @@ impl Billing {
                         fee: *fee,
                         wallet_debit: ctx.wallet_debit,
                     });
+                    if matches!(order.purchase, Purchase::Reload { .. })
+                        && order.invoice.state != State::Failed
+                    {
+                        next.reload.pending = false;
+                    }
                     next.fulfill(&mut ctx, &mut order)?;
                 }
                 order.invoice.settled |= *settled || order.settlement.is_some();
@@ -232,6 +237,9 @@ impl Billing {
                 next.check_link(key, payment)?;
                 check_key(refund)?;
                 let link = (key.clone(), payment.clone(), *amount);
+                if next.failures.contains_key(refund) {
+                    return Err(Error::Conflict);
+                }
                 if let Some(previous) = next.refunds.get(refund) {
                     if previous != &link {
                         return Err(Error::Conflict);
@@ -359,9 +367,8 @@ impl Billing {
         let quote = order.quote;
         let reload = matches!(order.purchase, Purchase::Reload { .. });
         let failed = invoice.state == State::Failed;
-        if reload && !failed {
-            self.reload.pending = false;
-        }
+        order.undecided =
+            invoice.refund != Amount::ZERO && order.purchase.wallet() && !(reload && failed);
         if invoice.refund != Amount::ZERO {
             invoice.state = if invoice.refund == invoice.due {
                 State::Refunded
@@ -443,6 +450,38 @@ impl Billing {
         }
         invoice.state = State::Paid;
         invoice.grant = quote.grant;
+        Ok(())
+    }
+
+    /// Takes a refund that failed out of the order, with whatever its removal did. The
+    /// order then stands as if that refund had never been made.
+    pub(super) fn reinstate(
+        &mut self,
+        ctx: &mut Context,
+        refund: String,
+        failure: Failure,
+    ) -> Result<(), Error> {
+        if let Some((key, _, amount)) = self.refunds.remove(&refund) {
+            let mut order = self.orders.remove(&key).ok_or(Error::NotFound)?;
+            let invoice = &mut order.invoice;
+            invoice.refund = invoice.refund.checked_sub(amount).ok_or(Error::Invalid)?;
+            if order.undecided {
+                self.fulfill(ctx, &mut order)?;
+            } else if let Some(payment) = &mut order.payment {
+                let credited = invoice.grant != Amount::ZERO;
+                if credited && invoice.state == State::Refunded {
+                    ctx.balance.wallet = ctx.balance.wallet.checked_add(invoice.grant)?;
+                    payment.wallet_debit = ctx.wallet_debit;
+                }
+                invoice.state = if credited && invoice.refund == Amount::ZERO {
+                    State::Paid
+                } else {
+                    State::Review
+                };
+            }
+            self.orders.insert(key, order);
+        }
+        self.failures.insert(refund, failure);
         Ok(())
     }
 }

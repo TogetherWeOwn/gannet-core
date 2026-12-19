@@ -18,7 +18,7 @@ use crate::receipt::{AccountId, Balance};
 
 pub use notifications::{Event, Notification, Report};
 pub use pricing::{Purchase, Quote};
-pub use processor::StripeLink;
+pub use processor::{ChargeRead, ChargeRefund, RefundState, Returns, StripeLink};
 
 const CENT: u64 = 10_000_000_000;
 pub const TERM_MS: i64 = 30 * 86_400_000;
@@ -47,6 +47,7 @@ pub enum Error {
     Disabled,
     Threshold,
     Overflow,
+    Stale,
 }
 
 impl Error {
@@ -63,6 +64,7 @@ impl Error {
             Self::Disabled => "reload_disabled",
             Self::Threshold => "above_threshold",
             Self::Overflow => "amount_overflow",
+            Self::Stale => "stale_read",
         }
     }
 }
@@ -189,14 +191,29 @@ struct Order {
     payment: Option<Payment>,
     settlement: Option<(String, Amount)>,
     generation: u64,
-    /// The highest cumulative return that a verified read of the charge showed. The
-    /// refunds that explain it can arrive later.
+    /// The highest cumulative return that a verified read of the charge showed, less any
+    /// refund that failed since. The refunds that explain it can arrive later.
     #[serde(default, skip_serializing_if = "none_returned")]
     processor_returned: Amount,
+    /// The payment of this wallet order arrived after its refund, so its credit was never
+    /// decided. If the refund fails, it is decided then.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undecided: bool,
 }
 
 fn none_returned(amount: &Amount) -> bool {
     *amount == Amount::ZERO
+}
+
+/// A refund that failed at the processor. It never counts again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Failure {
+    key: String,
+    amount: Amount,
+    /// The balance transaction that took the money back.
+    reversal: Option<String>,
+    /// The billing revision that recorded it, which names the delivery.
+    revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -269,6 +286,8 @@ pub struct Billing {
     commands: BTreeMap<String, (UserId, Action)>,
     deliveries: BTreeMap<String, Event>,
     refunds: BTreeMap<String, (String, String, Amount)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, Failure>,
     boundaries: BTreeMap<String, i64>,
 }
 
@@ -514,6 +533,7 @@ impl Billing {
                 settlement: None,
                 generation: self.generation,
                 processor_returned: Amount::ZERO,
+                undecided: false,
             },
         );
         Ok(())
