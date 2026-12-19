@@ -73,6 +73,7 @@ const SYNTHETIC_OPS: &[&str] = &[
     "ledger/receipt",
     "ledger/settle",
     "ledger/release",
+    "computers/control",
     "probe/int",
     "probe/sequence",
     "reconcile/apply",
@@ -278,6 +279,21 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
         return receipt_response(gate.call_text("receipts", &RequestRef { request }).await);
     }
     match (req.method(), path.as_str()) {
+        (Method::Get | Method::Post, "/v1/computers") if synthetic(&gate.env) => {
+            let (op, text) = if req.method() == Method::Post {
+                ("computers/act", req.text().await?)
+            } else {
+                ("computers/view", String::new())
+            };
+            let mut response = match gate.call_raw(op, text).await {
+                Ok(text) => raw_json(text)?,
+                Err(e) => passthrough(e)?,
+            };
+            response
+                .headers_mut()
+                .set("cache-control", "private, no-store")?;
+            Ok(response)
+        }
         (Method::Post, "/v1/chat") => chat(req, gate, ctx).await,
         (Method::Post, "/v1/cancel") => {
             let input: RequestRef = match body(&mut req).await {
