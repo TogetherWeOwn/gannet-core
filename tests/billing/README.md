@@ -34,7 +34,7 @@ Unmanaged schema 2 accounts still work under the previous Worker. A managed acco
 
 ## Roll back
 
-The next Worker has to keep every billing record. [handoff.rs](../../crates/gateway/src/handoff.rs) lists the commits that do. Today that list is empty. Each release adds the one before it. For any other target an account with billing records answers 409 `unsafe_downgrade`. The Worker from before billing cannot read such an account. Earlier builds of M7 forget a recorded refund failure, forget what a refused notice said about a refund, or take too little for proof that no money moved. They cannot serve an account at `2+billing-v4` and answer 503 `schema_mismatch` for it.
+The next Worker has to keep every billing record. [handoff.rs](../../crates/gateway/src/handoff.rs) lists the commits that do. Today that is only `d1dbcd0c1961dff9177ffa57585d330fecee7728`. Each release adds the one before it. For any other target an account with billing records answers 409 `unsafe_downgrade`. The Worker from before billing cannot read such an account. Earlier builds of M7 forget a recorded refund failure, forget what a refused notice said about a refund, or take too little for proof that no money moved. They cannot serve an account at `2+billing-v4` and answer 503 `schema_mismatch` for it.
 
 The variable `HANDOFF` fences the stored objects. Its value is `{"id":"ID","target":"COMMIT"}`, with a new ID of 16 to 64 lowercase letters, digits and hyphens each time. A Worker that was started with it answers only the checks of step 4. It refuses everything else with 503 `handoff`, and the alarms of the accounts wait. Every passing check repeats the value.
 
