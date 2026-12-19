@@ -41,7 +41,8 @@ pub const POOL: Guards = Guards {
     ],
 };
 
-/// A new claim. It is random, so that a restored copy never gives an old one again.
+/// A new claim. It is random, so that a restored copy never gives an old one again. It has 53
+/// bits, because the `lossy-control` build has to find its own claim through a JS number.
 fn next(sql: &SqlStorage) -> Result<i64, Fail> {
     #[derive(Deserialize)]
     struct Row {
@@ -57,7 +58,7 @@ fn next(sql: &SqlStorage) -> Result<i64, Fail> {
     )?;
     let row: Row = sql
         .exec(
-            "INSERT INTO writer (id, claim, open) VALUES (1, random(), 0)
+            "INSERT INTO writer (id, claim, open) VALUES (1, random() >> 11, 0)
              ON CONFLICT (id) DO UPDATE SET claim = excluded.claim, open = 0
              RETURNING CAST(claim AS TEXT) AS claim",
             None,
