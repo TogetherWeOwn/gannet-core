@@ -547,15 +547,7 @@ impl<'a> Book<'a> {
             cmd.action,
             Action::Stop { .. } | Action::Remove { .. } | Action::DeleteSnapshot { .. }
         ) {
-            let pause: Vec<Row> = self
-                .sql
-                .exec("SELECT k,v FROM gateway_meta WHERE k='billing_stop'", None)?
-                .to_array()?;
-            if let Some(deadline) = pause.first()
-                && self.now_ms >= deadline.v.parse::<i64>().map_err(|_| INCONSISTENT)?
-            {
-                return Err(Fail::Http(409, "billing_reconciliation"));
-            }
+            crate::billing::check_spend(self.sql, self.now_ms)?;
         }
         let price = self.price(member)?;
         let source_run = |source: &RequestKey| {

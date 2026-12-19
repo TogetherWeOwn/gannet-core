@@ -808,7 +808,7 @@ impl Account {
                         .and_then(|b| {
                             let (link, paid) = b.stripe_purchase(&key)?;
                             let (unpaid, since) = (b.stripe_unpaid(&key), b.stripe_returns(&key)?);
-                            Some((link, paid, unpaid, since, b.stripe_refunds(&key)?.clone()))
+                            Some((link, paid, unpaid, since, b.stripe_refunds(&key)?))
                         })
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;

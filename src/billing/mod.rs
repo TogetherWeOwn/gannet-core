@@ -18,7 +18,7 @@ use crate::receipt::{AccountId, Balance};
 
 pub use notifications::{Event, Notification, Report};
 pub use pricing::{Purchase, Quote};
-pub use processor::{ChargeRead, RefundSeen, Returns, StripeLink};
+pub use processor::{ChargeRead, Movement, RefundSeen, Returns, StripeLink};
 
 const CENT: u64 = 10_000_000_000;
 pub const TERM_MS: i64 = 30 * 86_400_000;
@@ -214,7 +214,7 @@ fn none_returned(amount: &Amount) -> bool {
 struct Failure {
     key: String,
     amount: Amount,
-    /// The balance transaction that took the money back.
+    /// The balance transaction that took the money back. None if no money had moved.
     reversal: Option<String>,
     /// The billing revision that recorded it, which names the delivery.
     revision: u64,
@@ -330,6 +330,7 @@ impl Billing {
         self.orders
             .values()
             .any(|o| o.invoice.state == State::Review || o.unmatched())
+            || self.has_open_refunds()
     }
 
     /// Zero freezes spending immediately. The gateway materializes this field

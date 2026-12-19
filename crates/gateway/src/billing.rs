@@ -17,9 +17,11 @@ use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
 const LINKED: &str = "2+billing-v2";
-/// Something that was said about a refund still has to be explained. An earlier Worker would
-/// forget it with its next write and could then take a contradiction for proof.
-const OPEN_REFUNDS: &str = "2+billing-v3";
+/// Something that was said about a refund still has to be explained, and spending waits for it.
+/// An earlier Worker would take less for proof.
+const OPEN_REFUNDS: &str = "2+billing-v4";
+/// The same in the rows of an earlier build, whose stored cutoff may still allow spending.
+const EARLIER_OPEN_REFUNDS: &str = "2+billing-v3";
 
 fn version_of(book: &Billing) -> &'static str {
     match (book.has_stripe_links(), book.has_open_refunds()) {
@@ -48,7 +50,9 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         .to_array()?;
     // A later release can change any other table, so its marker is read alone.
     let version = match marker.first().map(|m| m.v.as_str()) {
-        Some(version @ (SCHEMA_VERSION | VERSION | LINKED | OPEN_REFUNDS)) => version,
+        Some(
+            version @ (SCHEMA_VERSION | VERSION | LINKED | EARLIER_OPEN_REFUNDS | OPEN_REFUNDS),
+        ) => version,
         _ => return Err(mismatch()),
     };
     #[derive(Deserialize)]
@@ -84,14 +88,15 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         {
             Ok(None)
         }
-        (VERSION | LINKED | OPEN_REFUNDS, Some(data)) => {
+        (VERSION | LINKED | EARLIER_OPEN_REFUNDS | OPEN_REFUNDS, Some(data)) => {
             let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
             let linked = book.has_stripe_links();
+            let earlier = version == EARLIER_OPEN_REFUNDS;
             if book.revision() == 0
-                || version != version_of(&book)
+                || version_of(&book) != if earlier { OPEN_REFUNDS } else { version }
                 || row.links != linked.then(|| book.stripe_link_count().to_string())
                 || row.revisions != book.revision().to_string()
-                || row.stop_at != Some(book.stop_at().to_string())
+                || (!earlier && row.stop_at != Some(book.stop_at().to_string()))
                 || row.posting.is_some_and(|key| {
                     key.strip_prefix("billing ")
                         .and_then(|n| n.parse::<u64>().ok())
@@ -155,8 +160,9 @@ pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), LedgerError> {
     }
     let gate: Gate = sql
         .exec(
-            "SELECT (SELECT v FROM gateway_meta WHERE k = 'billing_stop') AS stop",
-            None,
+            "SELECT (SELECT CASE (SELECT v FROM gateway_meta WHERE k = 'schema') WHEN ?1 THEN '0' ELSE v END
+                     FROM gateway_meta WHERE k = 'billing_stop') AS stop",
+            vec![EARLIER_OPEN_REFUNDS.into()],
         )?
         .one()?;
     if gate.stop.is_some_and(|stop| now >= stop) {
