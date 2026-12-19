@@ -21,6 +21,19 @@ const VERSION: &str = "2025-02-24.acacia";
 const MAX_BODY: usize = 262_144;
 const CENT: u64 = 10_000_000_000;
 
+/// Each of these can be the last change that ends a purchase without payment.
+const CLOSING: &[&str] = &[
+    "checkout.session.expired",
+    "checkout.session.async_payment_failed",
+    "customer.subscription.updated",
+    "customer.subscription.deleted",
+    "invoice.payment_failed",
+    "invoice.voided",
+    "invoice.marked_uncollectible",
+    "payment_intent.payment_failed",
+    "payment_intent.canceled",
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -274,7 +287,7 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         account,
         authorization: None,
     };
-    let (link, expected_seats): (StripeLink, Option<u64>) =
+    let (link, paid_seats, unpaid): (StripeLink, Option<u64>, Option<(TierId, u64)>) =
         gate.call("stripe/link", &key).await.map_err(|e| {
             if e.status >= 500 {
                 Reject::Unavailable
@@ -283,8 +296,17 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
             }
         })?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
-    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot, expected_seats).await?
-    else {
+    let expected = Seats {
+        paid: paid_seats,
+        unpaid: match unpaid {
+            Some((tier, seats)) => {
+                let price = config.prices.get(&tier).ok_or(Reject::Mismatch)?;
+                Some((price.as_str(), seats))
+            }
+            None => None,
+        },
+    };
+    let Some((change, returned)) = reconcile(&api, &link, kind, snapshot, expected).await? else {
         return Ok(());
     };
     let delivery = Notification {
@@ -323,8 +345,15 @@ fn single(list: &Value) -> Check<&Value> {
     }
 }
 
-fn price(item: &Value, link: &StripeLink) -> Check<()> {
-    match &link.price {
+/// What the subscription must show once this pending purchase is paid, or once it
+/// ends unpaid. Neither applies to a closed order.
+struct Seats<'a> {
+    paid: Option<u64>,
+    unpaid: Option<(&'a str, u64)>,
+}
+
+fn price(item: &Value, price: Option<&str>) -> Check<()> {
+    match price {
         Some(key) => fields(
             &item["price"],
             json!({
@@ -346,16 +375,22 @@ fn invoice_line(invoice: &Value, link: &StripeLink, cents: u64) -> Check<()> {
         }),
     )?;
     metadata(line, link)?;
-    price(line, link)
+    price(line, link.price.as_deref())
+}
+
+fn plan_item(subscription: &Value, key: Option<&str>, seats: u64) -> Check<()> {
+    let item = single(&subscription["items"])?;
+    fields(item, json!({"object":"subscription_item","quantity":seats}))?;
+    price(item, key)
 }
 
 async fn validate_purchase(
     api: &Api,
     link: &StripeLink,
     cents: u64,
-    expected_seats: Option<u64>,
+    paid_seats: Option<u64>,
     issuing: bool,
-) -> Check<Value> {
+) -> Check<(Value, Option<Value>)> {
     let customer = api.object("customers", "customer", &link.customer).await?;
     require(customer["metadata"]["gannet_account"] == link.account.as_str())?;
     let session = api
@@ -375,27 +410,66 @@ async fn validate_purchase(
         session["payment_intent"] == link.intent
             || (link.subscription.is_some() && session.get("payment_intent") == Some(&Value::Null)),
     )?;
-    if let Some(sub) = &link.subscription {
-        let subscription = api.object("subscriptions", "subscription", sub).await?;
-        fields(
-            &subscription,
-            json!({"customer":link.customer,"currency":"usd"}),
-        )?;
-        if let Some(quantity) = expected_seats {
-            require(subscription["latest_invoice"] == link.invoice)?;
-            metadata(&subscription, link)?;
-            if issuing {
-                require(subscription["status"] == "active")?;
-            }
-            let item = single(&subscription["items"])?;
-            fields(
-                item,
-                json!({"object":"subscription_item","quantity":quantity}),
-            )?;
-            price(item, link)?;
+    let Some(sub) = &link.subscription else {
+        return Ok((session, None));
+    };
+    let subscription = api.object("subscriptions", "subscription", sub).await?;
+    fields(
+        &subscription,
+        json!({"customer":link.customer,"currency":"usd"}),
+    )?;
+    if let Some(seats) = paid_seats {
+        require(subscription["latest_invoice"] == link.invoice)?;
+        metadata(&subscription, link)?;
+        if issuing {
+            require(subscription["status"] == "active")?;
         }
+        plan_item(&subscription, link.price.as_deref(), seats)?;
     }
-    Ok(session)
+    Ok((session, Some(subscription)))
+}
+
+/// A decline, an expired session and an uncollectible invoice can each still be
+/// followed by a payment. A void invoice with a canceled intent cannot. Only then
+/// does a purchase end unpaid, and any record that shows money is a mismatch.
+async fn ended_unpaid(
+    api: &Api,
+    link: &StripeLink,
+    (session, subscription): &(Value, Option<Value>),
+    invoice: &Value,
+    intent: &Value,
+    unpaid: Option<(&str, u64)>,
+) -> Check<bool> {
+    if !matches!(session["status"].as_str(), Some("expired" | "complete"))
+        || invoice["status"] != "void"
+        || intent["status"] != "canceled"
+    {
+        return Ok(false);
+    }
+    fields(session, json!({"payment_status":"unpaid"}))?;
+    fields(invoice, json!({"paid":false,"amount_paid":0}))?;
+    fields(intent, json!({"amount_received":0}))?;
+    match intent.get("latest_charge") {
+        Some(Value::Null) => {}
+        Some(id) => {
+            let charge = api.object("charges", "charge", name(id, "ch_")?).await?;
+            fields(
+                &charge,
+                json!({"payment_intent":link.intent,"paid":false,"amount_captured":0}),
+            )?;
+        }
+        None => return Err(Reject::Mismatch),
+    }
+    match (subscription, unpaid) {
+        (Some(subscription), Some((_, 0))) => Ok(matches!(
+            subscription["status"].as_str(),
+            Some("canceled" | "incomplete_expired")
+        )),
+        (Some(subscription), Some((price, seats))) => {
+            plan_item(subscription, Some(price), seats).map(|()| true)
+        }
+        _ => Ok(true),
+    }
 }
 
 async fn refund_event(
@@ -442,13 +516,15 @@ async fn reconcile(
     link: &StripeLink,
     kind: &str,
     snapshot: &Value,
-    expected_seats: Option<u64>,
+    expected: Seats<'_>,
 ) -> Check<Option<(Event, Amount)>> {
     metadata(snapshot, link)?;
     let cents = link.amount.pico() / CENT;
     require(amount(cents)? == link.amount)?;
     let issuing = matches!(kind, "invoice.paid" | "payment_intent.succeeded");
-    let session = validate_purchase(api, link, cents, expected_seats, issuing).await?;
+    let closing = CLOSING.contains(&kind);
+    let paid_seats = expected.paid.filter(|_| !closing);
+    let purchase = validate_purchase(api, link, cents, paid_seats, issuing).await?;
     // Receipt of a session or lifecycle notification never settles an invoice.
     let key = link.key.clone();
     match kind {
@@ -461,7 +537,9 @@ async fn reconcile(
                 json!({"object":"checkout.session","id":link.checkout,
                 "customer":link.customer,"invoice":link.invoice,"client_reference_id":key}),
             )?;
-            return Ok(None);
+            if !closing {
+                return Ok(None);
+            }
         }
         "customer.subscription.created"
         | "customer.subscription.updated"
@@ -471,7 +549,9 @@ async fn reconcile(
                 snapshot,
                 json!({"object":"subscription","id":link.subscription,"customer":link.customer}),
             )?;
-            return Ok(None);
+            if !closing {
+                return Ok(None);
+            }
         }
         "invoice.paid"
         | "invoice.payment_failed"
@@ -528,25 +608,38 @@ async fn reconcile(
         &intent,
         json!({"customer":link.customer,"currency":"usd","invoice":link.invoice,"amount":cents}),
     )?;
+    if closing {
+        let ended = ended_unpaid(api, link, &purchase, &invoice, &intent, expected.unpaid).await?;
+        match kind {
+            // Refuse the delivery so that it repeats until every record is final.
+            "checkout.session.expired" => require(ended)?,
+            "invoice.voided"
+            | "invoice.marked_uncollectible"
+            | "invoice.payment_failed"
+            | "payment_intent.payment_failed"
+            | "payment_intent.canceled" => {
+                fields(&invoice, json!({"paid":false,"amount_paid":0}))?;
+                require(
+                    matches!(
+                        invoice["status"].as_str(),
+                        Some("open" | "void" | "uncollectible")
+                    ) && matches!(
+                        intent["status"].as_str(),
+                        Some("requires_payment_method" | "canceled")
+                    ) && intent["amount_received"] == 0,
+                )?;
+                // A declined wallet order holds no seat or plan and may recover.
+                if !ended && link.subscription.is_some() {
+                    return Ok(None);
+                }
+            }
+            _ if !ended => return Ok(None),
+            _ => {}
+        }
+        return Ok(Some((Event::Failed { key }, Amount::ZERO)));
+    }
     match kind {
         "invoice.finalized" | "payment_intent.processing" => return Ok(None),
-        "invoice.voided"
-        | "invoice.marked_uncollectible"
-        | "invoice.payment_failed"
-        | "payment_intent.payment_failed"
-        | "payment_intent.canceled" => {
-            fields(&invoice, json!({"paid":false,"amount_paid":0}))?;
-            require(
-                matches!(
-                    invoice["status"].as_str(),
-                    Some("open" | "void" | "uncollectible")
-                ) && matches!(
-                    intent["status"].as_str(),
-                    Some("requires_payment_method" | "canceled")
-                ) && intent["amount_received"] == 0,
-            )?;
-            return Ok(Some((Event::Failed { key }, Amount::ZERO)));
-        }
         "invoice.paid" => fields(
             snapshot,
             json!({"paid":true,"status":"paid","amount_paid":cents,"charge":link.charge}),
@@ -558,7 +651,7 @@ async fn reconcile(
         _ => {}
     }
     fields(
-        &session,
+        &purchase.0,
         json!({"status":"complete","payment_status":"paid"}),
     )?;
     fields(

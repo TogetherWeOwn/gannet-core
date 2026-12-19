@@ -153,6 +153,10 @@ impl Billing {
             Event::Failed { key } => {
                 let order = next.orders.get_mut(key).ok_or(Error::NotFound)?;
                 if order.invoice.state == State::Pending {
+                    // Money already seen for this order contradicts an unpaid end.
+                    if order.settlement.is_some() || order.invoice.refund != Amount::ZERO {
+                        return Err(Error::Conflict);
+                    }
                     order.invoice.state = State::Failed;
                     if matches!(order.purchase, Purchase::Reload { .. }) {
                         next.reload.pending = false;

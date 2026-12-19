@@ -65,12 +65,13 @@ impl Billing {
     }
 
     /// An add-on line bills only the extra seats. Compare the subscription
-    /// with the resulting total before granting. After payment, a later invoice
-    /// can legitimately replace that total without invalidating old receipts.
+    /// with the resulting total before granting. Once the order is closed, a
+    /// later invoice can legitimately replace that total. A late payment for a
+    /// failed order grants nothing and must still be recorded for review.
     pub fn stripe_purchase(&self, key: &str) -> Option<(StripeLink, Option<u64>)> {
         let order = self.orders.get(key)?;
         let link = order.stripe.as_ref()?;
-        let expected = if order.payment.is_some() || link.subscription.is_none() {
+        let expected = if order.invoice.state != State::Pending || link.subscription.is_none() {
             None
         } else if let Purchase::AddSeats { seats } = order.purchase {
             Some(self.subscription?.seats.checked_add(seats)?)
@@ -78,6 +79,22 @@ impl Billing {
             Some(link.quantity)
         };
         Some((link.clone(), expected))
+    }
+
+    /// The plan the processor must still bill if this pending purchase ends
+    /// unpaid. Zero seats means its own new subscription must have ended. A
+    /// renewal or wallet order leaves no seat to compare.
+    pub fn stripe_unpaid(&self, key: &str) -> Option<(TierId, u64)> {
+        let order = self.orders.get(key)?;
+        match (order.invoice.state, order.purchase, self.subscription) {
+            (State::Pending, Purchase::Subscribe { tier, .. }, _) => Some((tier, 0)),
+            (
+                State::Pending,
+                Purchase::AddSeats { .. } | Purchase::Upgrade { .. },
+                Some(current),
+            ) => Some((current.tier, current.seats)),
+            _ => None,
+        }
     }
 
     pub fn has_stripe_links(&self) -> bool {

@@ -900,3 +900,99 @@ fn a_client_that_omits_the_credit_must_quote_again() {
         (done.stock, money(5000))
     );
 }
+
+#[test]
+fn an_unpaid_addition_returns_its_seat_once_and_a_late_payment_waits_for_review() {
+    let mut a = Account::new();
+    let first = StripeLink {
+        tier: Some(Usd100),
+        price: Some("price_team".into()),
+        subscription: Some("sub_team".into()),
+        amount: money(10000),
+        ..stripe_topup("first")
+    };
+    let subscribe = Purchase::Subscribe {
+        tier: Usd100,
+        seats: 1,
+    };
+    a.checkout("first", subscribe, 10000, 10500, 0);
+    a.register(&first).unwrap();
+    assert_eq!(a.book.stripe_unpaid("first"), Some((Usd100, 0)));
+    a.deliver(Some(&first), "evt_first", payment(&first, 320, true))
+        .unwrap();
+    assert_eq!(a.book.stripe_unpaid("first"), None);
+    a.ctx.now_ms += TERM_MS / 2;
+    a.checkout("add", Purchase::AddSeats { seats: 1 }, 5000, 5250, 0);
+    let addition = StripeLink {
+        tier: first.tier,
+        price: first.price.clone(),
+        subscription: first.subscription.clone(),
+        amount: money(5000),
+        ..stripe_topup("add")
+    };
+    a.register(&addition).unwrap();
+    assert_eq!(a.book.stripe_unpaid("add"), Some((Usd100, 1)));
+    let upgrade = Purchase::Upgrade { tier: Usd250 };
+    // The checkout window passes many times over. Time alone returns nothing.
+    for _ in 0..5 {
+        a.ctx.now_ms += 1_800_000;
+        assert_eq!(a.owner(Action::View).unwrap().stock.units, 2);
+        assert_eq!(
+            a.owner(Action::Quote { purchase: upgrade }).unwrap_err(),
+            Error::Pending
+        );
+    }
+    let failed = Event::Failed { key: "add".into() };
+    for delivery in ["evt_expired", "evt_expired", "evt_voided"] {
+        let v = a
+            .deliver(Some(&addition), delivery, failed.clone())
+            .unwrap();
+        assert_eq!((v.stock.units, v.seats, v.review), (1, 1, false));
+    }
+    let quote = a.quote(upgrade);
+    a.confirm("up", upgrade, quote).unwrap();
+    a.pay("up", quote.due.pico() / 10_000_000_000, 500);
+    // The subscription now belongs to the upgrade. The late payment must still be recorded.
+    assert_eq!(a.book.stripe_purchase("add").unwrap().1, None);
+    for delivery in ["evt_late", "evt_late", "evt_later"] {
+        let v = a
+            .deliver(Some(&addition), delivery, payment(&addition, 175, true))
+            .unwrap();
+        assert_eq!((v.stock.units, v.seats, v.review), (1, 1, true));
+        assert_eq!(v.monthly, quote.grant);
+    }
+    assert_eq!(a.book.report().unwrap().suspense_pico, 50_000_000_000_000);
+}
+
+#[test]
+fn an_order_with_settled_money_cannot_close_as_unpaid() {
+    let mut a = Account::new();
+    let link = StripeLink {
+        tier: Some(Usd100),
+        price: Some("price_team".into()),
+        subscription: Some("sub_team".into()),
+        amount: money(10000),
+        ..stripe_topup("seat")
+    };
+    let subscribe = Purchase::Subscribe {
+        tier: Usd100,
+        seats: 1,
+    };
+    a.checkout("seat", subscribe, 10000, 10500, 0);
+    a.register(&link).unwrap();
+    let settled = Event::Settled {
+        key: "seat".into(),
+        payment: link.intent.clone(),
+        net: money(9680),
+    };
+    a.deliver(Some(&link), "evt_settled", settled).unwrap();
+    let failed = Event::Failed { key: "seat".into() };
+    assert_eq!(
+        a.deliver(Some(&link), "evt_expired", failed).unwrap_err(),
+        Error::Conflict
+    );
+    let v = a
+        .deliver(Some(&link), "evt_paid", payment(&link, 320, true))
+        .unwrap();
+    assert_eq!((v.stock.units, v.monthly), (1, money(10500)));
+}
