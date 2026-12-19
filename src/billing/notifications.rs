@@ -158,12 +158,17 @@ impl Billing {
                         return Err(Error::Conflict);
                     }
                     order.invoice.state = State::Failed;
-                    if matches!(order.purchase, Purchase::Reload { .. }) {
-                        next.reload.pending = false;
-                        next.reload.declines += 1;
-                        if next.reload.declines >= 3 {
-                            next.reload.enabled = false;
+                    match order.purchase {
+                        Purchase::Reload { .. } => {
+                            next.reload.pending = false;
+                            next.reload.declines += 1;
+                            if next.reload.declines >= 3 {
+                                next.reload.enabled = false;
+                            }
                         }
+                        // The paid term is already over and nothing follows it.
+                        Purchase::Renew { .. } => next.end_plan(&mut ctx),
+                        _ => {}
                     }
                 }
             }
@@ -334,10 +339,7 @@ impl Billing {
         self.boundaries.insert(key.to_owned(), end);
         ctx.balance.monthly = Amount::ZERO;
         if matches!(sub.next, Next::Cancel) {
-            self.subscription = None;
-            self.generation += 1;
-            self.reload.enabled = false;
-            ctx.burst_enabled = false;
+            self.end_plan(ctx);
         } else {
             let tier = match sub.next {
                 Next::Downgrade(tier) => tier,
@@ -347,6 +349,13 @@ impl Billing {
             self.open(ctx, key, Purchase::Renew { tier }, quote)?;
         }
         Ok(())
+    }
+
+    fn end_plan(&mut self, ctx: &mut Context) {
+        self.subscription = None;
+        self.generation += 1;
+        self.reload.enabled = false;
+        ctx.burst_enabled = false;
     }
 
     fn fulfill(&mut self, ctx: &mut Context, order: &mut Order) -> Result<(), Error> {

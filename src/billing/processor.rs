@@ -82,12 +82,14 @@ impl Billing {
     }
 
     /// The plan the processor must still bill if this pending purchase ends
-    /// unpaid. Zero seats means its own new subscription must have ended. A
-    /// renewal or wallet order leaves no seat to compare.
+    /// unpaid. Zero seats means that the subscription itself must have ended. That
+    /// holds for a new plan and for a renewal. A wallet order has no seat to compare.
     pub fn stripe_unpaid(&self, key: &str) -> Option<(TierId, u64)> {
         let order = self.orders.get(key)?;
         match (order.invoice.state, order.purchase, self.subscription) {
-            (State::Pending, Purchase::Subscribe { tier, .. }, _) => Some((tier, 0)),
+            (State::Pending, Purchase::Subscribe { tier, .. } | Purchase::Renew { tier }, _) => {
+                Some((tier, 0))
+            }
             (
                 State::Pending,
                 Purchase::AddSeats { .. } | Purchase::Upgrade { .. },
