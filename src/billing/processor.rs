@@ -179,33 +179,68 @@ impl Billing {
         self.commit(next, ctx)
     }
 
+    /// `charge_returned` is the cumulative return on the charge, from a verified read.
+    /// It counts by itself. A new total is kept and stops new spend even when the
+    /// event that carried it has to wait, or could not be read. The second value then
+    /// says why the processor must repeat the delivery.
     pub fn notify_stripe(
         &mut self,
         ctx: &Context,
-        link: StripeLink,
-        mut input: Notification,
-        charge_refunded: Amount,
-    ) -> Result<View, Error> {
-        let (key, payment) = input.event.invoice().ok_or(Error::Invalid)?;
+        link: &StripeLink,
+        input: Option<Notification>,
+        charge_returned: Amount,
+    ) -> Result<(View, Option<Error>), Error> {
+        let order = self.orders.get(&link.key).ok_or(Error::NotFound)?;
+        let known = order.returned();
+        // A lower total is an older read. It never proves that money came back.
         if link.account != ctx.account
-            || link.key != key
-            || payment.is_some_and(|id| id != link.intent)
-            || self.stripe_link(key) != Some(&link)
+            || order.stripe.as_ref() != Some(link)
+            || charge_returned > link.amount
+            || charge_returned < known
         {
             return Err(Error::Conflict);
         }
-        // Recheck the processor total inside the writer. Two individually
-        // plausible refunds must not debit more than the charge has returned.
+        let mut next = self.clone();
+        next.orders
+            .get_mut(&link.key)
+            .ok_or(Error::NotFound)?
+            .processor_returned = charge_returned;
+        let applied = match input {
+            Some(input) => next.apply_stripe(ctx, link, input, charge_returned),
+            None => Err(Error::Conflict),
+        };
+        // A refused event and a replay both leave the revision where it was.
+        if charge_returned > known && next.revision == self.revision {
+            let view = self.commit(next, ctx)?;
+            return Ok((view, applied.err()));
+        }
+        let view = applied?;
+        *self = next;
+        Ok((view, None))
+    }
+
+    fn apply_stripe(
+        &mut self,
+        ctx: &Context,
+        link: &StripeLink,
+        mut input: Notification,
+        charge_returned: Amount,
+    ) -> Result<View, Error> {
+        let (key, payment) = input.event.invoice().ok_or(Error::Invalid)?;
+        if link.key != key || payment.is_some_and(|id| id != link.intent) {
+            return Err(Error::Conflict);
+        }
+        // Two individually plausible refunds must not debit more than the charge
+        // has returned. Any other event waits until refunds explain all of it.
         let prior = self.orders.get(key).ok_or(Error::NotFound)?.invoice.refund;
-        let reconciled = match &input.event {
+        let refunded = match &input.event {
             Event::Refund { refund, amount, .. } if !self.refunds.contains_key(refund) => {
                 prior.checked_add(*amount)?
             }
             _ => prior,
         };
-        if charge_refunded > link.amount
-            || reconciled > charge_refunded
-            || (reconciled != charge_refunded && !matches!(input.event, Event::Refund { .. }))
+        if refunded > charge_returned
+            || (refunded != charge_returned && !matches!(input.event, Event::Refund { .. }))
         {
             return Err(Error::Conflict);
         }

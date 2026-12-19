@@ -103,14 +103,14 @@ impl Account {
         let result = match link {
             Some(link) => self
                 .book
-                .notify_stripe(&self.ctx, link.clone(), input, returned),
-            None => self.book.notify(&self.ctx, input),
+                .notify_stripe(&self.ctx, link, Some(input), returned),
+            None => self.book.notify(&self.ctx, input).map(|view| (view, None)),
         };
-        match &result {
-            Ok(view) => self.save(view),
-            Err(_) => assert_eq!(before, serde_json::to_vec(&self.book).unwrap()),
-        }
-        result
+        let (view, refused) = result.inspect_err(|_| {
+            assert_eq!(before, serde_json::to_vec(&self.book).unwrap());
+        })?;
+        self.save(&view);
+        refused.map_or(Ok(view), Err)
     }
 
     fn register(&mut self, link: &StripeLink) -> Result<View, Error> {

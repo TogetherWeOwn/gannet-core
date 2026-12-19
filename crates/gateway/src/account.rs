@@ -807,14 +807,34 @@ impl Account {
                 Ok(json(200, &link)?)
             }
             "stripe/apply" if crate::synthetic(&self.env) => {
-                let (link, event, returned): (StripeLink, Notification, Amount) =
+                let (link, event, returned): (StripeLink, Option<Notification>, Amount) =
                     from_wire(body.as_bytes())?;
-                let view = self.tx(move || {
-                    let reference = Some(format!("event {}", event.delivery));
-                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
-                        book.notify_stripe(ctx, link, event, returned)
-                    })
+                let (view, refused) = self.tx(move || {
+                    let reference = match &event {
+                        Some(event) => format!("event {}", event.delivery),
+                        None => format!("charge {}", link.charge),
+                    };
+                    let mut refused = None;
+                    let view = billing::apply(
+                        &sql,
+                        &ledger,
+                        id,
+                        now,
+                        false,
+                        Some(reference),
+                        |book, ctx| {
+                            let (view, error) = book.notify_stripe(ctx, &link, event, returned)?;
+                            refused = error;
+                            Ok(view)
+                        },
+                    )?;
+                    Ok((view, refused))
                 })?;
+                // A new return is stored even when its event is refused. The refusal
+                // still has to reach the processor, so that it repeats the delivery.
+                if let Some(error) = refused {
+                    return Err(Fail::Http(409, error.code()));
+                }
                 Ok(json(200, &view)?)
             }
             "billing/event" if crate::synthetic(&self.env) => {

@@ -189,6 +189,14 @@ struct Order {
     payment: Option<Payment>,
     settlement: Option<(String, Amount)>,
     generation: u64,
+    /// The highest cumulative return that a verified read of the charge showed. The
+    /// refunds that explain it can arrive later.
+    #[serde(default, skip_serializing_if = "none_returned")]
+    processor_returned: Amount,
+}
+
+fn none_returned(amount: &Amount) -> bool {
+    *amount == Amount::ZERO
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -296,10 +304,9 @@ impl Billing {
     }
 
     fn review(&self) -> bool {
-        self.orders.values().any(|o| {
-            o.invoice.state == State::Review
-                || (o.invoice.refund != Amount::ZERO && o.payment.is_none())
-        })
+        self.orders
+            .values()
+            .any(|o| o.invoice.state == State::Review || o.unmatched())
     }
 
     /// Zero freezes spending immediately. The gateway materializes this field
@@ -506,6 +513,7 @@ impl Billing {
                 payment: None,
                 settlement: None,
                 generation: self.generation,
+                processor_returned: Amount::ZERO,
             },
         );
         Ok(())

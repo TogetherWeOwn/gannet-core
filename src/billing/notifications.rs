@@ -104,11 +104,11 @@ impl Billing {
                     totals.pending_net += net;
                 }
             }
-            if i.state == State::Review || (i.refund != Amount::ZERO && order.payment.is_none()) {
+            if i.state == State::Review || order.unmatched() {
                 if order.payment.is_some() && i.grant == Amount::ZERO {
                     totals.suspense_pico += pico(i.due);
                 }
-                totals.suspense_pico -= pico(i.refund);
+                totals.suspense_pico -= pico(order.returned());
             }
         }
         Ok(totals)
@@ -372,7 +372,12 @@ impl Billing {
         }
         // A failed checkout already surrendered its seat. A decline cannot be
         // revived to circumvent a reload cap. Manual wallet payments can recover.
-        if self.review() || (failed && !matches!(order.purchase, Purchase::Topup { .. })) {
+        // A return that still waits for its refund clears by itself, and spending
+        // is stopped until then. It must not send this payment to review for good.
+        let in_review = |o: &Order| o.invoice.state == State::Review;
+        if self.orders.values().any(in_review)
+            || (failed && !matches!(order.purchase, Purchase::Topup { .. }))
+        {
             invoice.state = State::Review;
             return Ok(());
         }
@@ -443,6 +448,17 @@ impl Billing {
 }
 
 impl Order {
+    /// The most that is known to have gone back, recorded here or at the processor.
+    pub(super) fn returned(&self) -> Amount {
+        self.processor_returned.max(self.invoice.refund)
+    }
+
+    /// Money went back and the records do not explain it yet.
+    pub(super) fn unmatched(&self) -> bool {
+        let refund = self.invoice.refund;
+        self.returned() > refund || (refund != Amount::ZERO && self.payment.is_none())
+    }
+
     fn reverse(&mut self, ctx: &mut Context, amount: Amount) -> Result<(), Error> {
         let invoice = &mut self.invoice;
         if cents(amount)? == 0 || invoice.refund.checked_add(amount)? > invoice.due {

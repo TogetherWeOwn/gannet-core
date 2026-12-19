@@ -309,14 +309,20 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
     let Some((change, returned)) = reconcile(&api, &link, kind, snapshot, expected).await? else {
         return Ok(());
     };
-    let delivery = Notification {
+    // The account must learn of a return even when its event cannot be used.
+    let (event, rejected) = match change {
+        Ok(event) => (Some(event), None),
+        Err(reject) if returned == Amount::ZERO => return Err(reject),
+        Err(reject) => (None, Some(reject)),
+    };
+    let delivery = event.map(|event| Notification {
         account: link.account.clone(),
         currency: "USD".into(),
         price_version: PRICE_VERSION.into(),
         delivery: event_id.to_owned(),
-        event: change,
+        event,
         clock_ms: None,
-    };
+    });
     let input =
         serde_json::to_string(&(link, delivery, returned)).map_err(|_| Reject::Malformed)?;
     let response = inventory::dispatch(gate, "stripe/apply", input)
@@ -324,6 +330,9 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         .map_err(|_| Reject::Unavailable)?;
     if response.status_code() >= 500 {
         return Err(Reject::Unavailable);
+    }
+    if let Some(reject) = rejected {
+        return Err(reject);
     }
     require(response.status_code() == 200)
 }
@@ -511,13 +520,17 @@ async fn refund_event(
     })
 }
 
+/// The event to apply, and the cumulative return on the charge. The second does not
+/// depend on the first.
+type Observed = (Check<Event>, Amount);
+
 async fn reconcile(
     api: &Api,
     link: &StripeLink,
     kind: &str,
     snapshot: &Value,
     expected: Seats<'_>,
-) -> Check<Option<(Event, Amount)>> {
+) -> Check<Option<Observed>> {
     metadata(snapshot, link)?;
     let cents = link.amount.pico() / CENT;
     require(amount(cents)? == link.amount)?;
@@ -636,7 +649,7 @@ async fn reconcile(
             _ if !ended => return Ok(None),
             _ => {}
         }
-        return Ok(Some((Event::Failed { key }, Amount::ZERO)));
+        return Ok(Some((Ok(Event::Failed { key }), Amount::ZERO)));
     }
     match kind {
         "invoice.finalized" | "payment_intent.processing" => return Ok(None),
@@ -662,16 +675,6 @@ async fn reconcile(
         &intent,
         json!({"status":"succeeded","latest_charge":link.charge,"amount_received":cents}),
     )?;
-    paid_event(api, link, kind, snapshot, cents).await.map(Some)
-}
-
-async fn paid_event(
-    api: &Api,
-    link: &StripeLink,
-    kind: &str,
-    snapshot: &Value,
-    cents: u64,
-) -> Check<(Event, Amount)> {
     let charge = api.object("charges", "charge", &link.charge).await?;
     metadata(&charge, link)?;
     fields(
@@ -680,6 +683,21 @@ async fn paid_event(
         "payment_intent":link.intent,"currency":"usd","amount":cents,"amount_captured":cents,
         "status":"succeeded","paid":true,"captured":true}),
     )?;
+    let refunded = charge["amount_refunded"].as_u64().ok_or(Reject::Mismatch)?;
+    require(refunded <= cents && charge["refunded"] == (refunded == cents))?;
+    let change = paid_event(api, link, kind, snapshot, &charge, refunded).await;
+    Ok(Some((change, amount(refunded)?)))
+}
+
+async fn paid_event(
+    api: &Api,
+    link: &StripeLink,
+    kind: &str,
+    snapshot: &Value,
+    charge: &Value,
+    refunded: u64,
+) -> Check<Event> {
+    let cents = link.amount.pico() / CENT;
     let txn = name(&charge["balance_transaction"], "txn_")?;
     let balance = api
         .object("balance_transactions", "balance_transaction", txn)
@@ -695,16 +713,15 @@ async fn paid_event(
         Some("available") => true,
         _ => return Err(Reject::Mismatch),
     };
-    let refunded = charge["amount_refunded"].as_u64().ok_or(Reject::Mismatch)?;
-    require(refunded <= cents && charge["refunded"] == (refunded == cents))?;
     let key = link.key.clone();
     let payment = link.intent.clone();
-    let change = match kind {
+    match kind {
         "refund.created" | "refund.updated" => refund_event(api, link, snapshot, refunded).await,
-        "charge.refunded" => {
-            let item = single(&charge["refunds"])?;
-            refund_event(api, link, item, refunded).await
-        }
+        "charge.refunded" => match single(&charge["refunds"]) {
+            Ok(item) => refund_event(api, link, item, refunded).await,
+            // Each refund has its own notice. This one is accepted once they are all in.
+            Err(_) => Ok(Event::Pending { key }),
+        },
         "charge.updated" => {
             require(settled)?;
             Ok(Event::Settled {
@@ -721,6 +738,5 @@ async fn paid_event(
             settled,
         }),
         _ => Err(Reject::Mismatch),
-    }?;
-    Ok((change, amount(refunded)?))
+    }
 }
