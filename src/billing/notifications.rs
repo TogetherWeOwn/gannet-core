@@ -4,6 +4,7 @@ use super::{
     Amount, Billing, CENT, Context, Error, Next, Order, PRICE_VERSION, Payment, Purchase, Quote,
     State, Subscription, TERM_MS, View, cents, check_key, period,
 };
+use crate::money::Total;
 use crate::receipt::AccountId;
 
 /// A normalized fixture or a verified processor observation.
@@ -67,53 +68,49 @@ impl Event {
     }
 }
 
+/// Cash over the account's whole history. Payments and balances keep the `Amount` limit. A
+/// sum of them does not, so it can never refuse the next payment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
-    pub gross: Amount,
-    pub fees: Amount,
-    pub refunds: Amount,
-    pub pending_net: Amount,
+    pub gross: Total,
+    pub fees: Total,
+    pub refunds: Total,
+    pub pending_net: Total,
     #[serde(serialize_with = "signed")]
-    pub net_pico: i64,
+    pub net_pico: i128,
     #[serde(serialize_with = "signed")]
-    pub suspense_pico: i64,
+    pub suspense_pico: i128,
 }
 
 // Signed totals stay decimal strings through the Worker binding.
-fn signed<S: serde::Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+fn signed<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(value)
 }
 
 impl Billing {
     pub fn report(&self) -> Result<Report, Error> {
+        let pico = |amount: Amount| i128::from(amount.pico());
         let mut totals = Report::default();
         for order in self.orders.values() {
             let i = &order.invoice;
-            totals.refunds = totals.refunds.checked_add(i.refund)?;
+            totals.refunds += i.refund;
+            totals.net_pico -= pico(i.refund);
             if let Some(p) = &order.payment {
-                totals.gross = totals.gross.checked_add(i.due)?;
-                totals.fees = totals.fees.checked_add(p.fee)?;
+                let net = i.due.checked_sub(p.fee).ok_or(Error::Invalid)?;
+                totals.gross += i.due;
+                totals.fees += p.fee;
+                totals.net_pico += pico(net);
                 if !i.settled {
-                    totals.pending_net = totals
-                        .pending_net
-                        .checked_add(i.due.checked_sub(p.fee).ok_or(Error::Invalid)?)?;
+                    totals.pending_net += net;
                 }
             }
             if i.state == State::Review || (i.refund != Amount::ZERO && order.payment.is_none()) {
-                let pending = if order.payment.is_some() && i.grant == Amount::ZERO {
-                    i.due.pico() as i64
-                } else {
-                    0
-                };
-                totals.suspense_pico = totals
-                    .suspense_pico
-                    .checked_add(pending - i.refund.pico() as i64)
-                    .ok_or(Error::Overflow)?;
+                if order.payment.is_some() && i.grant == Amount::ZERO {
+                    totals.suspense_pico += pico(i.due);
+                }
+                totals.suspense_pico -= pico(i.refund);
             }
         }
-        totals.net_pico = (totals.gross.pico() as i64 - totals.fees.pico() as i64)
-            .checked_sub(totals.refunds.pico() as i64)
-            .ok_or(Error::Overflow)?;
         Ok(totals)
     }
 
@@ -247,7 +244,6 @@ impl Billing {
             }
         }
         next.deliveries.insert(input.delivery, input.event);
-        next.report()?;
         self.commit(next, &ctx)
     }
 

@@ -4,12 +4,16 @@ use gannet_core::billing::{
     StripeLink, TERM_MS, View, wallet,
 };
 use gannet_core::catalog::PRICE_VERSION;
-use gannet_core::money::Amount;
+use gannet_core::money::{Amount, Total};
 use gannet_core::plan::TierId::{self, *};
 use gannet_core::receipt::{AccountId, Balance};
 
 fn money(cents: u64) -> Amount {
     Amount::from_pico(cents * 10_000_000_000).unwrap()
+}
+
+fn total(cents: u64) -> Total {
+    money(cents).into()
 }
 
 struct Account {
@@ -346,7 +350,7 @@ fn payment_and_refund_links_are_unique_in_either_order() {
         let totals = a.book.report().unwrap();
         assert_eq!(
             (totals.gross, totals.fees, totals.refunds),
-            (money(20000), money(610), money(20000))
+            (total(20000), total(610), total(20000))
         );
         assert_eq!(totals.net_pico, -6_100_000_000_000);
         a.checkout("b", purchase, 20000, 20400, 0);
@@ -516,7 +520,7 @@ fn stripe_reopens_one_order_across_checkout_payment_settlement_and_refund() {
     let retry = a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
     assert_eq!(first.stock, retry.stock);
     assert_eq!(retry.wallet, money(20400));
-    assert_eq!(a.book.report().unwrap().pending_net, money(19390));
+    assert_eq!(a.book.report().unwrap().pending_net, total(19390));
     let available = payment(&link, 610, true);
     let repeated = a
         .deliver(Some(&link), "evt_paid", available.clone())
@@ -538,7 +542,7 @@ fn stripe_reopens_one_order_across_checkout_payment_settlement_and_refund() {
     let report = a.book.report().unwrap();
     assert_eq!(
         (report.gross, report.fees, report.pending_net),
-        (money(20000), money(610), money(0))
+        (total(20000), total(610), total(0))
     );
     let refund = Event::Refund {
         key: link.key.clone(),
@@ -618,7 +622,7 @@ fn stripe_rejects_rebinding_and_other_routes_cannot_claim_its_intent() {
             .unwrap_err(),
         Error::Conflict
     );
-    assert_eq!(a.book.report().unwrap().gross, money(0));
+    assert_eq!(a.book.report().unwrap().gross, total(0));
     assert_eq!(a.register(&other).unwrap().wallet, money(0));
 }
 
@@ -712,7 +716,7 @@ fn stripe_addition_must_reference_the_paid_subscription_and_grants_once() {
         assert_eq!((v.monthly, v.seats, v.stock.units), (money(15750), 2, 2));
     }
     assert_eq!(a.book.stripe_purchase("second").unwrap().1, None);
-    assert_eq!(a.book.report().unwrap().gross, money(15000));
+    assert_eq!(a.book.report().unwrap().gross, total(15000));
 }
 
 #[test]
@@ -750,7 +754,7 @@ fn stripe_refund_total_is_rechecked_in_the_writer() {
             .unwrap_err(),
         Error::Conflict
     );
-    assert_eq!(a.book.report().unwrap().refunds, money(10000));
+    assert_eq!(a.book.report().unwrap().refunds, total(10000));
     assert_eq!(
         a.observe(Some(&link), "evt_paid", paid.clone(), money(0))
             .unwrap_err(),
