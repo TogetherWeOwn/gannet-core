@@ -10,12 +10,13 @@ import { t6_cancel_admission } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { storageCompatibility } from './compatibility.mjs';
 import * as T5 from './access.mjs';
+import { t5_web } from './web.mjs';
 import * as T10 from './burst.mjs';
 import * as T7M from './members.mjs';
 import * as T5O from './owner.mjs';
 import { startProvider, now } from './provider.mjs';
 import { billing } from './billing.mjs';
-import { ROOT, Runtime, BILLING_OWNER_KEY, SYSTEM_KEY, call, system } from './runtime.mjs';
+import { ROOT, Runtime, BILLING_OWNER_KEY, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
 
 const { values: opt } = parseArgs({
   options: {
@@ -29,7 +30,7 @@ const OUT = path.resolve(opt.out);
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 const PROVIDER_PORT = 18788;
-const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, BILLING_OWNER_KEY };
+const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY, BILLING_OWNER_KEY };
 const only = opt.only ? new Set(opt.only.split(',')) : null;
 const want = (name) => !only || only.has(name);
 
@@ -138,7 +139,7 @@ try {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
     }
-    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium]) {
+    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium, t5_web]) {
       if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);
@@ -152,6 +153,10 @@ try {
     exact.vars = { ...VARS, GANNET_MODE: 'non-synthetic' };
     await exact.restart();
     await runCase(exact, 'direct', 't10_rr5_outside_synthetic_mode', T10.t10_rr5_outside_synthetic_mode, provider);
+    await runCase(exact, 'direct', 'web_outside_synthetic_mode', async (t) => {
+      const r = await web(t.base(), 'dashboard', t.acct('web'), { by: 'alice', generation: '0' });
+      t.check('web routes are synthetic only', r.status === 404 && r.json?.error === 'no_route', r.status);
+    }, provider);
     exact.vars = VARS;
     await exact.restart();
   }
@@ -206,7 +211,7 @@ const summary = {
 fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify({ summary, results }, null, 1));
 fs.writeFileSync(path.join(OUT, 'provider-log.json'), JSON.stringify(provider.log));
 
-// Credentials stay out of evidence: neither this run's system key nor any API key token
+// Credentials stay out of evidence: neither this run's signing keys nor any API key token
 // may appear in a file this run wrote, the persisted SQLite files included.
 const TOKEN = /gnt\.[a-z0-9_-]{1,64}\.[0-9a-f]{24}\.[0-9a-f]{64}/;
 const leaks = [];
@@ -214,7 +219,7 @@ for (const f of fs.readdirSync(OUT, { recursive: true })) {
   const file = path.join(OUT, f);
   if (!fs.statSync(file).isFile()) continue;
   const bytes = fs.readFileSync(file).toString('latin1');
-  if (bytes.includes(SYSTEM_KEY) || bytes.includes(BILLING_OWNER_KEY) || TOKEN.test(bytes)) leaks.push(f);
+  if (bytes.includes(SYSTEM_KEY) || bytes.includes(WEB_KEY) || bytes.includes(BILLING_OWNER_KEY) || TOKEN.test(bytes)) leaks.push(f);
 }
 summary.credential_scan = { files: fs.readdirSync(OUT, { recursive: true }).length, leaks };
 if (leaks.length) summary.failed.push('credential_scan');

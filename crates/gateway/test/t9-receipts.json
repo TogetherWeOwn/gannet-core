@@ -1,0 +1,117 @@
+[
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "east",
+    "request": "a",
+    "event": "vm-settle:ca978112ca1bbdcafac231b39a23dc4d",
+    "sequence": 4,
+    "recorded_at_ms": 1797637571609,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "status": "settled",
+    "lines": [
+      {
+        "meter": "machine_seconds",
+        "quantity": 1,
+        "unit_price": "0.100000000000",
+        "per": "hour",
+        "amount": "0.000027777777"
+      }
+    ],
+    "charged": {
+      "monthly": "0.000027777777",
+      "wallet": "0.000000000000",
+      "total": "0.000027777777"
+    },
+    "released": {
+      "monthly": "0.000000000000",
+      "wallet": "0.000000000000",
+      "total": "0.000000000000"
+    },
+    "balance": {
+      "monthly": "19.999972222223",
+      "wallet": "1.000000000000",
+      "held": "0.000000000000",
+      "spendable": "20.999972222223"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "east",
+    "request": "b",
+    "event": "vm-settle:3e23e8160039594a33894f6564e1b134",
+    "sequence": 6,
+    "recorded_at_ms": 1797637571618,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "status": "settled",
+    "lines": [
+      {
+        "meter": "machine_seconds",
+        "quantity": 1,
+        "unit_price": "0.100000000000",
+        "per": "hour",
+        "amount": "0.000027777777"
+      }
+    ],
+    "charged": {
+      "monthly": "0.000027777777",
+      "wallet": "0.150000000000",
+      "total": "0.150027777777"
+    },
+    "released": {
+      "monthly": "0.000000000000",
+      "wallet": "0.000000000000",
+      "total": "0.000000000000"
+    },
+    "balance": {
+      "monthly": "19.999944444446",
+      "wallet": "0.850000000000",
+      "held": "0.000000000000",
+      "spendable": "20.849944444446"
+    },
+    "computer_fee": {
+      "start": "0.150000000000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "east",
+    "request": "more",
+    "event": "vm-day:187897ce0afcf20b50ba2b37dca84a95",
+    "sequence": 8,
+    "recorded_at_ms": 1797637571629,
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "status": "settled",
+    "lines": [],
+    "charged": {
+      "monthly": "0.000000000000",
+      "wallet": "0.080000000000",
+      "total": "0.080000000000"
+    },
+    "released": {
+      "monthly": "0.000000000000",
+      "wallet": "0.000000000000",
+      "total": "0.000000000000"
+    },
+    "balance": {
+      "monthly": "19.999944444446",
+      "wallet": "0.770000000000",
+      "held": "0.000000000000",
+      "spendable": "20.769944444446"
+    },
+    "computer_fee": {
+      "snapshot_day": "0.080000000000"
+    }
+  }
+]

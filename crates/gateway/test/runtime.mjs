@@ -13,10 +13,10 @@ export const ROOT = path.resolve(import.meta.dirname, '..');
 const WRANGLER = path.join(ROOT, 'node_modules/.bin/wrangler');
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/// This run's system signing key. Lives only in this process and the runtime's
-/// environment; `run.mjs` fails if it appears in anything written to --out.
+// All three signing keys are ephemeral and excluded from evidence.
 export const BILLING_OWNER_KEY = crypto.randomBytes(32).toString('hex');
 export const SYSTEM_KEY = crypto.randomBytes(32).toString('hex');
+export const WEB_KEY = crypto.randomBytes(32).toString('hex');
 
 export class Runtime {
   constructor({ name, config, persist, port, vars, logDir }) {
@@ -132,14 +132,21 @@ const withJson = (r) => {
 const text = (body) => (body == null ? null : typeof body === 'string' ? body : JSON.stringify(body));
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
-/// A signed `/system/<op>` call. `opts` can forge any part: key, time, nonce, signature.
-export async function system(base, op, account, body = {}, opts = {}) {
+/// `opts` can forge any part: key, time, nonce, signature.
+export function system(base, op, account, body = {}, opts = {}) {
+  return signed(base, `/system/${op}`, account, body, SYSTEM_KEY, opts);
+}
+
+export function web(base, op, account, body, opts = {}) {
+  return signed(base, `/web/${op}`, account, body, WEB_KEY, opts);
+}
+
+async function signed(base, pathname, account, body, key, opts) {
   const payload = text(body) ?? '';
   const at = String(opts.at ?? Date.now());
   const nonce = opts.nonce ?? crypto.randomBytes(16).toString('hex');
-  const pathname = `/system/${op}`;
   const message = ['gannet-system-v1', 'POST', pathname, opts.signedAccount ?? account, at, nonce, sha256(opts.signedBody ?? payload)].join('\n');
-  const signature = opts.signature ?? crypto.createHmac('sha256', opts.key ?? SYSTEM_KEY).update(message).digest('hex');
+  const signature = opts.signature ?? crypto.createHmac('sha256', opts.key ?? key).update(message).digest('hex');
   const headers = { 'content-type': 'application/json', 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature };
   return withJson(await request('POST', base + pathname, headers, payload));
 }
