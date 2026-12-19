@@ -396,6 +396,67 @@ async function movedQuotes(t) {
   t.check('a quote that moved during checkout leaves no seat behind', moved > 0, { moved });
 }
 
+// Every term here fits the limit of one payment. Only their sum passes it.
+async function lifetime(t) {
+  status(await system(t.base(), 'capacity/inventory', 'billing', { seats: 4000 }));
+  const c = await client(t, 'lifetime');
+  const seats = 3000, due = 600_000_000, fee = 500_000_000, monthly = 675_000_000;
+  let at = start;
+  for (let n = 1; n <= 3; n++) {
+    const key = 'term' + n;
+    await c.begin(key, { ...subscribe(2000), seats }, at);
+    const event = paid(key, due, fee);
+    for (const delivery of ['paid', 'replay']) status(await c.post(delivery + n, event, at));
+    await compare(c, { monthly, wallet: 0, gross: n * due, fees: n * fee, refunds: 0, net: n * (due - fee), pending_net: 0, suspense: 0, seats }, true);
+    status(await c.owner({ op: 'cancel', key: 'cancel' + n }, at));
+    const next = at + 30 * day;
+    status(await c.post('end' + n, { op: 'boundary', key: 'boundary' + n, end_ms: next }, next));
+    at = next;
+  }
+  const { entries } = status(await c.call('ledger/state'));
+  assert.equal(entries.length, 6);
+  t.check('lifetime totals past 9,223,372.04 dollars still post each paid order once', true);
+}
+
+// One account file, edited only while its writer is stopped.
+function edit(rt, account, sql) {
+  let edited = 0;
+  for (const file of rt.sqliteFiles()) {
+    const db = new DatabaseSync(file);
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='access_account'").get() &&
+          db.prepare('SELECT account FROM access_account').get()?.account === account) {
+        db.exec(sql);
+        edited++;
+      }
+    } finally { db.close(); }
+  }
+  assert.equal(edited, 1);
+}
+
+// A later release may rename its tables. This Worker must say that it cannot read
+// the account, and must leave the file as it found it.
+async function laterSchema(t) {
+  const c = await client(t, 'later');
+  await c.begin('buy', topup(20000));
+  status(await c.post('first', paid('buy', 20000, 610)));
+  const before = status(await c.call('ledger/state'));
+  const change = async sql => {
+    t.rt.kill();
+    await sleep(400);
+    edit(t.rt, c.account, sql);
+    await t.rt.start();
+  };
+  await change("UPDATE gateway_meta SET v='3' WHERE k='schema'; ALTER TABLE entry RENAME TO posting; ALTER TABLE member RENAME TO person;");
+  const refused = [];
+  for (const reply of [await c.call('ledger/state'), await c.owner({ op: 'view' }), await c.post('second', paid('buy', 20000, 610)),
+    await user(t.base(), '/v1/balance', c.token, undefined, 'GET')]) refused.push([reply.status, reply.json?.error]);
+  await change("ALTER TABLE person RENAME TO member; ALTER TABLE posting RENAME TO entry; UPDATE gateway_meta SET v='2+billing-v1' WHERE k='schema' AND v='3';");
+  assert.deepEqual(refused, Array(4).fill([503, 'schema_mismatch']));
+  assert.deepEqual(status(await c.call('ledger/state')).entries, before.entries);
+  t.check('a later schema with renamed tables is refused with schema_mismatch and left unchanged', true);
+}
+
 // Test an isolated restore and replay. The old schema-2 writer must stay offline
 // after any billing mutation, even when balances returned to their starting value.
 async function rollback(t) {
@@ -428,15 +489,7 @@ async function rollback(t) {
     assert.equal(status(await c.call('ledger/state')).balance.wallet, zero);
     assert.deepEqual(await apply(), before);
     await stop();
-    for (const file of rt.sqliteFiles()) {
-      const db = new DatabaseSync(file);
-      try {
-        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='access_account'").get() &&
-            db.prepare('SELECT account FROM access_account').get()?.account === c.account) {
-          db.exec("DELETE FROM gateway_meta WHERE k='billing_post'");
-        }
-      } finally { db.close(); }
-    }
+    edit(rt, c.account, "DELETE FROM gateway_meta WHERE k='billing_post'");
     await rt.start();
     assert.equal(status(await c.call('ledger/state'), 503).error, 'schema_mismatch');
   } finally {
@@ -461,5 +514,7 @@ export async function billing(t) {
   await prorations(t);
   await movedQuotes(t);
   await confirmedCredit(t);
+  await lifetime(t);
+  await laterSchema(t);
   await rollback(t);
 }

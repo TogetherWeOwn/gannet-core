@@ -29,7 +29,10 @@ const plans = [
 const extraSeat = { ...plans[0], tag: 'extra' };
 const expired = { ...plans[0], tag: 'expired' };
 const successor = { ...plans[0], tag: 'successor' };
+const lapsed = { ...plans[0], tag: 'lapsed' };
 const wallet = { cents: 20000, grant: 20400, fee: 610, tag: 'wallet' };
+const returned = { ...wallet, tag: 'returned' };
+const bystander = { ...wallet, tag: 'bystander' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
 const pico = cents => String(BigInt(cents) * 10000000000n);
@@ -395,8 +398,140 @@ async function resume(rt, c, grow) {
   console.log('M7 unpaid addition and upgrade released=1 each, next upgrade paid, late addition payment review=true seats=1');
 }
 
+// A renewal that nobody paid ends the plan only after the processor has ended the
+// subscription. Its seat is then returned once, and the owner can subscribe again.
+async function lapse(rt, makeOwner) {
+  const reserved = async () => (await rt.system('billing', 'capacity/inventory', { seats: 6 })).reserved;
+  const occupied = await reserved();
+  const c = await begin(rt, lapsed, makeOwner);
+  await pay(rt, c);
+  const { account, call, sale } = c;
+  const view = () => call({ op: 'view' });
+  const { renew_at_ms: end } = await view();
+  const key = randomUUID();
+  await rt.system(account, 'billing/event', { delivery: randomUUID(), account, currency: 'USD', price_version: '2026-12-18',
+    event: { op: 'boundary', key, end_ms: end }, clock_ms: end });
+  const renewal = makeSale({ ...lapsed, account, key, tag: 'lapsed_renewal', subscription: sale.subscription.id });
+  endUnpaid(renewal);
+  renewal.subscription.status = 'past_due';
+  rt.publish(renewal);
+  await rt.system(account, 'billing/stripe-link', renewal.link);
+  const order = async () => {
+    const v = await view();
+    return [v.invoices.find(i => i.key === key).state, v.tier, v.review, await reserved()];
+  };
+  await rt.send(notice(renewal, 'invoice.voided', 'lapsed_void'));
+  assert.deepEqual(await order(), ['pending', lapsed.tier, false, occupied + 1]);
+  renewal.subscription.status = 'canceled';
+  const ended = notice(renewal, 'customer.subscription.deleted', 'lapsed_end');
+  await rt.send(ended, 200, { drop: true });
+  await rt.reopen();
+  await Promise.all([rt.send(ended), rt.send(notice(renewal, 'payment_intent.canceled', 'lapsed_intent'))]);
+  assert.deepEqual(await order(), ['failed', null, false, occupied]);
+  const { quote } = await call({ op: 'quote', purchase: { kind: 'subscribe', tier: lapsed.tier, seats: 1 } });
+  assert.equal(quote.due, usd(lapsed.cents));
+  console.log('M7 unpaid renewal past_due=pending canceled=failed expected/actual reserved=' + occupied + '/' + await reserved() + ' new plan quoted');
+}
+
+async function fund(rt, { account, call }, tag) {
+  const purchase = { kind: 'topup', amount: usd(wallet.cents) };
+  const { quote, revision } = await call({ op: 'quote', purchase });
+  const key = randomUUID();
+  await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
+  const sale = makeSale({ ...wallet, account, key, tag });
+  sale.balance.status = 'available';
+  rt.publish(sale);
+  await rt.system(account, 'billing/stripe-link', sale.link);
+  await rt.send(sale.event);
+  return sale;
+}
+
+// The charge shows what the processor returned. That total stops new spend even when
+// its refund notices are late, incomplete or out of order, until they explain all of it.
+async function unmatched(rt, makeOwner) {
+  const c = await open(rt, returned, makeOwner), other = await open(rt, bystander, makeOwner);
+  const sale = await fund(rt, c, 'returned');
+  await fund(rt, c, 'kept');
+  await fund(rt, other, 'bystander');
+  const hold = (id, request, status) => rt.user(id, '/v1/ledger/hold',
+    { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, status);
+  const release = (id, request) => rt.system(id, 'ledger/release', { request, event: 'no-work-' + request });
+  let attempts = 0;
+  const check = async (suspense, state = 'paid', credit = 40800) => {
+    const v = await c.call({ op: 'view' });
+    const cash = await rt.system(c.account, 'billing/report');
+    const { balance } = await rt.system(c.account, 'ledger/state');
+    assert.deepEqual([v.review, cash.suspense_pico, v.liability, v.invoices.find(i => i.key === sale.link.key).state],
+      [suspense !== 0, pico(suspense), usd(credit), state]);
+    assert.equal(v.wallet, balance.wallet);
+    const request = 'spend-' + attempts++;
+    if (suspense === 0) {
+      await hold(c.account, request);
+      await release(c.account, request);
+    } else {
+      assert.equal((await hold(c.account, request, 409)).error, 'billing_reconciliation');
+      await assert.rejects(c.call({ op: 'quote', purchase: { kind: 'topup', amount: usd(wallet.cents) } }));
+    }
+    await hold(other.account, request);
+    await release(other.account, request);
+    return cash;
+  };
+  const show = cents => Object.assign(sale.charge, { amount_refunded: cents, refunded: cents === wallet.cents });
+  const part = (cents, n) => {
+    const refund = { ...sale.refund, id: sale.refund.id + '_' + n, amount: cents, balance_transaction: 'txn_part_' + n };
+    rt.records.set('refunds/' + refund.id, refund);
+    rt.records.set('balance_transactions/' + refund.balance_transaction, { id: refund.balance_transaction,
+      object: 'balance_transaction', livemode: false, currency: 'usd', source: refund.id, amount: -cents, net: -cents, fee: 0, type: 'refund' });
+    return refund;
+  };
+  const parts = [part(5000, 0), part(15000, 1)];
+  const said = (n, tag) => delivery({ ...sale, refund: parts[n] }, 'refund.created', 'evt_part_' + n + tag);
+
+  await hold(c.account, 'in-flight');
+  await check(0);
+  // A failed or contradictory read of the charge proves nothing.
+  const late = notice(sale, 'invoice.paid', 'late');
+  show(5000);
+  const charge = 'charges/' + sale.charge.id;
+  for (const [record, status] of [[503, 503], [{ ...sale.charge, payment_intent: 'pi_other' }, 409], [{ ...sale.charge, refunded: true }, 409]]) {
+    rt.records.set(charge, record);
+    await rt.send(late, status);
+    rt.records.set(charge, sale.charge);
+    await check(0);
+  }
+  await rt.send(late, 409);
+  await check(-5000);
+  await release(c.account, 'in-flight');
+  // The total counts even when the event that carried it cannot be read in full.
+  show(wallet.cents);
+  Object.assign(sale.charge, { refunds: { object: 'list', has_more: false, data: parts } });
+  const both = notice(sale, 'charge.refunded', 'both');
+  rt.records.set('balance_transactions/' + sale.balance.id, 503);
+  await rt.send(both, 503);
+  rt.records.set('balance_transactions/' + sale.balance.id, sale.balance);
+  await check(-20000);
+  await Promise.all([rt.send(both, 409), rt.send(late, 409)]);
+  show(0);
+  await rt.send(late, 409);
+  show(wallet.cents);
+  await rt.reopen();
+  await check(-20000);
+
+  await Promise.all([rt.send(said(1, 'a')), rt.send(said(1, 'b'))]);
+  await check(-20000, 'review');
+  await rt.send(said(0, 'a'), 200, { drop: true });
+  await rt.reopen();
+  await Promise.all([rt.send(said(0, 'a')), rt.send(said(0, 'b')), rt.send(said(1, 'c'))]);
+  for (const event of [both, late, sale.event]) await rt.send(event);
+  const cash = await check(0, 'refunded', 20400);
+  assert.deepEqual([cash.gross, cash.fees, cash.refunds, cash.net_pico], [usd(40000), usd(1220), usd(20000), pico(18780)]);
+  const { entries } = await rt.system(c.account, 'ledger/state');
+  assert.equal(entries.filter(e => e.event_key.startsWith('billing ')).length, 3);
+  console.log('M7 unmatched return 50, then 200 in two late refunds. New spend refused until both matched, across two restarts. Postings=3 other account unaffected');
+}
+
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -441,6 +576,8 @@ export async function runPaired(makeOwner) {
     early.sale.balance.status = 'available';
     await refund(rt, early, true);
     await addSeat(rt, makeOwner);
+    await unmatched(rt, makeOwner);
+    await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }
 }

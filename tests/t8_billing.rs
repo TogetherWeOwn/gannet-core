@@ -71,7 +71,11 @@ impl Account {
     ) -> Result<View, Error> {
         let returned = match &event {
             Event::Refund { amount, .. } => *amount,
-            _ => self.book.report().unwrap().refunds,
+            _ if link.is_none() => Amount::ZERO,
+            _ => {
+                let refunds = self.book.report().unwrap().refunds;
+                refunds.to_string().parse().unwrap()
+            }
         };
         self.observe(link, delivery, event, returned)
     }
@@ -995,4 +999,334 @@ fn an_order_with_settled_money_cannot_close_as_unpaid() {
         .deliver(Some(&link), "evt_paid", payment(&link, 320, true))
         .unwrap();
     assert_eq!((v.stock.units, v.monthly), (1, money(10500)));
+}
+
+fn returned(link: &StripeLink, refund: &str, cents: u64) -> Event {
+    Event::Refund {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: refund.into(),
+        amount: money(cents),
+    }
+}
+
+fn wallet_order(a: &mut Account, key: &str) -> StripeLink {
+    let link = stripe_topup(key);
+    let purchase = Purchase::Topup {
+        amount: link.amount,
+    };
+    a.checkout(key, purchase, 20000, 20400, 0);
+    a.register(&link).unwrap();
+    link
+}
+
+#[test]
+fn an_unmatched_return_stops_new_spend_until_its_refunds_are_recorded_once() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let paid = payment(&link, 610, true);
+    a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+
+    // The charge shows a return before any refund notice. The notice that
+    // carried it must repeat, and the total it showed is kept.
+    for (delivery, total, suspense) in [
+        ("evt_late", 5000, "-50000000000000"),
+        ("evt_late", 5000, "-50000000000000"),
+        ("evt_paid", 20000, "-200000000000000"),
+        ("evt_other", 20000, "-200000000000000"),
+        // An older read arrives last. It is not proof that money came back.
+        ("evt_old", 5000, "-200000000000000"),
+        ("evt_old", 0, "-200000000000000"),
+    ] {
+        let refused = a.observe(Some(&link), delivery, paid.clone(), money(total));
+        assert_eq!(refused.unwrap_err(), Error::Conflict);
+        assert!(a.book.blocks_spend(a.ctx.now_ms), "{delivery} {total}");
+        let report = a.book.report().unwrap();
+        assert_eq!(report.suspense_pico.to_string(), suspense);
+        assert_eq!(report.refunds.to_string(), money(0).to_string());
+        assert_eq!(report.net_pico.to_string(), "193900000000000");
+    }
+    let v = a.owner(Action::View).unwrap();
+    assert!(v.review);
+    assert_eq!((v.wallet, v.invoices[0].state), (money(20400), State::Paid));
+    let topup = Purchase::Topup {
+        amount: money(20000),
+    };
+    assert_eq!(
+        a.owner(Action::Quote { purchase: topup }).unwrap_err(),
+        Error::Review
+    );
+
+    // The two refunds arrive out of order and repeat. The first one explains
+    // only part of the total.
+    for delivery in ["evt_b", "evt_b", "evt_b2"] {
+        let v = a
+            .observe(
+                Some(&link),
+                delivery,
+                returned(&link, "re_b", 15000),
+                money(20000),
+            )
+            .unwrap();
+        assert!(v.review && a.book.blocks_spend(a.ctx.now_ms));
+        let report = a.book.report().unwrap();
+        assert_eq!(report.suspense_pico.to_string(), "-200000000000000");
+    }
+    for delivery in ["evt_a", "evt_a", "evt_a2"] {
+        let v = a
+            .observe(
+                Some(&link),
+                delivery,
+                returned(&link, "re_a", 5000),
+                money(20000),
+            )
+            .unwrap();
+        assert_eq!((v.review, v.wallet), (false, money(0)));
+        assert_eq!(v.invoices[0].state, State::Refunded);
+        assert!(!a.book.blocks_spend(a.ctx.now_ms));
+        let report = a.book.report().unwrap();
+        assert_eq!(report.suspense_pico.to_string(), "0");
+        assert_eq!(report.net_pico.to_string(), "-6100000000000");
+    }
+    // The notice that first carried the total is now acknowledged.
+    a.observe(Some(&link), "evt_late", paid, money(20000))
+        .unwrap();
+    assert!(a.owner(Action::Quote { purchase: topup }).is_ok());
+}
+
+#[test]
+fn a_repeated_refund_notice_still_reports_a_larger_return() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let first = returned(&link, "re_a", 5000);
+    a.observe(Some(&link), "evt_a", first.clone(), money(5000))
+        .unwrap();
+    for _ in 0..2 {
+        a.observe(Some(&link), "evt_a", first.clone(), money(20000))
+            .unwrap();
+        assert_eq!(
+            a.book.report().unwrap().suspense_pico.to_string(),
+            "-200000000000000"
+        );
+    }
+    let over = returned(&link, "re_b", 15001);
+    assert_eq!(
+        a.observe(Some(&link), "evt_b", over, money(20000))
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(
+        a.book.report().unwrap().refunds.to_string(),
+        "50.000000000000"
+    );
+}
+
+#[test]
+fn a_payment_during_an_unmatched_return_is_credited_once_and_stays_frozen() {
+    let mut a = Account::new();
+    let first = wallet_order(&mut a, "first");
+    let second = wallet_order(&mut a, "second");
+    let paid = payment(&first, 610, true);
+    a.deliver(Some(&first), "evt_first", paid.clone()).unwrap();
+    a.observe(Some(&first), "evt_first", paid, money(20000))
+        .unwrap_err();
+    // A return on one order says nothing against the payment of another.
+    for delivery in ["evt_second", "evt_again"] {
+        let event = payment(&second, 610, true);
+        let v = a.observe(Some(&second), delivery, event, money(0)).unwrap();
+        assert_eq!((v.wallet, v.review), (money(40800), true));
+        assert_eq!(v.invoices[1].state, State::Paid);
+        assert!(a.book.blocks_spend(a.ctx.now_ms));
+    }
+    let refund = returned(&first, "re_first", 20000);
+    let v = a
+        .observe(Some(&first), "evt_refund", refund, money(20000))
+        .unwrap();
+    assert_eq!((v.wallet, v.review), (money(20400), false));
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+}
+
+#[test]
+fn lifetime_totals_never_refuse_a_paid_order() {
+    let mut a = Account::new();
+    let purchase = Purchase::Topup {
+        amount: money(1_000_000),
+    };
+    // This history is long, so only the last state is read back from storage.
+    let open = |a: &mut Account, key: &str| {
+        let command = Owner {
+            action: Action::Checkout {
+                key: key.into(),
+                purchase,
+                expected_due: money(1_000_000),
+                expected_offset: Some(Amount::ZERO),
+                expected_grant: money(1_250_000),
+                expected_reclaim: Amount::ZERO,
+            },
+            by: UserId::parse("owner").unwrap(),
+            generation: "0".into(),
+            expected_revision: None,
+            clock_ms: None,
+        };
+        a.book.owner(&a.ctx, command).unwrap();
+    };
+    let post = |a: &mut Account, delivery: &str, event: Event| {
+        let input = Notification {
+            delivery: delivery.into(),
+            event,
+            clock_ms: None,
+            account: a.ctx.account.clone(),
+            currency: "USD".into(),
+            price_version: PRICE_VERSION.into(),
+        };
+        a.book.notify(&a.ctx, input)
+    };
+    let expected = [
+        (922, "9220000.000000000000", "8952343400000000000"),
+        (923, "9230000.000000000000", "8962053100000000000"),
+        (960, "9600000.000000000000", "9321312000000000000"),
+    ];
+    for n in 1..=960 {
+        let key = format!("topup{n}");
+        open(&mut a, &key);
+        for delivery in [format!("evt_{n}"), format!("again_{n}")] {
+            let v = post(&mut a, &delivery, paid(&key, 1_000_000, 29_030))
+                .unwrap_or_else(|e| panic!("top-up {n} was refused: {e:?}"));
+            assert_eq!(v.wallet, money(1_250_000), "{delivery}");
+            a.ctx.balance.wallet = v.wallet;
+        }
+        assert_eq!(
+            post(&mut a, "changed", paid(&key, 1_000_000, 1)).unwrap_err(),
+            Error::Conflict
+        );
+        if let Some((_, gross, net)) = expected.iter().find(|row| row.0 == n) {
+            let report = a.book.report().unwrap();
+            assert_eq!(report.gross.to_string(), *gross);
+            assert_eq!(report.net_pico.to_string(), *net);
+        }
+        // The grant is spent before the next purchase.
+        a.ctx.balance.wallet = Amount::ZERO;
+        a.ctx.wallet_debit += 1;
+    }
+    let v = a.owner(Action::View).unwrap();
+    assert_eq!((v.invoices.len(), v.liability), (960, Amount::ZERO));
+    // A balance keeps its own limit, so a credit it cannot hold is refused.
+    a.ctx.balance.wallet = Amount::MAX;
+    open(&mut a, "full");
+    let event = paid("full", 1_000_000, 29_030);
+    assert_eq!(
+        post(&mut a, "evt_full", event).unwrap_err(),
+        Error::Overflow
+    );
+}
+
+#[test]
+fn every_lifetime_total_stays_exact_past_the_single_amount_limit() {
+    const PLAN: u64 = 800_000_000;
+    let seats = Purchase::Subscribe {
+        tier: Usd2000,
+        seats: 4000,
+    };
+    let mut a = Account::new();
+    for (n, key) in ["first", "second", "third"].into_iter().enumerate() {
+        let n = n as i64 + 1;
+        a.checkout(key, seats, PLAN, 900_000_000, 0);
+        let refund = Event::Refund {
+            key: key.into(),
+            payment: format!("pay_{key}"),
+            refund: format!("re_{key}"),
+            amount: money(PLAN),
+        };
+        a.event(&format!("return_{key}"), refund).unwrap();
+        let v = a.pay(key, PLAN, PLAN);
+        assert_eq!((v.review, v.monthly), (false, money(0)));
+        let report = a.book.report().unwrap();
+        let total = format!("{}000000.000000000000", 8 * n);
+        assert_eq!(
+            [
+                report.gross.to_string(),
+                report.fees.to_string(),
+                report.refunds.to_string()
+            ],
+            [total.clone(), total.clone(), total]
+        );
+        let net = format!("-{}000000000000000000", 8 * n);
+        assert_eq!(report.net_pico.to_string(), net);
+        assert_eq!(report.suspense_pico.to_string(), "0");
+    }
+
+    // Late payments wait in suspense. Each is recorded, and none adds credit.
+    let mut b = Account::new();
+    b.checkout("plan", seats, PLAN, 900_000_000, 0);
+    let large = Purchase::Topup {
+        amount: money(1_000_000),
+    };
+    let keys: Vec<String> = (0..130).map(|n| format!("pack{n}")).collect();
+    for key in &keys {
+        b.checkout(key, large, 1_000_000, 1_250_000, 0);
+    }
+    b.ctx.now_ms += 1_800_000;
+    for (key, due) in [("plan", PLAN)]
+        .into_iter()
+        .chain(keys.iter().map(|k| (k.as_str(), 1_000_000)))
+    {
+        let mut event = paid(key, due, 0);
+        if let Event::Paid { settled, .. } = &mut event {
+            *settled = false;
+        }
+        let v = b.event(key, event).unwrap();
+        assert_eq!((v.review, v.liability), (true, money(0)));
+    }
+    let report = b.book.report().unwrap();
+    let total = "9300000.000000000000";
+    assert_eq!(
+        [report.gross.to_string(), report.pending_net.to_string()],
+        [total, total]
+    );
+    assert_eq!(report.suspense_pico.to_string(), "9300000000000000000");
+    assert_eq!(report.net_pico.to_string(), "9300000000000000000");
+}
+
+#[test]
+fn an_unpaid_renewal_ends_the_plan_and_returns_its_seats_once() {
+    let mut a = Account::new();
+    a.start(Usd100, 2, 20000, 21000);
+    a.ctx.balance.wallet = money(1500);
+    a.ctx.now_ms += TERM_MS;
+    let end_ms = a.ctx.now_ms;
+    let boundary = Event::Boundary {
+        key: "renew".into(),
+        end_ms,
+    };
+    let v = a.event("boundary", boundary.clone()).unwrap();
+    assert_eq!((v.stock.units, v.seats, v.monthly), (2, 2, money(0)));
+    let resubscribe = Purchase::Subscribe {
+        tier: Usd20,
+        seats: 1,
+    };
+    assert_eq!(
+        a.owner(Action::Quote {
+            purchase: resubscribe
+        })
+        .unwrap_err(),
+        Error::Pending
+    );
+    let failed = Event::Failed {
+        key: "renew".into(),
+    };
+    for delivery in ["unpaid", "unpaid", "unpaid_again"] {
+        let v = a.event(delivery, failed.clone()).unwrap();
+        assert_eq!((v.stock.units, v.tier, v.seats), (0, None, 1));
+        assert_eq!((v.wallet, v.review), (money(1500), false));
+        assert!(!a.book.blocks_spend(a.ctx.now_ms));
+    }
+    // A repeated schedule cannot reopen the term.
+    assert_eq!(a.event("again", boundary).unwrap().tier, None);
+    a.checkout("new", resubscribe, 2000, 2000, 0);
+    let v = a.pay("new", 2000, 88);
+    assert_eq!((v.tier, v.stock.units), (Some(Usd20), 1));
+    let late = a.pay("renew", 20000, 610);
+    assert_eq!((late.review, late.monthly), (true, money(2000)));
+    assert_eq!((late.tier, late.stock.units), (Some(Usd20), 1));
 }

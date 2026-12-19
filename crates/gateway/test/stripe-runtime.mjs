@@ -40,6 +40,7 @@ export function runtime(plans, accounts) {
       livemode: false, url: base + path, enabled_events: events,
     }],
   ]);
+  const keys = new Map();
   let reads = 0, egress = 0, mf, core;
   async function lookup(request) {
     reads++;
@@ -116,6 +117,16 @@ export function runtime(plans, accounts) {
     assert.equal(r.status, status, op + ' expected ' + status + ' got ' + r.status);
     return r.json();
   }
+  // The account's own key, so a spend takes the same admission path as a user's.
+  async function user(account, target, data, status = 200) {
+    if (!keys.has(account)) keys.set(account, (await system(account, 'keys/issue', { by: 'owner', scope: 'all' })).token);
+    const r = await core.fetch(base + target, {
+      method: 'POST', body: JSON.stringify(data),
+      headers: { authorization: 'Bearer ' + keys.get(account), 'content-type': 'application/json' },
+    });
+    assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
+    return r.json();
+  }
   function owner(account, makeOwner) {
     const by = 'owner', ticket = random();
     const env = {
@@ -157,5 +168,5 @@ export function runtime(plans, accounts) {
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { start, reopen, close, system, owner, publish, send, records };
+  return { start, reopen, close, system, user, owner, publish, send, records };
 }
