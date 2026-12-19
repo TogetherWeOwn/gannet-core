@@ -29,7 +29,6 @@ use worker::{
 };
 
 use crate::exact::{self, int};
-use crate::handoff::Handoff;
 use crate::ledger::{Credit, Hold, Ledger, LedgerError, M1_SCHEMA};
 use crate::limits::{self, Band, Limits, WINDOW_MS};
 use crate::{access, billing, writer};
@@ -37,8 +36,6 @@ use crate::{access, billing, writer};
 pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
-/// How long an alarm waits while a handoff lasts.
-pub const HANDOFF_MS: i64 = 30_000;
 const GATEWAY_SCHEMA: &str = "
 CREATE TABLE gateway_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 CREATE TABLE system_nonce (nonce TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;
@@ -469,12 +466,9 @@ impl DurableObject for Account {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        // The work waits for the next Worker, so the alarm has to stay set.
-        let next = match Handoff::read(&self.env) {
-            Ok(None) => self.recover_expired(),
-            _ => Ok(Some(self.now() + HANDOFF_MS)),
-        }
-        .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
+        let next = self
+            .recover_expired()
+            .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
         if let Some(at) = next {
             self.arm(at)
                 .await
@@ -502,7 +496,7 @@ impl Account {
     }
 
     fn tx<T: 'static>(&self, f: impl FnOnce() -> Result<T, Fail> + 'static) -> Result<T, Fail> {
-        writer::change(&self.state, self.claim.get(), &writer::ACCOUNT, f)
+        writer::change_account(&self.state, self.claim.get(), f)
     }
 
     fn ensure_schema(&self) -> Result<(), Fail> {
@@ -537,15 +531,9 @@ impl Account {
             return Err(Fail::Http(503, "sandbox_required"));
         }
         let sql = self.sql();
-        // Behind the fence of a handoff nobody claims the store, so every change is refused.
-        let serves = Handoff::read(&self.env)?.is_none();
         let claim = transaction(&self.state, move || {
             access::upgrade(&sql)?;
-            if serves {
-                writer::claim(&sql, &writer::ACCOUNT)
-            } else {
-                Ok(0)
-            }
+            writer::claim_account(&sql)
         })?;
         self.claim.set(claim);
         self.ready.set(true);
@@ -588,8 +576,7 @@ impl Account {
         }
         self.ensure_schema()?;
         let sql = self.sql();
-        // The checks of a handoff are signed too, and they come while nobody holds the claim.
-        transaction(&self.state, move || remember_nonce(&sql, &input.nonce, now))?;
+        self.tx(move || remember_nonce(&sql, &input.nonce, now))?;
         Ok(json(200, &serde_json::json!({}))?)
     }
 
@@ -619,7 +606,6 @@ impl Account {
         token: Option<&str>,
         body: &str,
     ) -> Result<Response, Fail> {
-        let handoff = Handoff::admit(&self.env, op, body)?;
         let now = self.now();
         match op {
             "nonce" => return self.nonce(account, body, now),
@@ -949,23 +935,14 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                let handoff = transaction(&self.state, move || {
-                    if !computers::guarded(&sql, &id, &ledger, now)? {
-                        return Err(Fail::Http(409, "computers_require_recovery"));
-                    }
-                    if !access::guarded(&sql)? {
-                        return Err(Fail::Http(409, "unsafe_downgrade"));
-                    }
-                    billing::check_downgrade(&sql, handoff.as_ref())?;
-                    if handoff.is_some() {
-                        writer::release(&sql, &writer::ACCOUNT)?;
-                    }
-                    Ok(handoff)
-                })?;
-                Ok(json(
-                    200,
-                    &serde_json::json!({ "guarded": true, "handoff": handoff }),
-                )?)
+                if !computers::guarded(&sql, &id, &ledger, now)? {
+                    return Err(Fail::Http(409, "computers_require_recovery"));
+                }
+                if !access::guarded(&sql)? {
+                    return Err(Fail::Http(409, "unsafe_downgrade"));
+                }
+                billing::check_downgrade(&sql)?;
+                Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "caps/member" => {
                 #[derive(Deserialize)]

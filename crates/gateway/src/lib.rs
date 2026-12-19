@@ -16,7 +16,6 @@ mod account;
 mod billing;
 mod capacity;
 mod exact;
-mod handoff;
 mod inventory;
 mod ledger;
 pub mod limits;

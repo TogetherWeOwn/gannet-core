@@ -20,9 +20,8 @@ use gannet_core::receipt::{AccountId, RequestKey};
 use serde::{Deserialize, Serialize};
 use worker::{DurableObject, Env, Request, Response, SqlStorage, State, durable_object};
 
-use crate::account::{Fail, HANDOFF_MS, controlled_clock, json, remember_nonce, transaction};
+use crate::account::{Fail, controlled_clock, json, remember_nonce, transaction};
 use crate::exact::{self, int};
-use crate::handoff::Handoff;
 use crate::limits::WINDOW_MS;
 
 /// The pot a deployment lends from. Synthetic runs may name one per test.
@@ -514,11 +513,7 @@ impl DurableObject for Capacity {
         let subject = req.headers().get("x-gannet-account")?.unwrap_or_default();
         let body = req.text().await?;
         let op = path.trim_start_matches('/');
-        let handoff = match Handoff::admit(&self.env, op, &body) {
-            Ok(handoff) => handoff,
-            Err(refused) => return refused.into_response(),
-        };
-        let reply = self.handle(op, &subject, &body, handoff);
+        let reply = self.handle(op, &subject, &body);
         if !self.seats(op, &subject) {
             return reply.or_else(Fail::into_response);
         }
@@ -531,12 +526,6 @@ impl DurableObject for Capacity {
     async fn alarm(&self) -> worker::Result<Response> {
         if crate::synthetic(&self.env) {
             let failed = |e| worker::Error::RustError(format!("seat recovery failed: {e:?}"));
-            // The next Worker closes what is open, so the alarm has to stay set.
-            if !matches!(Handoff::read(&self.env), Ok(None)) {
-                let later = std::time::Duration::from_millis(HANDOFF_MS as u64);
-                self.state.storage().set_alarm(later).await?;
-                return Response::ok("ok");
-            }
             let claim = self.claim().map_err(failed)?;
             crate::inventory::recover(&self.state, claim, &self.env)
                 .await
@@ -559,8 +548,7 @@ impl Capacity {
         if let Some(claim) = self.claim.get() {
             return Ok(claim);
         }
-        let serves = Handoff::read(&self.env)?.is_none();
-        let claim = crate::inventory::prepare(&self.state, serves)?;
+        let claim = crate::inventory::prepare(&self.state)?;
         self.claim.set(Some(claim));
         Ok(claim)
     }
@@ -570,13 +558,7 @@ impl Capacity {
         crate::synthetic(&self.env) && subject == crate::inventory::POT
     }
 
-    fn handle(
-        &self,
-        op: &str,
-        subject: &str,
-        body: &str,
-        handoff: Option<Handoff>,
-    ) -> Result<Response, Fail> {
+    fn handle(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
         let sql = self.state.storage().sql();
         if !self.ready.get() {
             transaction(&self.state, {
@@ -626,12 +608,9 @@ impl Capacity {
                 }
                 if self.sells(subject) {
                     self.claim()?;
-                    crate::inventory::check_downgrade(&self.state, handoff.is_some())?;
+                    crate::inventory::check_downgrade(&sql)?;
                 }
-                Ok(json(
-                    200,
-                    &serde_json::json!({ "guarded": true, "handoff": handoff }),
-                )?)
+                Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "capacity/headroom" => {
                 let next = serde_json::from_str::<HeadroomIn>(body)?.room()?;

@@ -12,7 +12,6 @@ use worker::{SqlStorage, SqlStorageValue};
 
 use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
-use crate::handoff::Handoff;
 use crate::ledger::{Ledger, LedgerError};
 use crate::writer;
 
@@ -153,10 +152,10 @@ pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Whether the next Worker may serve this account. Without a handoff that is the Worker from
-/// before billing, which cannot read a managed account.
-pub fn check_downgrade(sql: &SqlStorage, next: Option<&Handoff>) -> Result<(), Fail> {
-    if load(sql)?.is_some() && !next.is_some_and(Handoff::keeps_billing) {
+/// Whether an earlier Worker may serve this account. The one from before billing cannot read a
+/// managed account. A later one can, but nothing could end its writes once this build is back.
+pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
+    if load(sql)?.is_some() {
         return Err(Fail::Http(409, "unsafe_downgrade"));
     }
     Ok(())

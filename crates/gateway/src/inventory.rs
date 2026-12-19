@@ -90,54 +90,75 @@ struct Checkouts {
     open: i64,
 }
 
-/// The pause is stored with the pool, so that it also refuses a previous Worker, which
-/// does not know it.
-const PAUSE: &str = "CREATE TRIGGER IF NOT EXISTS seat_pause BEFORE INSERT ON seat_attempt
-    BEGIN SELECT RAISE(ABORT, 'seat checkouts are paused'); END";
+/// The tables by the name that an earlier Worker gave them, and by their own.
+const TABLES: [(&str, &str); 3] = [
+    ("seat_limit", "pool_limit"),
+    ("seat_claim", "pool_claim"),
+    ("seat_attempt", "pool_attempt"),
+];
 
-/// Prepares the tables. The pool is claimed unless a handoff is under way, and then the claim is zero.
-pub fn prepare(state: &State, serves: bool) -> Result<i64, Fail> {
+/// Claims the pool and prepares its tables. An earlier Worker pauses its pool with a trigger. That
+/// is no row, so no claim and no trigger could keep it off the pause. Views hold its names instead.
+/// Each call of it first adds a column to `seat_attempt`, and a view refuses that, like every row
+/// and every trigger.
+pub fn prepare(state: &State) -> Result<i64, Fail> {
     let sql = state.storage().sql();
     transaction(state, move || {
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS seat_limit (
-               id INTEGER PRIMARY KEY CHECK(id = 1), seats INTEGER NOT NULL CHECK(seats >= 0)
-             ) STRICT",
-            None,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS seat_claim (
-               account TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 0),
-               units INTEGER NOT NULL CHECK(units >= 0)
-             ) STRICT",
-            None,
-        )?;
-        sql.exec(
-            "CREATE TABLE IF NOT EXISTS seat_attempt (
-               id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
-               revision INTEGER NOT NULL, units INTEGER NOT NULL CHECK(units >= 0)
-             ) STRICT",
-            None,
-        )?;
-        // An attempt from before this column counts as old.
-        let timed: Vec<Attempt> = sql
+        let moved: Vec<serde_json::Value> = sql
             .exec(
-                "SELECT '1' AS id FROM pragma_table_info('seat_attempt') WHERE name = 'at_ms'",
+                "SELECT 1 AS one FROM sqlite_master WHERE name = 'pool_attempt'",
                 None,
             )?
             .to_array()?;
-        if timed.is_empty() {
-            sql.exec(
-                "ALTER TABLE seat_attempt ADD COLUMN at_ms INTEGER NOT NULL DEFAULT 0",
-                None,
-            )?;
+        if moved.is_empty() {
+            take_over(&sql)?;
         }
-        if serves {
-            writer::claim(&sql, &writer::POOL)
-        } else {
-            Ok(0)
-        }
+        writer::claim(&sql)
     })
+}
+
+/// Moves what an earlier Worker stored, or starts a new pool in the same way.
+fn take_over(sql: &SqlStorage) -> Result<(), Fail> {
+    for table in [
+        "CREATE TABLE IF NOT EXISTS seat_limit (
+           id INTEGER PRIMARY KEY CHECK(id = 1), seats INTEGER NOT NULL CHECK(seats >= 0)
+         ) STRICT",
+        "CREATE TABLE IF NOT EXISTS seat_claim (
+           account TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 0),
+           units INTEGER NOT NULL CHECK(units >= 0)
+         ) STRICT",
+        "CREATE TABLE IF NOT EXISTS seat_attempt (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+           revision INTEGER NOT NULL, units INTEGER NOT NULL CHECK(units >= 0)
+         ) STRICT",
+        "CREATE TABLE pool_pause (id INTEGER PRIMARY KEY CHECK(id = 1)) STRICT",
+        "INSERT INTO pool_pause
+         SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'seat_pause'",
+        "DROP TRIGGER IF EXISTS seat_pause",
+    ] {
+        sql.exec(table, None)?;
+    }
+    // An attempt from before this column counts as old.
+    let timed: Vec<Attempt> = sql
+        .exec(
+            "SELECT '1' AS id FROM pragma_table_info('seat_attempt') WHERE name = 'at_ms'",
+            None,
+        )?
+        .to_array()?;
+    if timed.is_empty() {
+        sql.exec(
+            "ALTER TABLE seat_attempt ADD COLUMN at_ms INTEGER NOT NULL DEFAULT 0",
+            None,
+        )?;
+    }
+    for (earlier, own) in TABLES {
+        sql.exec(&format!("ALTER TABLE {earlier} RENAME TO {own}"), None)?;
+        sql.exec(
+            &format!("CREATE VIEW {earlier} AS SELECT '{own}' AS moved"),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Response, Fail> {
@@ -149,12 +170,12 @@ pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Respons
         _ => return Err(Fail::Http(404, "unknown_op")),
     };
     let now = worker::Date::now().as_millis() as i64;
-    change(state, claim, &writer::POOL, move || {
+    change(state, claim, move || {
         let setting = matches!(update, Command::Set(_));
         let attempt = match update {
             Command::Set(limit) => {
                 sql.exec(
-                    "INSERT INTO seat_limit (id, seats) VALUES (1, ?1)
+                    "INSERT INTO pool_limit (id, seats) VALUES (1, ?1)
                      ON CONFLICT(id) DO UPDATE SET seats = excluded.seats",
                     vec![int(i64::from(limit.seats))],
                 )?;
@@ -162,9 +183,9 @@ pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Respons
             }
             Command::Pause(Pause { paused }) => {
                 let change = if paused {
-                    PAUSE
+                    "INSERT OR IGNORE INTO pool_pause (id) VALUES (1)"
                 } else {
-                    "DROP TRIGGER IF EXISTS seat_pause"
+                    "DELETE FROM pool_pause"
                 };
                 sql.exec(change, None)?;
                 let open = checkouts(&sql)?.open;
@@ -175,11 +196,11 @@ pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Respons
         };
         let total: Inventory = sql
             .exec(
-                "SELECT CAST(COALESCE((SELECT seats FROM seat_limit), 0) AS TEXT) AS seats,
+                "SELECT CAST(COALESCE((SELECT seats FROM pool_limit), 0) AS TEXT) AS seats,
                     CAST(COALESCE(SUM(units), 0) AS TEXT) AS reserved FROM (
                       SELECT MAX(units) AS units FROM (
-                        SELECT account, units FROM seat_claim
-                        UNION ALL SELECT account, units FROM seat_attempt
+                        SELECT account, units FROM pool_claim
+                        UNION ALL SELECT account, units FROM pool_attempt
                       ) GROUP BY account
                     )",
                 None,
@@ -199,24 +220,22 @@ pub fn handle(state: &State, claim: i64, op: &str, body: &str) -> Result<Respons
 fn checkouts(sql: &SqlStorage) -> Result<Checkouts, Fail> {
     Ok(sql
         .exec(
-            "SELECT CAST(COUNT(*) AS TEXT) AS open, (
-               SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master WHERE type = 'trigger' AND name = 'seat_pause'
-             ) AS paused FROM seat_attempt",
+            "SELECT CAST(COUNT(*) AS TEXT) AS open,
+                (SELECT CAST(COUNT(*) AS TEXT) FROM pool_pause) AS paused
+             FROM pool_attempt",
             None,
         )?
         .one()?)
 }
 
-/// Whether a previous Worker may serve this pool. Only a resume can undo a passing answer,
-/// because a paused pool opens no attempt. A handoff then releases the pool.
-pub fn check_downgrade(state: &State, handoff: bool) -> Result<(), Fail> {
-    let sql = state.storage().sql();
-    transaction(state, move || match checkouts(&sql)? {
+/// Whether the Worker from before billing may serve beside this pool. It cannot finish a checkout,
+/// and a paused pool opens none.
+pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
+    match checkouts(sql)? {
         Checkouts { paused: 0, .. } => Err(Fail::Http(409, "seat_checkouts_not_paused")),
-        Checkouts { open: 1.., .. } => Err(Fail::Http(409, "seat_checkouts_open")),
-        _ if handoff => writer::release(&sql, &writer::POOL),
-        _ => Ok(()),
-    })
+        Checkouts { open: 0, .. } => Ok(()),
+        _ => Err(Fail::Http(409, "seat_checkouts_open")),
+    }
 }
 
 fn number(n: u64) -> Result<i64, Fail> {
@@ -240,7 +259,7 @@ fn apply(sql: &SqlStorage, change: &Change, now: i64) -> Result<Option<i64>, Fai
             }
             let held: Attempt = sql
                 .exec(
-                    "INSERT INTO seat_attempt (account, revision, units, at_ms)
+                    "INSERT INTO pool_attempt (account, revision, units, at_ms)
                      VALUES (?1, ?2, ?3, ?4) RETURNING CAST(id AS TEXT) AS id",
                     vec![
                         account.into(),
@@ -254,7 +273,7 @@ fn apply(sql: &SqlStorage, change: &Change, now: i64) -> Result<Option<i64>, Fai
         }
         Step::Refused { attempt } => {
             sql.exec(
-                "DELETE FROM seat_attempt WHERE id = ?1 AND account = ?2",
+                "DELETE FROM pool_attempt WHERE id = ?1 AND account = ?2",
                 vec![int(attempt), account.into()],
             )?;
             Ok(None)
@@ -271,9 +290,9 @@ fn settle(sql: &SqlStorage, account: &str, stock: Stock) -> Result<bool, Fail> {
             "SELECT CAST(COALESCE(MAX(revision), 0) AS TEXT) AS revision,
                 CAST(COALESCE(MAX(units), 0) AS TEXT) AS units,
                 CAST(MAX(COALESCE(MAX(units), 0), COALESCE((
-                  SELECT MAX(units) FROM seat_attempt WHERE account = ?1
+                  SELECT MAX(units) FROM pool_attempt WHERE account = ?1
                 ), 0)) AS TEXT) AS held
-             FROM seat_claim WHERE account = ?1",
+             FROM pool_claim WHERE account = ?1",
             vec![account.into()],
         )?
         .one()?;
@@ -285,13 +304,13 @@ fn settle(sql: &SqlStorage, account: &str, stock: Stock) -> Result<bool, Fail> {
     }
     if revision > claim.revision {
         sql.exec(
-            "INSERT INTO seat_claim (account, revision, units) VALUES (?1, ?2, ?3)
+            "INSERT INTO pool_claim (account, revision, units) VALUES (?1, ?2, ?3)
              ON CONFLICT(account) DO UPDATE SET revision = excluded.revision,
                  units = excluded.units",
             vec![account.into(), int(revision), int(units)],
         )?;
         sql.exec(
-            "DELETE FROM seat_attempt WHERE account = ?1 AND revision <= ?2",
+            "DELETE FROM pool_attempt WHERE account = ?1 AND revision <= ?2",
             vec![account.into(), int(revision)],
         )?;
     }
@@ -314,7 +333,7 @@ pub async fn watch(state: &State, env: &Env) -> Result<(), Fail> {
     let oldest: Oldest = storage
         .sql()
         .exec(
-            "SELECT CAST(MIN(at_ms) AS TEXT) AS at_ms FROM seat_attempt",
+            "SELECT CAST(MIN(at_ms) AS TEXT) AS at_ms FROM pool_attempt",
             None,
         )?
         .one()?;
@@ -346,15 +365,15 @@ pub async fn recover(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
     let open: Vec<Open> = sql
         .exec(
             "SELECT account, CAST(MAX(id) AS TEXT) AS attempt, CAST(MAX(revision) AS TEXT) AS revision
-             FROM seat_attempt WHERE at_ms <= ?1 GROUP BY account",
+             FROM pool_attempt WHERE at_ms <= ?1 GROUP BY account",
             due.clone(),
         )?
         .to_array()?;
     // Schedule the next check first. A stop in the middle then only repeats this one.
     let stored = sql.clone();
-    change(state, claim, &writer::POOL, move || {
+    change(state, claim, move || {
         stored.exec(
-            "UPDATE seat_attempt SET at_ms = ?2 WHERE at_ms <= ?1",
+            "UPDATE pool_attempt SET at_ms = ?2 WHERE at_ms <= ?1",
             [due, vec![int(now)]].concat(),
         )?;
         Ok(())
@@ -379,7 +398,7 @@ pub async fn recover(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
         // No answer, or one that contradicts the pool, releases nothing.
         if let Ok(stock) = closed {
             let sql = sql.clone();
-            let _ = change(state, claim, &writer::POOL, move || {
+            let _ = change(state, claim, move || {
                 settle(&sql, gate.account.as_str(), stock)
             });
         }
