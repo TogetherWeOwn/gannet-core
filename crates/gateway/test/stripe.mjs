@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fixtures, version, openapi, parseCatalog } from '../../../packages/contract/index.js';
 import { createBillingClient, createBillingReader } from './web/billing-wire.ts';
-import { makeSale, delivery } from './stripe-fixtures.mjs';
+import { makeSale, delivery, refundsOf } from './stripe-fixtures.mjs';
 import { runtime } from './stripe-runtime.mjs';
 
 const labels = keys => Object.fromEntries(keys.split(' ').map(key => [key, key]));
@@ -33,6 +34,7 @@ const lapsed = { ...plans[0], tag: 'lapsed' };
 const wallet = { cents: 20000, grant: 20400, fee: 610, tag: 'wallet' };
 const returned = { ...wallet, tag: 'returned' };
 const bystander = { ...wallet, tag: 'bystander' };
+const undone = { ...wallet, tag: 'undone' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
 const pico = cents => String(BigInt(cents) * 10000000000n);
@@ -433,7 +435,7 @@ async function lapse(rt, makeOwner) {
   console.log('M7 unpaid renewal past_due=pending canceled=failed expected/actual reserved=' + occupied + '/' + await reserved() + ' new plan quoted');
 }
 
-async function fund(rt, { account, call }, tag) {
+async function order(rt, { account, call }, tag) {
   const purchase = { kind: 'topup', amount: usd(wallet.cents) };
   const { quote, revision } = await call({ op: 'quote', purchase });
   const key = randomUUID();
@@ -442,6 +444,11 @@ async function fund(rt, { account, call }, tag) {
   sale.balance.status = 'available';
   rt.publish(sale);
   await rt.system(account, 'billing/stripe-link', sale.link);
+  return sale;
+}
+
+async function fund(rt, c, tag) {
+  const sale = await order(rt, c, tag);
   await rt.send(sale.event);
   return sale;
 }
@@ -530,8 +537,216 @@ async function unmatched(rt, makeOwner) {
   console.log('M7 unmatched return 50, then 200 in two late refunds. New spend refused until both matched, across two restarts. Postings=3 other account unaffected');
 }
 
+// A refund can fail after it was counted. The processor's complete list of refunds must name it and
+// show the transaction that took the money back. A smaller total by itself restores nothing.
+async function failedRefund(rt, makeOwner) {
+  const c = await open(rt, undone, makeOwner);
+  const sale = await fund(rt, c, 'undone');
+  await fund(rt, c, 'undone_kept');
+  const refunds = refundsOf(sale, rt.records);
+  let orders = 2, attempts = 0;
+  const check = async ({ suspense = 0, refunded = 0, orders: credited = orders, state = 'paid', of = sale }) => {
+    const v = await c.call({ op: 'view' });
+    const cash = await rt.system(c.account, 'billing/report');
+    const { balance, entries } = await rt.system(c.account, 'ledger/state');
+    assert.deepEqual([v.review, cash.suspense_pico, cash.refunds, cash.fees, cash.net_pico, v.wallet, v.invoices.find(i => i.key === of.link.key).state],
+      [suspense !== 0, pico(suspense), usd(refunded), usd(orders * wallet.fee), pico(orders * (wallet.cents - wallet.fee) - refunded), usd(credited * wallet.grant), state]);
+    assert.equal(balance.wallet, v.wallet);
+    const request = 'undone-' + attempts++;
+    const hold = { request, item: { kind: 'machine', size: 'default' }, max: usd(100) };
+    const answer = await rt.user(c.account, '/v1/ledger/hold', hold, suspense ? 409 : 200);
+    if (suspense) assert.equal(answer.error, 'billing_reconciliation');
+    else await rt.system(c.account, 'ledger/release', { request, event: 'no-work-' + request });
+    return entries.filter(e => e.event_key.startsWith('billing ')).length;
+  };
+
+  // The charge shows a return, and its refund fails before any notice of it was accepted.
+  const late = notice(sale, 'invoice.paid', 'undone');
+  const stopped = async () => {
+    const refund = refunds.add(wallet.cents);
+    await rt.send(late, 409);
+    await check({ suspense: -wallet.cents });
+    refunds.fail(refund);
+    return refund;
+  };
+  const lost = await stopped(), failed = refunds.notice(lost, 'refund.failed');
+  await Promise.all([rt.send(failed), rt.send(failed), rt.send(refunds.notice(lost, 'refund.updated')), rt.send(late)]);
+  await check({});
+
+  const unclear = await stopped(), told = refunds.notice(unclear, 'refund.failed');
+  const list = 'charges/' + sale.charge.id + '/refunds', undo = 'balance_transactions/' + unclear.failure_balance_transaction;
+  const listed = rt.records.get(list), reversal = rt.records.get(undo);
+  const row = patch => ({ ...listed, data: [lost, { ...unclear, ...patch }] });
+  const unproven = [
+    ...[undefined, 503, { ...listed, has_more: true }, { ...listed, data: [lost] }, { ...listed, data: [lost, unclear, unclear] }].map(record => [list, record]),
+    ...[{ status: 'succeeded' }, { status: 'unknown' }, { charge: 'ch_other' }, { amount: 1 }, { failure_balance_transaction: null }, { balance_transaction: null }]
+      .map(patch => [list, row(patch)]),
+    [undo, undefined], [undo, 503], ...[{ source: 're_other' }, { type: 'refund' }, { amount: 1, net: 1 }].map(patch => [undo, { ...reversal, ...patch }]),
+  ];
+  for (const [path, record] of unproven) {
+    const original = rt.records.get(path);
+    rt.records.set(path, record);
+    for (const event of [told, late]) await rt.send(event, record === 503 ? 503 : 409);
+    rt.records.set(path, original);
+  }
+  await rt.send(told, 401, { change: true });
+  await rt.reopen();
+  await check({ suspense: -wallet.cents });
+  await rt.send(late);
+  await rt.send(told);
+  assert.equal(await check({}), 2);
+
+  // The refund was recorded and its credit removed. Its failure puts the credit back once.
+  const taken = refunds.add(wallet.cents);
+  await rt.send(refunds.notice(taken, 'refund.created'));
+  await check({ refunded: wallet.cents, orders: 1, state: 'refunded' });
+  const shown = ['charges/' + sale.charge.id, list, 'refunds/' + taken.id];
+  const old = shown.map(path => structuredClone(rt.records.get(path))), created = refunds.notice(taken, 'refund.created', 'old');
+  refunds.fail(taken);
+  await rt.send(refunds.notice(taken, 'refund.failed'), 200, { drop: true });
+  await rt.reopen();
+  await Promise.all(['refund.failed', 'refund.updated', 'refund.created'].map(type => rt.send(refunds.notice(taken, type, 'again'))));
+  for (const event of [failed, late, sale.event]) await rt.send(event);
+  assert.equal(await check({}), 4);
+
+  // An answer from before that failure changes nothing, and the processor has to try again.
+  const now = shown.map(path => rt.records.get(path));
+  shown.forEach((path, n) => rt.records.set(path, old[n]));
+  for (const event of [created, late]) await rt.send(event, 503);
+  shown.forEach((path, n) => rt.records.set(path, now[n]));
+  for (const event of [created, late]) await rt.send(event);
+  assert.equal(await check({}), 4);
+
+  // One of two refunds fails. The other one stands, so the order waits until the rest is returned.
+  const [small, large] = [refunds.add(5000), refunds.add(15000)];
+  for (const refund of [large, small]) await rt.send(refunds.notice(refund, 'refund.created'));
+  await check({ refunded: wallet.cents, orders: 1, state: 'refunded' });
+  refunds.fail(large);
+  await rt.send(refunds.notice(large, 'refund.failed'));
+  await check({ suspense: -5000, refunded: 5000, state: 'review' });
+  await rt.send(refunds.notice(refunds.add(15000), 'refund.created'));
+  assert.equal(await check({ refunded: wallet.cents, orders: 1, state: 'refunded' }), 7);
+
+  // The refund comes before its payment, which therefore grants nothing until the refund fails.
+  const early = await order(rt, c, 'undone_early');
+  const first = refundsOf(early, rt.records), returnedFirst = first.add(wallet.cents);
+  await rt.send(first.notice(returnedFirst, 'refund.created'));
+  await rt.send(early.event);
+  orders++;
+  await check({ refunded: 2 * wallet.cents, orders: 1, state: 'refunded', of: early });
+  first.fail(returnedFirst);
+  await rt.send(first.notice(returnedFirst, 'refund.failed'));
+  await rt.send(early.event);
+  assert.equal(await check({ refunded: wallet.cents, orders: 2, of: early }), 8);
+  console.log('M7 failed refund unproven records=' + unproven.length + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
+}
+
+// The Worker stops, or loses an answer, between the seat reservation and the account's decision.
+// Nobody returns to that checkout. The pool then asks the account, which decides for good.
+async function abandoned(makeOwner) {
+  const row = tag => ({ ...plans[0], tag: 'seat_' + tag });
+  const teams = ['unsent', 'unheard', 'uncleaned', 'late', 'stocked', 'next', 'kept'];
+  const pass = async () => false;
+  let interrupt = pass;
+  const seatCheck = 400;
+  const rt = runtime(plans.map(p => p.tier), teams.map(tag => accountFor(row(tag))), { interrupt: call => interrupt(call), seatCheck });
+  const purchase = { kind: 'subscribe', tier: plans[0].tier, seats: 1 };
+  try {
+    await rt.start();
+    const pool = async (seats = 1) => (await rt.system('billing', 'capacity/inventory', { seats })).reserved;
+    await pool();
+    const owners = Object.fromEntries(await Promise.all(teams.map(async tag => [tag, await open(rt, row(tag), makeOwner)])));
+    const confirm = async tag => {
+      const { quote, revision } = await owners[tag].call({ op: 'quote', purchase });
+      const action = { op: 'checkout', key: randomUUID(), purchase, ...confirmed(quote) };
+      return () => owners[tag].call(action, revision);
+    };
+    const orders = async tag => (await owners[tag].call({ op: 'view' })).invoices.map(i => i.state);
+    // Loses one call of this account. With `hold`, the call waits for it instead.
+    const at = (tag, op, when, { hold, after = 0 } = {}) => {
+      let seen = 0;
+      const name = op === 'inventory/apply' ? 'billing' : accountFor(row(tag));
+      return new Promise(reached => {
+        interrupt = async call => {
+          if (call.op !== op || call.name !== name || call.when !== when || seen++ !== after) return false;
+          reached();
+          await hold;
+          return !hold;
+        };
+      });
+    };
+    const settled = () => sleep(seatCheck * 3);
+
+    // The reservation is the last thing that happened.
+    for (const [tag, op, when] of [['unsent', 'billing/owner', 'before'], ['stocked', 'inventory/apply', 'after']]) {
+      const checkout = await confirm(tag), next = await confirm('next');
+      at(tag, op, when);
+      await assert.rejects(checkout());
+      interrupt = pass;
+      await assert.rejects(next());
+      assert.equal(await pool(), 1);
+      await rt.reopen();
+      await settled();
+      assert.equal(await pool(), 0, tag + ' still holds the last seat');
+      assert.deepEqual(await orders(tag), []);
+      await assert.rejects(checkout());
+      assert.equal(await pool(), 0);
+    }
+
+    // The account refused while the pool was unreachable, so the pool never heard of it.
+    const moved = await confirm('uncleaned'), { revision } = await owners.uncleaned.call({ op: 'view' });
+    let go, hold = new Promise(resolve => { go = resolve; });
+    const waiting = at('uncleaned', 'billing/owner', 'before', { hold });
+    const refused = assert.rejects(moved());
+    await waiting;
+    interrupt = async call => call.op === 'inventory/apply';
+    await assert.rejects(owners.uncleaned.call({ op: 'configure', key: randomUUID(), amount: usd(wallet.cents), cap: usd(wallet.cents) }, revision));
+    go();
+    await refused;
+    interrupt = pass;
+    assert.equal(await pool(), 1);
+    await settled();
+    assert.equal(await pool(), 0, 'a refused checkout still holds the last seat');
+
+    // No answer from the account is no evidence. The seat stays reserved until there is one.
+    const late = await confirm('late'), next = await confirm('next');
+    hold = new Promise(resolve => { go = resolve; });
+    const started = at('late', 'billing/owner', 'before', { hold });
+    const overtaken = assert.rejects(late());
+    await started;
+    for (const when of ['after', 'before']) {
+      let asked = 0;
+      interrupt = async call => call.op === 'billing/close-checkout' && call.name === accountFor(row('late')) && call.when === when && ++asked > 0;
+      await settled();
+      await assert.rejects(next());
+      assert(asked > 1, 'the pool stopped asking');
+    }
+    interrupt = pass;
+    await settled();
+    // Another account takes the seat, and only then does the old request arrive.
+    await next();
+    go();
+    await overtaken;
+    await assert.rejects(late());
+    assert.deepEqual([await orders('late'), await orders('next'), await pool(1)], [[], ['pending'], 1]);
+
+    // The account committed the order and its reply was lost. That seat is sold.
+    await pool(2);
+    const kept = await confirm('kept');
+    at('kept', 'billing/owner', 'after');
+    await assert.rejects(kept());
+    interrupt = pass;
+    await rt.reopen();
+    await settled();
+    await assert.rejects((await confirm('uncleaned'))());
+    await kept();
+    assert.deepEqual([await orders('kept'), await pool(2)], [['pending'], 2]);
+    console.log('M7 abandoned checkout last seat released after the account closed it, 4 ways. Kept while unanswered=1 and when sold=1. Late request=409');
+  } finally { await rt.close(); }
+}
+
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -577,9 +792,11 @@ export async function runPaired(makeOwner) {
     await refund(rt, early, true);
     await addSeat(rt, makeOwner);
     await unmatched(rt, makeOwner);
+    await failedRefund(rt, makeOwner);
     await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }
+  await abandoned(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

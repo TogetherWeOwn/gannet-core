@@ -72,3 +72,34 @@ export function delivery(sale, type, id) {
     livemode: false, created: 1797552000, data: { object: structuredClone(sale[record]) },
   };
 }
+
+// The refunds of one charge. A refund that fails keeps its record and gains the balance
+// transaction that took the money back. The charge then stops counting it.
+export function refundsOf(sale, records) {
+  const rows = [], { charge } = sale;
+  const move = (id, type, refund, amount) => records.set('balance_transactions/' + id, {
+    id, type, object: 'balance_transaction', livemode: false, currency: 'usd', source: refund.id, amount, net: amount, fee: 0,
+  });
+  const settle = () => {
+    const returned = rows.filter(r => r.status === 'succeeded').reduce((sum, r) => sum + r.amount, 0);
+    Object.assign(charge, { amount_refunded: returned, refunded: returned === charge.amount });
+    records.set('charges/' + charge.id + '/refunds', { object: 'list', has_more: false, data: rows });
+  };
+  return {
+    add(amount) {
+      const tag = rows.length + '_' + sale.refund.id;
+      const refund = { ...sale.refund, id: sale.refund.id + '_' + rows.length, amount, balance_transaction: 'txn_out_' + tag, failure_balance_transaction: null };
+      rows.push(refund);
+      records.set('refunds/' + refund.id, refund);
+      move(refund.balance_transaction, 'refund', refund, -amount);
+      settle();
+      return refund;
+    },
+    fail(refund) {
+      Object.assign(refund, { status: 'failed', failure_balance_transaction: refund.balance_transaction.replace('out', 'back') });
+      move(refund.failure_balance_transaction, 'refund_failure', refund, refund.amount);
+      settle();
+    },
+    notice: (refund, type, tag = '') => delivery({ ...sale, refund }, type, 'evt_' + type.slice(7) + '_' + refund.id + tag),
+  };
+}

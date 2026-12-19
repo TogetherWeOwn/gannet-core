@@ -23,7 +23,26 @@ const events = [
   'balance.available',
 ];
 
-export function runtime(plans, accounts) {
+// Stands between the Worker and its objects. It can lose a request or its reply, or hold one
+// back, as a stopped Worker or an unreachable object does.
+const relay = `import { DurableObject } from 'cloudflare:workers';
+const relay = target => class extends DurableObject {
+  async fetch(request) {
+    const { name } = this.ctx.id;
+    const pass = async when => {
+      const r = await this.env.INTERRUPT.fetch('https://relay' + new URL(request.url).pathname, { headers: { name, when } });
+      if (!r.ok) throw new Error('interrupted');
+    };
+    await pass('before');
+    const reply = await this.env[target].getByName(name).fetch(request.url, { method: request.method, headers: request.headers, body: await request.text() });
+    await pass('after');
+    return reply;
+  }
+};
+export const Account = relay('ACCOUNT'), Capacity = relay('CAPACITY');
+export default {};`;
+
+export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gannet-m7-'));
   const storage = join(root, 'storage');
   const backup = join(root, 'checkpoint');
@@ -54,6 +73,21 @@ export function runtime(plans, accounts) {
     return typeof value === 'number' ? new Response(null, { status: value })
       : value ? Response.json(value) : new Response(null, { status: 404 });
   }
+  // A class exists only in a Worker that binds its own copy.
+  const objects = scriptName => Object.fromEntries(['Account', 'Capacity'].flatMap(className => [
+    [className.toUpperCase(), { className, scriptName, useSQLite: true }],
+    ...(scriptName ? [['OWN_' + className.toUpperCase(), { className, useSQLite: true }]] : []),
+  ]));
+  const relays = interrupt ? [{
+    name: 'relay', compatibilityDate: '2026-12-01', modules: true, script: relay, durableObjects: objects('gannet-gateway'),
+    serviceBindings: {
+      INTERRUPT: async request => {
+        const { name, when } = Object.fromEntries(request.headers);
+        const lost = await interrupt({ op: new URL(request.url).pathname.slice(1), name, when });
+        return new Response(null, { status: lost ? 503 : 200 });
+      },
+    },
+  }] : [];
   async function start() {
     mf = new Miniflare(convertV4MiniflareOptions({
       host: '127.0.0.1', port: 0, cf: false, resourcePersistencePath: storage,
@@ -63,14 +97,15 @@ export function runtime(plans, accounts) {
           { type: 'ESModule', path: join(build, 'index.js') },
           { type: 'CompiledWasm', path: join(build, 'index_bg.wasm') },
         ],
-        durableObjects: { ACCOUNT: { className: 'Account', useSQLite: true }, CAPACITY: { className: 'Capacity', useSQLite: true } },
+        durableObjects: objects(interrupt && 'relay'),
         bindings: {
           GANNET_MODE: 'synthetic', CLOCK: 'controlled', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
           STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
+          ...(seatCheck && { SEAT_CHECK_MS: String(seatCheck) }),
         },
         serviceBindings: { STRIPE_TEST_API: lookup },
         outboundService: () => { egress++; throw new Error('Unexpected egress'); },
-      }],
+      }, ...relays],
     }));
     await mf.ready;
     core = await mf.getWorker('gannet-gateway');
