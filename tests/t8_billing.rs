@@ -1916,6 +1916,80 @@ fn nulls_that_an_earlier_build_took_for_proof_stop_the_account_before_any_notice
 }
 
 #[test]
+fn the_owner_and_the_books_see_how_much_is_under_review() {
+    // The first invoice and the report, in cents. A view without an amount has nothing to review.
+    let told = |a: &mut Account| {
+        let view = serde_json::to_value(a.owner(Action::View).unwrap()).unwrap();
+        let report = serde_json::to_value(a.book.report().unwrap()).unwrap();
+        let stored = serde_json::to_string(&a.book).unwrap();
+        assert!(!stored.contains("disputed"), "{stored}");
+        assert_eq!(view["review"], a.book.blocks_spend(a.ctx.now_ms));
+        [&view["invoices"][0]["disputed"], &report["disputed"]]
+            .map(|v| v.as_str().map(|v| v.parse::<Amount>().unwrap()))
+    };
+    let (amount, nothing) = (|c| [Some(money(c)); 2], [None, Some(Amount::ZERO)]);
+    let mut fresh = Account::new();
+    let link = wallet_order(&mut fresh, "wallet");
+    let paid = payment(&link, 610, true);
+    fresh
+        .deliver(Some(&link), "evt_paid", paid.clone())
+        .unwrap();
+    assert_eq!(told(&mut fresh), nothing);
+
+    // The charge shows a return, and the refunds that explain it come one by one.
+    let mut a = fresh.clone();
+    for cents in [5000, 20000, 20000] {
+        a.observe(Some(&link), "evt_more", paid.clone(), money(cents))
+            .unwrap_err();
+        assert_eq!(told(&mut a), amount(cents));
+    }
+    for (id, cents, left) in [("re_a", 5000, amount(20000)), ("re_b", 15000, nothing)] {
+        let event = returned(&link, id, cents);
+        a.observe(Some(&link), id, event, money(20000)).unwrap();
+        assert_eq!(told(&mut a), left);
+    }
+    // One of them fails, so the other one waits for a decision.
+    let list = [standing("re_a", 5000), failed("re_b", 15000)];
+    a.fail(&link, "evt_failed", 5000, &list).unwrap();
+    assert_eq!(told(&mut a), amount(5000));
+
+    // Nothing shows where the money of a canceled refund is. The return on the charge and the
+    // refund are the same money.
+    for seen in [0, 20000] {
+        let mut a = fresh.clone();
+        if seen > 0 {
+            a.observe(Some(&link), "evt_seen", paid.clone(), money(seen))
+                .unwrap_err();
+        }
+        for _ in 0..2 {
+            a.fail(&link, "evt_null", 0, &[ended("re_a", 20000, None)])
+                .unwrap_err();
+            assert_eq!(told(&mut a), amount(20000));
+        }
+        a.fail(&link, "evt_true", 0, &[failed("re_a", 20000)])
+            .unwrap();
+        assert_eq!(told(&mut a), nothing);
+        // An earlier build recorded the same cancellation without a movement.
+        let mut old = inherited(a, |failure| {
+            failure.remove("out");
+            failure["reversal"] = Value::Null;
+        });
+        assert_eq!(told(&mut old), amount(20000));
+    }
+
+    // A payment that came too late bought nothing.
+    let mut a = Account::new();
+    let purchase = Purchase::Subscribe {
+        tier: Usd100,
+        seats: 1,
+    };
+    a.checkout("late", purchase, 10000, 10500, 0);
+    a.ctx.now_ms += 1_800_000;
+    a.pay("late", 10000, 320);
+    assert_eq!(told(&mut a), amount(10000));
+}
+
+#[test]
 fn what_an_earlier_build_kept_about_an_open_refund_is_still_read() {
     let mut a = Account::new();
     let link = wallet_order(&mut a, "wallet");

@@ -49,8 +49,8 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
   const root = beside?.shared.root ?? mkdtempSync(join(tmpdir(), 'gannet-m7-'));
   const storage = join(root, 'storage');
   const backup = join(root, 'checkpoint');
-  const shared = beside?.shared ?? { root, systemKey: random(), ownerKey: random(), signing: 'whsec_' + random(), previous: 'whsec_' + random(), keys: new Map() };
-  const { systemKey, ownerKey, signing, previous, keys } = shared;
+  const shared = beside?.shared ?? { root, systemKey: random(), webKey: random(), ownerKey: random(), signing: 'whsec_' + random(), previous: 'whsec_' + random(), keys: new Map() };
+  const { systemKey, webKey, ownerKey, signing, previous, keys } = shared;
   const config = {
     sandbox: 'acct_gannet_fixture', destination: 'we_test',
     customers: Object.fromEntries(accounts.map(account => ['cus_' + account, account])),
@@ -106,7 +106,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
         ],
         durableObjects: objects(interrupt && 'relay'),
         bindings: {
-          GANNET_MODE: 'synthetic', CLOCK: 'controlled', SYSTEM_KEY: systemKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
+          GANNET_MODE: 'synthetic', CLOCK: 'controlled', SYSTEM_KEY: systemKey, WEB_KEY: webKey, BILLING_OWNER_KEY: ownerKey, ROUTES: '[]',
           STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
           ...(seatCheck && { SEAT_CHECK_MS: String(seatCheck) }),
           ...(handoff !== undefined && { HANDOFF: handoff }),
@@ -212,22 +212,23 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (beside) return;
     console.log('M7 private cleanup removed temporary SQLite and checkpoints, external calls=0');
   }
-  async function system(account, op, data = {}, status = 200) {
-    const target = '/system/' + op;
+  async function signed(target, key, account, data, status) {
     const at = String(Date.now()), nonce = randomUUID(), body = JSON.stringify(data);
-    const signature = hmac(systemKey, ['gannet-system-v1', 'POST', target, account, at, nonce, hash(body)].join('\n'));
+    const signature = hmac(key, ['gannet-system-v1', 'POST', target, account, at, nonce, hash(body)].join('\n'));
     const r = await core.fetch(base + target, {
       method: 'POST', body,
       headers: { 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature },
     });
-    assert.equal(r.status, status, op + ' expected ' + status + ' got ' + r.status);
+    assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
     return r.json();
   }
+  const system = (account, op, data = {}, status = 200) => signed('/system/' + op, systemKey, account, data, status);
+  const web = (account, op) => signed('/web/' + op, webKey, account, { by: 'owner', generation: '0' }, 200);
   // The account's own key, so a spend takes the same admission path as a user's.
   async function user(account, target, data, status = 200) {
     if (!keys.has(account)) keys.set(account, (await system(account, 'keys/issue', { by: 'owner', scope: 'all' })).token);
     const r = await core.fetch(base + target, {
-      method: 'POST', body: JSON.stringify(data),
+      method: data ? 'POST' : 'GET', body: data && JSON.stringify(data),
       headers: { authorization: 'Bearer ' + keys.get(account), 'content-type': 'application/json' },
     });
     assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
@@ -274,5 +275,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, closed, stored, close, system, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, closed, stored, close, system, web, user, owner, publish, send, records };
 }

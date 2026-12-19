@@ -772,6 +772,9 @@ async function watch(rt, row, makeOwner) {
   const book = async () => JSON.parse((await rt.stored()).find(o => o.name === c.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'billing').v);
   const check = async (stopped, suspense = 0) => {
     const v = await c.call({ op: 'view' }), cash = await rt.system(c.account, 'billing/report'), { entries } = await rt.system(c.account, 'ledger/state');
+    // The owner sees the amount under review, and nobody is told that stopped credit is spendable.
+    const pages = [await rt.web(c.account, 'dashboard'), await rt.user(c.account, '/v1/computers')].map(page => page.balance.spendable), spendable = stopped ? 0 : orders * wallet.grant;
+    assert.deepEqual([v.invoices.map(i => i.disputed).filter(Boolean), cash.disputed, pages], [stopped ? [usd(wallet.cents)] : [], usd(stopped ? wallet.cents : 0), Array(2).fill(usd(spendable))]);
     assert.deepEqual([v.review, cash.suspense_pico, v.wallet, cash.gross, cash.fees, cash.refunds, entries.filter(e => e.event_key.startsWith('billing ')).length],
       [stopped, pico(suspense), usd(orders * wallet.grant), usd(orders * wallet.cents), usd(orders * wallet.fee), usd(0), orders]);
     const request = row.tag + '-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);
@@ -797,11 +800,14 @@ async function watch(rt, row, makeOwner) {
     assert.equal(failures[s.refund.id].reversal, real[back]);
     assert.equal(Object.values(kept).some(order => order.refunds_seen), false);
   };
-  return { begun, check, held, recovered, count: () => orders };
+  // Every notice of this return is over. The system only names the order, and the Worker reads the
+  // processor's records again.
+  const recheck = (s, status = 200) => rt.system(c.account, 'billing/recheck', { key: s.sale.link.key }, status);
+  return { begun, check, held, recovered, recheck, count: () => orders };
 }
 
 async function lateMovement(rt, makeOwner) {
-  const { begun, check, held, recovered, count } = await watch(rt, hidden, makeOwner);
+  const { begun, check, held, recovered, recheck, count } = await watch(rt, hidden, makeOwner);
   // The money left and has not come back. The records and the balance learn of both movements last.
   // Until then this refund looks the same as one that never moved money, so none of them reopens.
   // Both words for the end of a refund say the same about its money.
@@ -821,6 +827,33 @@ async function lateMovement(rt, makeOwner) {
     s.refunds.fail(s.refund, word);
     await recovered(s, { ...s.refund });
   }
+  // The last notice came before the records were complete. No other one comes, and the order of
+  // another account gives no answer here.
+  for (const word of ['failed', 'canceled']) {
+    const s = await begun(true, 'leave', word), debit = { ...s.refund };
+    s.blanks();
+    rt.records.set(s.movements, empty);
+    await held(s, [s.tell('refund.failed')], -wallet.cents);
+    for (const status of [409, 409]) assert.equal((await recheck(s, status)).error, 'reconcile_purchase');
+    rt.records.set(s.movements, 503);
+    await recheck(s, 503);
+    rt.records.delete(s.movements);
+    s.names(debit);
+    await recheck(s, 409);
+    await check(true, -wallet.cents);
+    s.refunds.fail(s.refund, word);
+    await Promise.all([recheck(s), recheck(s), recheck(s)]);
+    await rt.reopen();
+    await recheck(s);
+    await rt.send(s.tell('refund.failed'));
+    await check(false);
+  }
+  const gone = await begun(true);
+  for (const question of [{}, { key: gone.sale.link.key, settled: true }]) await rt.system(accountFor(hidden), 'billing/recheck', question, 400);
+  await rt.system(accountFor(wallet), 'billing/recheck', { key: gone.sale.link.key }, 409);
+  await recheck(gone);
+  await check(false);
+
   // A cancellation with two proven movements settles like any other failure.
   await recovered(await begun(true, 'fail', 'canceled'));
 
@@ -850,6 +883,9 @@ async function lateMovement(rt, makeOwner) {
   }
   rt.records.delete(clean.movements);
   await quiet.held(clean, ['refund.updated', 'refund.failed', ...payments].map(type => clean.tell(type)), -wallet.cents);
+  // Reading again proves nothing new either.
+  for (let n = 0; n < 2; n++) await quiet.recheck(clean, 409);
+  await quiet.check(true, -wallet.cents);
 
   // A notice named another transaction. It stands until that transaction's own complete record and
   // the record of its owner both say that it belongs there. Neither an unfamiliar source nor an

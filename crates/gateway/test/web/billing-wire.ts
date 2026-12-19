@@ -61,7 +61,9 @@ export function createBillingReader(
 			seen.add(i.key);
 			return {
 				key: i.key, kind: label(invoiceKind, i.kind), state: label(invoiceState, i.state),
-				due: money(i.due), grant: money(i.grant), refund: money(i.refund), settled: flag(i.settled)
+				due: money(i.due), grant: money(i.grant), refund: money(i.refund), settled: flag(i.settled),
+				// Only an invoice under review has an amount here, and an earlier gateway sends none.
+				disputed: i.disputed === undefined ? null : money(i.disputed)
 			};
 		});
 		return {
