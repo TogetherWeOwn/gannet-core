@@ -36,6 +36,7 @@ const wallet = { cents: 20000, grant: 20400, fee: 610, tag: 'wallet' };
 const returned = { ...wallet, tag: 'returned' };
 const bystander = { ...wallet, tag: 'bystander' };
 const undone = { ...wallet, tag: 'undone' };
+const hidden = { ...wallet, tag: 'hidden' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
 const pico = cents => String(BigInt(cents) * 10000000000n);
@@ -733,6 +734,123 @@ async function failedRefund(rt, makeOwner) {
   console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 1) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
 }
 
+// A refund is pending, takes the money and fails. Its records then say that no money moved, and no
+// answer ever named a movement. Only the processor's balance can tell that from a true cancellation.
+// The balance itself can also learn of the movement last.
+async function lateMovement(rt, makeOwner) {
+  const c = await open(rt, hidden, makeOwner);
+  const out = 'balance_transaction', back = 'failure_balance_transaction', nothing = { [out]: null, [back]: null };
+  const held = async () => JSON.parse((await rt.stored()).find(o => o.name === c.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'billing').v);
+  let orders = 0, attempts = 0;
+  // The return shows on the charge first, or the account hears of the refund only once it has failed.
+  const begun = async (seen, end = 'fail') => {
+    const sale = await fund(rt, c, 'hidden' + orders++), refunds = refundsOf(sale, rt.records), refund = refunds.add(wallet.cents, 'pending');
+    if (seen) await rt.send(notice(sale, 'invoice.paid', 'hidden_seen' + orders), 409);
+    refunds[end](refund);
+    const real = { ...refund }, tell = (type, said = {}) => {
+      const tag = '_hidden' + attempts++, event = type.startsWith('refund.') ? refunds.notice(refund, type, tag) : notice(sale, type, tag);
+      Object.assign(event.data.object, said);
+      return event;
+    };
+    return { sale, refund, real, tell, names: () => Object.assign(refund, real), blanks: () => Object.assign(refund, nothing), movements: 'balance_transactions?source=' + refund.id };
+  };
+  const check = async (stopped, suspense = 0) => {
+    const v = await c.call({ op: 'view' }), cash = await rt.system(c.account, 'billing/report'), { entries } = await rt.system(c.account, 'ledger/state');
+    assert.deepEqual([v.review, cash.suspense_pico, v.wallet, cash.gross, cash.fees, cash.refunds, entries.filter(e => e.event_key.startsWith('billing ')).length],
+      [stopped, pico(suspense), usd(orders * wallet.grant), usd(orders * wallet.cents), usd(orders * wallet.fee), usd(0), orders]);
+    const request = 'hidden-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);
+    if (stopped) assert.equal(answer.error, 'billing_reconciliation');
+    else await rt.system(c.account, 'ledger/release', { request, event: 'no-work-' + request });
+  };
+  const payments = ['invoice.paid', 'charge.updated', 'charge.refunded'];
+  // The records name both movements at last. Copies arrive together and again after a restart.
+  const recovered = async s => {
+    s.names();
+    const told = s.tell('refund.failed');
+    await Promise.all([told, told, s.tell('refund.updated'), s.tell('invoice.paid')].map(event => rt.send(event)));
+    await rt.reopen();
+    for (const event of [told, ...payments.map(type => s.tell(type))]) await rt.send(event);
+    await check(false);
+    const book = await held();
+    assert.equal(book.failures[s.refund.id].reversal, s.real[back]);
+    assert.equal(Object.values(book.orders).some(order => order.refunds_seen), false);
+  };
+
+  // The balance shows the movement. The first answers all say nothing moved, and they are refused.
+  for (const [seen, type] of [[true, 'refund.failed'], [true, 'invoice.paid'], [true, 'charge.updated'], [false, 'refund.failed']]) {
+    const s = await begun(seen);
+    s.blanks();
+    await rt.send(s.tell(type), 409);
+    await rt.reopen();
+    for (const later of payments) await rt.send(s.tell(later), 409);
+    await check(true, seen ? -wallet.cents : 0);
+    await recovered(s);
+  }
+
+  // The account never saw the return, and the first notice about it comes with the charge.
+  const charged = await begun(false);
+  await rt.send(charged.tell('charge.refunded', { refunds: { object: 'list', has_more: false, data: [{ ...charged.real }] } }));
+  await recovered(charged);
+
+  // The balance shows nothing yet, so the answer is accepted. The movement then contradicts it.
+  for (const type of ['refund.failed', 'invoice.paid', 'charge.updated']) {
+    const s = await begun(true), empty = { object: 'list', has_more: false, data: [] };
+    s.blanks();
+    rt.records.set(s.movements, empty);
+    await rt.send(s.tell('refund.failed'));
+    await check(false);
+    if (type === 'refund.failed') {
+      // The notice names both and no record does. The account stops until they agree.
+      await rt.send(s.tell(type, s.real), 409);
+      await rt.reopen();
+      for (const later of payments) await rt.send(s.tell(later), 409);
+      await check(true);
+    } else {
+      // No notice of the refund comes. A later notice of the payment reads the true records.
+      s.names();
+      await rt.send(s.tell(type));
+    }
+    rt.records.delete(s.movements);
+    await recovered(s);
+  }
+
+  // No money moved. An answer that does not say so clearly proves nothing.
+  const clean = await begun(true, 'cancel'), none = { object: 'list', has_more: false, data: [] };
+  const unclear = { missing: 404, unavailable: 503, 'no JSON': '{"object":', 'no list': { ...none, object: 'refund' }, 'more pages': { ...none, has_more: true }, 'no rows': { ...none, data: undefined },
+    'a movement of another refund': { ...none, data: [{ object: 'balance_transaction', id: 'txn_other', type: 'refund', source: 're_other' }] } };
+  for (const answer of Object.values(unclear)) {
+    rt.records.set(clean.movements, answer);
+    for (const type of ['refund.updated', 'invoice.paid']) await rt.send(clean.tell(type), answer === 503 ? 503 : 409);
+    await check(true, -wallet.cents);
+  }
+  rt.records.delete(clean.movements);
+  await rt.send(clean.tell('invoice.paid'));
+  await check(false);
+
+  // A notice named another transaction. It stands until that transaction's own record, complete and
+  // readable, says that it is something else.
+  let invalid;
+  for (const field of [out, back]) {
+    const s = await begun(true), odd = 'txn_odd_' + s.refund.id, path = 'balance_transactions/' + odd, real = rt.records.get('balance_transactions/' + s.real[field]);
+    await rt.send(s.tell('refund.failed', { [field]: odd }), 409);
+    const other = { ...real, id: odd, source: 're_other' };
+    invalid = { missing: undefined, unavailable: 503, 'no JSON': '{"object":', 'no source': { ...other, source: undefined }, 'null source': { ...other, source: null }, 'another ID': { ...other, id: 'txn_other' },
+      'another object': { ...other, object: 'charge' }, 'no type': { ...other, type: undefined }, live: { ...other, livemode: true }, 'the same refund': { ...real, id: odd } };
+    for (const [why, record] of Object.entries(invalid)) {
+      rt.records.set(path, record);
+      s.names();
+      for (const type of ['refund.failed', 'invoice.paid']) await rt.send(s.tell(type), record === 503 ? 503 : 409);
+      // The name was not lost, so nulls prove nothing either.
+      s.blanks();
+      await rt.send(s.tell('invoice.paid'), 409);
+      await check(true, -wallet.cents).catch(cause => { throw new Error(field + ' ' + why, { cause }); });
+    }
+    rt.records.set(path, other);
+    await recovered(s);
+  }
+  console.log('M7 late movement refused unnamed=4 accepted first=3 unclear balance=' + Object.keys(unclear).length + ' unclear earlier name=' + 2 * Object.keys(invalid).length + '. Each recovered once, postings=' + orders);
+}
+
 // The Worker stops, or loses an answer, between the seat reservation and the account's decision.
 // Nobody returns to that checkout. The pool then asks the account, which decides for good.
 async function abandoned(makeOwner) {
@@ -970,7 +1088,7 @@ async function handoff(makeOwner) {
 }
 
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -1017,6 +1135,7 @@ export async function runPaired(makeOwner) {
     await addSeat(rt, makeOwner);
     await unmatched(rt, makeOwner);
     await failedRefund(rt, makeOwner);
+    await lateMovement(rt, makeOwner);
     await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }

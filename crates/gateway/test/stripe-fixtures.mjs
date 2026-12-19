@@ -73,9 +73,15 @@ export function delivery(sale, type, id) {
   };
 }
 
+// The processor's balance, asked for one refund. The last movement comes first.
+export const movementsOf = (records, refund) => ({
+  object: 'list', has_more: false,
+  data: [...records].filter(([path, r]) => path.startsWith('balance_transactions/') && r?.source === refund).map(([, r]) => r).reverse(),
+});
+
 // The refunds of one charge. A refund that fails keeps its record and gains the balance
 // transaction that took the money back. The charge then stops counting it. A pending refund
-// counts as well, and names no transaction yet.
+// counts as well, and names no transaction yet. If it fails, the money left in between.
 export function refundsOf(sale, records) {
   const rows = [], { charge } = sale;
   const move = (id, type, refund, amount) => records.set('balance_transactions/' + id, {
@@ -97,6 +103,10 @@ export function refundsOf(sale, records) {
       return refund;
     },
     fail(refund) {
+      if (!refund.balance_transaction) {
+        refund.balance_transaction = 'txn_out_late_' + refund.id;
+        move(refund.balance_transaction, 'refund', refund, -refund.amount);
+      }
       Object.assign(refund, { status: 'failed', failure_balance_transaction: refund.balance_transaction.replace('out', 'back') });
       move(refund.failure_balance_transaction, 'refund_failure', refund, refund.amount);
       settle();

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { movementsOf } from './stripe-fixtures.mjs';
 
 const build = resolve(import.meta.dirname, '../build');
 const hash = body => createHash('sha256').update(body).digest('hex');
@@ -63,17 +64,19 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
   let reads = 0, egress = 0, mf, core, handoff;
   async function lookup(request) {
     reads++;
-    const url = new URL(request.url);
-    if (url.origin !== 'https://stripe-test.internal' || request.method !== 'GET' || url.search ||
+    const url = new URL(request.url), name = url.pathname.slice(4) + url.search;
+    // The only question that has a query. It asks for the movements of one refund.
+    const [, refund] = /^balance_transactions\?source=(re_\w+)$/.exec(name) ?? [];
+    if (url.origin !== 'https://stripe-test.internal' || request.method !== 'GET' || (url.search && !refund) ||
         !url.pathname.startsWith('/v1/') || request.headers.has('authorization')) {
       egress++;
       return new Response(null, { status: 403 });
     }
-    // A list of records answers in that order. The last one repeats.
-    const record = records.get(url.pathname.slice(4));
+    // A list of records answers in that order. The last one repeats. A text is a body that is no JSON.
+    const record = records.get(name) ?? (refund && movementsOf(records, refund));
     const value = Array.isArray(record) && record.length > 1 ? record.shift() : [record].flat()[0];
     return typeof value === 'number' ? new Response(null, { status: value })
-      : value ? Response.json(value) : new Response(null, { status: 404 });
+      : typeof value === 'string' ? new Response(value) : value ? Response.json(value) : new Response(null, { status: 404 });
   }
   // A class exists only in a Worker that binds its own copy.
   const objects = scriptName => Object.fromEntries(['Account', 'Capacity'].flatMap(className => [
