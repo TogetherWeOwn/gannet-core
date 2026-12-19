@@ -8,6 +8,9 @@
 //! pool's alarm asks the account to close it. The account answers with its committed
 //! snapshot, and from then on refuses that checkout if it was not part of it. Without
 //! an answer the seats stay reserved and the alarm asks again.
+//!
+//! A previous Worker has no such alarm. Before one may serve, the pool is paused, so that
+//! no attempt can open, and every open one has to end as above.
 
 use gannet_core::api::from_wire;
 use gannet_core::billing::{Action, Owner, Purchase, Stock, View};
@@ -28,6 +31,12 @@ struct Limit {
     seats: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pause {
+    paused: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Change {
     account: AccountId,
@@ -43,6 +52,7 @@ enum Step {
 
 enum Command {
     Set(Limit),
+    Pause(Pause),
     Reconcile(Change),
 }
 
@@ -69,6 +79,20 @@ struct Inventory {
     #[serde(deserialize_with = "exact::de")]
     reserved: i64,
 }
+
+/// Whether the pool is paused, and how many attempts are open.
+#[derive(Deserialize)]
+struct Checkouts {
+    #[serde(deserialize_with = "exact::de")]
+    paused: i64,
+    #[serde(deserialize_with = "exact::de")]
+    open: i64,
+}
+
+/// The pause is stored with the pool, so that it also refuses a previous Worker, which
+/// does not know it.
+const PAUSE: &str = "CREATE TRIGGER IF NOT EXISTS seat_pause BEFORE INSERT ON seat_attempt
+    BEGIN SELECT RAISE(ABORT, 'seat checkouts are paused'); END";
 
 fn tables(state: &State) -> Result<(), Fail> {
     let sql = state.storage().sql();
@@ -115,6 +139,7 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
     let sql = state.storage().sql();
     let update = match op {
         "capacity/inventory" => Command::Set(from_wire(body.as_bytes())?),
+        "capacity/pause" => Command::Pause(from_wire(body.as_bytes())?),
         "inventory/apply" => Command::Reconcile(from_wire(body.as_bytes())?),
         _ => return Err(Fail::Http(404, "unknown_op")),
     };
@@ -129,6 +154,17 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
                     vec![int(i64::from(limit.seats))],
                 )?;
                 None
+            }
+            Command::Pause(Pause { paused }) => {
+                let change = if paused {
+                    PAUSE
+                } else {
+                    "DROP TRIGGER IF EXISTS seat_pause"
+                };
+                sql.exec(change, None)?;
+                let open = checkouts(&sql)?.open;
+                let state = serde_json::json!({ "paused": paused, "open": open });
+                return Ok(json(200, &state)?);
             }
             Command::Reconcile(change) => apply(&sql, &change, now)?,
         };
@@ -155,6 +191,28 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
     })
 }
 
+fn checkouts(sql: &SqlStorage) -> Result<Checkouts, Fail> {
+    Ok(sql
+        .exec(
+            "SELECT CAST(COUNT(*) AS TEXT) AS open, (
+               SELECT CAST(COUNT(*) AS TEXT) FROM sqlite_master WHERE type = 'trigger' AND name = 'seat_pause'
+             ) AS paused FROM seat_attempt",
+            None,
+        )?
+        .one()?)
+}
+
+/// Whether a previous Worker may serve this pool. Only a resume can undo a passing answer,
+/// because a paused pool opens no attempt.
+pub fn check_downgrade(state: &State) -> Result<(), Fail> {
+    tables(state)?;
+    match checkouts(&state.storage().sql())? {
+        Checkouts { paused: 0, .. } => Err(Fail::Http(409, "seat_checkouts_not_paused")),
+        Checkouts { open: 0, .. } => Ok(()),
+        _ => Err(Fail::Http(409, "seat_checkouts_open")),
+    }
+}
+
 fn number(n: u64) -> Result<i64, Fail> {
     i64::try_from(n).map_err(|_| Fail::Http(422, "overflow"))
 }
@@ -168,6 +226,9 @@ fn apply(sql: &SqlStorage, change: &Change, now: i64) -> Result<Option<i64>, Fai
             Ok(None)
         }
         Step::Checkout { committed, units } => {
+            if checkouts(sql)?.paused != 0 {
+                return Err(Fail::Http(409, "no_capacity"));
+            }
             if !settle(sql, account, committed)? {
                 return Err(Fail::Http(409, "reservation_conflict"));
             }

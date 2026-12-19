@@ -90,6 +90,7 @@ const SYNTHETIC_OPS: &[&str] = &[
     "billing/stripe-link",
     "billing/report",
     "capacity/inventory",
+    "capacity/pause",
 ];
 
 /// One supplier path for one exact model version. Routes for a model are tried in
@@ -453,7 +454,9 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
     {
         return passthrough(e);
     }
-    if op == "capacity/inventory" && gate.account.as_str() != inventory::POT {
+    if matches!(op, "capacity/inventory" | "capacity/pause")
+        && gate.account.as_str() != inventory::POT
+    {
         return error(404, "no_route");
     }
     if matches!(

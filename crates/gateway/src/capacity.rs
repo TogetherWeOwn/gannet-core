@@ -534,9 +534,15 @@ impl DurableObject for Capacity {
 
 impl Capacity {
     fn seats(&self, op: &str, subject: &str) -> bool {
-        matches!(op, "capacity/inventory" | "inventory/apply")
-            && crate::synthetic(&self.env)
-            && subject == crate::inventory::POT
+        matches!(
+            op,
+            "capacity/inventory" | "capacity/pause" | "inventory/apply"
+        ) && self.sells(subject)
+    }
+
+    /// Whether this is the seat pool.
+    fn sells(&self, subject: &str) -> bool {
+        crate::synthetic(&self.env) && subject == crate::inventory::POT
     }
 
     fn handle(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
@@ -584,6 +590,9 @@ impl Capacity {
             "capacity/guard" => {
                 if !pinned(&sql)? {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
+                }
+                if self.sells(subject) {
+                    crate::inventory::check_downgrade(&self.state)?;
                 }
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
