@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import * as C from './cases.mjs';
+import * as Computers from './computers.mjs';
 import { t6_cancel_admission } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { storageCompatibility } from './compatibility.mjs';
@@ -134,6 +135,13 @@ try {
   if (proven.status !== 200) throw new Error(`proving the burst pot: ${proven.status} ${proven.text}`);
 
   if (want('storage_compatibility')) await runCase(exact, 'direct', 'storage_compatibility', storageCompatibility, provider);
+  for (const [name, test] of Object.entries(Computers)) {
+    if (!want(name)) continue;
+    await runCase(exact, 'direct', name, test, provider);
+    if (name !== 't9_lost_stop' && opt.routes.split(',').includes('proxy')) {
+      await runCase(exact, 'proxy', name, test, provider);
+    }
+  }
   for (const route of opt.routes.split(',')) {
     for (const name of PER_ROUTE.filter(want)) {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];

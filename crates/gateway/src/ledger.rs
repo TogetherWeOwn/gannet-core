@@ -21,6 +21,15 @@ use worker::{SqlStorage, SqlStorageValue};
 use crate::exact::{self, int};
 use crate::limits::{self, Band};
 
+/// The v1 meters only describe usage. Keep fixed wallet fees distinct from
+/// the seconds line, including on an otherwise zero-duration settlement.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerFee {
+    Start(Amount),
+    SnapshotDay(Amount),
+}
+
 pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
 
 #[derive(Debug, thiserror::Error)]
@@ -296,6 +305,13 @@ impl Ledger {
     }
 
     pub fn hold(&self, request: &RequestKey, hold: &Hold) -> Result<Receipt, LedgerError> {
+        // An arbitrary model key must never take a future machine resolution ID.
+        if ["vm-pending:", "vm-settle:", "vm-release:", "vm-day:"]
+            .iter()
+            .any(|prefix| request.as_str().starts_with(prefix))
+        {
+            return Err(LedgerError::InvalidRequest);
+        }
         if hold.max == Amount::ZERO || hold.surcharge > hold.max {
             return Err(LedgerError::InvalidRequest);
         }
@@ -365,6 +381,17 @@ impl Ledger {
         usage: &Usage,
         band: Band,
     ) -> Result<Receipt, LedgerError> {
+        self.settle_with_fee(request, event, usage, band, None)
+    }
+
+    pub fn settle_with_fee(
+        &self,
+        request: &RequestKey,
+        event: &EventKey,
+        usage: &Usage,
+        band: Band,
+        fee: Option<ComputerFee>,
+    ) -> Result<Receipt, LedgerError> {
         let mut payload = json!({ "op": "settle", "request": request, "usage": usage });
         if band != Band::Base {
             payload["band"] = json!(band);
@@ -379,7 +406,15 @@ impl Ledger {
         };
         let catalog = Catalog::for_version(&hold.price_version).ok_or(LedgerError::Invariant)?;
         let (lines, base_total) = limits::price(catalog, &hold.item, usage, band)?;
-        let total = limits::total(&lines)?;
+        let mut total = limits::total(&lines)?;
+        if let Some(extra) = fee {
+            let (ComputerFee::Start(amount) | ComputerFee::SnapshotDay(amount)) = extra;
+            if !matches!(hold.item, Item::Machine { .. }) || band != Band::Base {
+                return Err(LedgerError::UsageMismatch);
+            }
+            total = total.checked_add(amount)?;
+            payload["computer_fee"] = json!(extra);
+        }
         if total > held.total {
             return Err(LedgerError::UsageExceedsHold);
         }
@@ -417,7 +452,7 @@ impl Ledger {
             charged,
             released,
         };
-        self.record(&entry, head(hold, event), status)
+        self.record_fee(&entry, head(hold, event), status, fee)
     }
 
     pub fn release(
@@ -562,6 +597,16 @@ impl Ledger {
         head: Head,
         status: Status,
     ) -> Result<Receipt, LedgerError> {
+        self.record_fee(entry, head, status, None)
+    }
+
+    fn record_fee(
+        &self,
+        entry: &Entry<'_>,
+        head: Head,
+        status: Status,
+        fee: Option<ComputerFee>,
+    ) -> Result<Receipt, LedgerError> {
         let seq = match self.insert(entry)? {
             Inserted::New(seq) => seq,
             Inserted::Existing(receipt) => return parse(&receipt.ok_or(LedgerError::Invariant)?),
@@ -580,7 +625,13 @@ impl Ledger {
             status,
             balance: self.balance()?,
         };
-        let json = serde_json::to_string(&receipt).map_err(|_| LedgerError::Invariant)?;
+        let json = if let Some(fee) = fee {
+            let mut value = json!(receipt);
+            value["computer_fee"] = json!(fee);
+            value.to_string()
+        } else {
+            serde_json::to_string(&receipt).map_err(|_| LedgerError::Invariant)?
+        };
         self.sql.exec(
             "UPDATE entry SET receipt = ?1 WHERE seq = ?2",
             vec![json.into(), int(seq)],

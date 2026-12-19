@@ -1,0 +1,92 @@
+[
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_lost",
+    "request": "a",
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "event": "a",
+    "sequence": 3,
+    "recorded_at_ms": 4000,
+    "status": "held",
+    "held": {
+      "monthly": "0.100000000000",
+      "wallet": "0.000000000000",
+      "total": "0.100000000000"
+    },
+    "balance": {
+      "monthly": "19.900000000000",
+      "wallet": "1.000000000000",
+      "held": "0.100000000000",
+      "spendable": "20.900000000000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_lost",
+    "request": "a",
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "event": "vm-pending:ca978112ca1bbdcafac231b39a23dc4d",
+    "sequence": 4,
+    "recorded_at_ms": 15000,
+    "status": "pending",
+    "reason": "usage_unknown",
+    "disputed": {
+      "monthly": "0.100000000000",
+      "wallet": "0.000000000000",
+      "total": "0.100000000000"
+    },
+    "balance": {
+      "monthly": "19.900000000000",
+      "wallet": "1.000000000000",
+      "held": "0.100000000000",
+      "spendable": "20.900000000000"
+    }
+  },
+  {
+    "contract": "gannet.receipt.v1",
+    "account": "acct_lost",
+    "request": "a",
+    "price_version": "2026-12-18",
+    "item": {
+      "kind": "machine",
+      "size": "default"
+    },
+    "event": "vm-settle:ca978112ca1bbdcafac231b39a23dc4d",
+    "sequence": 5,
+    "recorded_at_ms": 80000,
+    "status": "settled",
+    "lines": [
+      {
+        "meter": "machine_seconds",
+        "quantity": 36,
+        "unit_price": "0.100000000000",
+        "per": "hour",
+        "amount": "0.001000000000"
+      }
+    ],
+    "charged": {
+      "monthly": "0.001000000000",
+      "wallet": "0.000000000000",
+      "total": "0.001000000000"
+    },
+    "released": {
+      "monthly": "0.099000000000",
+      "wallet": "0.000000000000",
+      "total": "0.099000000000"
+    },
+    "balance": {
+      "monthly": "19.999000000000",
+      "wallet": "1.000000000000",
+      "held": "0.000000000000",
+      "spendable": "20.999000000000"
+    }
+  }
+]
