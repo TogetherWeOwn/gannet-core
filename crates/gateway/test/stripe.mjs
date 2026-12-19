@@ -563,8 +563,8 @@ async function failedRefund(rt, makeOwner) {
 
   // The charge shows a return, and its refund fails before any notice of it was accepted.
   const late = notice(sale, 'invoice.paid', 'undone');
-  const stopped = async (end = refunds.fail) => {
-    const refund = refunds.add(wallet.cents);
+  const stopped = async (end = refunds.fail, status) => {
+    const refund = refunds.add(wallet.cents, status);
     await rt.send(late, 409);
     await check({ suspense: -wallet.cents });
     end(refund);
@@ -609,6 +609,14 @@ async function failedRefund(rt, makeOwner) {
     'record names another way out': record({ [out]: 'txn_out_twin' }), 'record names another way back': record({ [back]: 'txn_back_twin' }),
     'no record': { [own]: undefined }, 'record unavailable': { [own]: 503 }, 'record still succeeded': record({ status: 'succeeded' }), 'record of another amount': record({ amount: 1 }),
   };
+  // The notice of the failure names both transactions, and every record says that nothing moved.
+  // It is refused. A later notice does not say what the first one said, but the records have not
+  // explained it either.
+  const nothing = { [out]: null, [back]: null };
+  const denied = { ...row(nothing), ...record(nothing) };
+  const later = ['invoice.paid', 'charge.updated', 'charge.refunded'].map(type => notice(sale, type, 'undone_' + type.replace('.', '_')));
+  await refuse({ 'notice names both, records say nothing moved': denied }, [told]);
+  await refuse({ 'the notice before named both, records say nothing moved': denied }, later);
   // The notice of the failure asks for the list. So does a payment notice that comes later.
   await refuse(unproven, [told, late]);
   const twin = refunds.notice(unclear, 'refund.failed', '_twin');
@@ -617,7 +625,7 @@ async function failedRefund(rt, makeOwner) {
 
   // The Worker reads the same refund more than once for one notice, and the answers differ.
   // Whatever the last ones say, the first one is not forgotten.
-  const nothing = { [out]: null, [back]: null }, absent = { [out]: undefined, [back]: undefined }, stands = { status: 'succeeded', [back]: null };
+  const absent = { [out]: undefined, [back]: undefined }, stands = { status: 'succeeded', [back]: null };
   const then = (first, last) => ({ [own]: [first, last].map(patch => ({ ...unclear, ...patch })), ...row(last) });
   const vague = refunds.notice(unclear, 'refund.updated', '_vague');
   Object.assign(vague.data.object, { status: 'pending', ...nothing });
@@ -637,29 +645,46 @@ async function failedRefund(rt, makeOwner) {
   const charged = notice(sale, 'charge.refunded', 'undone_both');
   Object.assign(charged.data.object, listing({}));
   await refuse({ 'charge notice names both, records say nothing moved': { ...row(nothing), ...record(nothing) } }, [charged]);
-  // Another refund of the same size explains the return, but the list lacks the one that was just read.
-  const stray = { ...unclear, id: unclear.id + '_stray', [out]: 'txn_out_stray', [back]: 'txn_back_stray' };
-  rt.records.set('refunds/' + stray.id, stray);
-  for (const field of [out, back]) rt.records.set('balance_transactions/' + stray[field], { ...rt.records.get('balance_transactions/' + unclear[field]), id: stray[field], source: stray.id });
-  await refuse({ 'list lacks the refund that was read': { [list]: { ...listed, data: [lost, stray] } } }, [vague, told]);
+  // Another refund of the same size explains the return, but the list lacks the one that was just
+  // read. A payment notice does not read that one, and the list still lacks it.
+  const stray = refunds.add(wallet.cents);
+  refunds.fail(stray);
+  await refuse({ 'list lacks a refund that was read': { [list]: { ...listed, data: [lost, stray] } } }, [vague, told, late]);
   // The notice says that the refund failed, without a transaction. Every record still says that it stands.
   const ended = refunds.notice(unclear, 'refund.failed', '_ended');
   ended.data.object[back] = null;
   await refuse({ 'notice failed, records stand': { ...row(stands), ...record(stands), ['charges/' + sale.charge.id]: total } }, [ended]);
-  const contradictions = Object.keys(changing).length + 4;
+  const contradictions = Object.keys(changing).length + 6;
   await rt.send(told, 401, { change: true });
   await rt.send(late);
   await rt.send(told);
   assert.equal(await check({}), 2);
 
+  // The account read that this refund took money. Nulls in every later answer do not undo that.
+  let taker;
+  const erased = await stopped(refund => { taker = refund[out]; refunds.cancel(refund); });
+  await refuse({ 'every record forgot the way out': {} }, [refunds.notice(erased, 'refund.updated'), ...later]);
+  erased[out] = taker;
+  refunds.fail(erased);
+  await Promise.all([late, refunds.notice(erased, 'refund.failed'), late].map(event => rt.send(event)));
+  assert.equal(await check({}), 2);
+
   // This one never took money. Both records have to say that, and silence does not.
-  const unsent = await stopped(refunds.cancel), mine = 'refunds/' + unsent.id, all = rt.records.get(list);
+  const unsent = await stopped(refunds.cancel, 'pending'), mine = 'refunds/' + unsent.id, all = rt.records.get(list);
   const silent = fields => ({ ...unsent, ...Object.fromEntries(fields.map(field => [field, undefined])) });
   const silence = Object.fromEntries([[out], [back], [out, back]].flatMap(fields => [
     ['list omits ' + fields, { [list]: { ...all, data: [...all.data.slice(0, -1), silent(fields)] } }], ['record omits ' + fields, { [mine]: silent(fields) }],
     ['both omit ' + fields, { [list]: { ...all, data: [...all.data.slice(0, -1), silent(fields)] }, [mine]: silent(fields) }],
   ]));
   await refuse(silence, [refunds.notice(unsent, 'refund.updated'), late]);
+  // Notices that name a movement and are not proven to be about this refund leave no doubt behind.
+  const moved = { [out]: unclear[out], [back]: unclear[back] };
+  const claim = (tag, patch) => { const e = refunds.notice(unsent, 'refund.failed', tag); Object.assign(e.data.object, moved, patch); return e; };
+  await rt.send(claim('_unsigned'), 401, { change: true });
+  const unknown = claim('_unknown');
+  rt.records.set('events/' + unknown.id, refunds.notice(unsent, 'refund.failed', '_unknown'));
+  await rt.send(unknown, 409);
+  for (const [tag, patch] of Object.entries({ _charge: { charge: 'ch_other' }, _intent: { payment_intent: 'pi_other' }, _order: { metadata: { ...unsent.metadata, gannet_order: 'other' } } })) await rt.send(claim(tag, patch), 409);
   await rt.send(late);
   assert.equal(await check({}), 2);
 
