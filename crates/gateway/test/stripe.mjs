@@ -578,8 +578,8 @@ async function failedRefund(rt, makeOwner) {
   const refuse = async (cases, events) => {
     for (const [why, changed] of Object.entries(cases)) {
       const real = Object.keys(changed).map(path => [path, rt.records.get(path)]);
-      for (const [path, record] of Object.entries(changed)) rt.records.set(path, record);
       for (const event of events) {
+        for (const [path, record] of Object.entries(changed)) rt.records.set(path, Array.isArray(record) ? [...record] : record);
         try { await rt.send(event, Object.values(changed).includes(503) ? 503 : 409); }
         catch (e) { throw new Error(why + ', ' + event.type, { cause: e }); }
       }
@@ -613,6 +613,39 @@ async function failedRefund(rt, makeOwner) {
   const twin = refunds.notice(unclear, 'refund.failed', '_twin');
   twin.data.object[back] = 'txn_back_twin';
   await refuse({ 'notice names another way back': {} }, [twin]);
+
+  // The Worker reads the same refund more than once for one notice, and the answers differ.
+  // Whatever the last ones say, the first one is not forgotten.
+  const nothing = { [out]: null, [back]: null }, absent = { [out]: undefined, [back]: undefined }, stands = { status: 'succeeded', [back]: null };
+  const then = (first, last) => ({ [own]: [first, last].map(patch => ({ ...unclear, ...patch })), ...row(last) });
+  const vague = refunds.notice(unclear, 'refund.updated', '_vague');
+  Object.assign(vague.data.object, { status: 'pending', ...nothing });
+  const total = { ...sale.charge, amount_refunded: wallet.cents, refunded: true };
+  const changing = {
+    'record names both, then nothing moved': then({}, nothing), 'record says nothing moved, then names both': then(nothing, {}),
+    'record omits both, then names both': then(absent, {}), 'record omits both, then nothing moved': then(absent, nothing),
+    'record names another way back first': then({ [back]: 'txn_back_twin' }, {}), 'record names another way out first': then({ [out]: 'txn_out_twin' }, {}),
+    'record canceled first': then({ status: 'canceled' }, {}),
+    'record failed, then stands': { ...then({}, stands), ['charges/' + sale.charge.id]: total },
+  };
+  await refuse(changing, [vague, told]);
+  // The charge lists its refunds too, and so does its notice. Those are more answers about the same refund.
+  const listing = patch => ({ refunds: { object: 'list', has_more: false, data: [lost, { ...unclear, ...patch }] } });
+  const shows = { ['charges/' + sale.charge.id]: { ...sale.charge, ...listing(nothing) } };
+  await refuse({ 'charge says nothing moved, record names both': shows }, [notice(sale, 'charge.refunded', 'undone'), late]);
+  const charged = notice(sale, 'charge.refunded', 'undone_both');
+  Object.assign(charged.data.object, listing({}));
+  await refuse({ 'charge notice names both, records say nothing moved': { ...row(nothing), ...record(nothing) } }, [charged]);
+  // Another refund of the same size explains the return, but the list lacks the one that was just read.
+  const stray = { ...unclear, id: unclear.id + '_stray', [out]: 'txn_out_stray', [back]: 'txn_back_stray' };
+  rt.records.set('refunds/' + stray.id, stray);
+  for (const field of [out, back]) rt.records.set('balance_transactions/' + stray[field], { ...rt.records.get('balance_transactions/' + unclear[field]), id: stray[field], source: stray.id });
+  await refuse({ 'list lacks the refund that was read': { [list]: { ...listed, data: [lost, stray] } } }, [vague, told]);
+  // The notice says that the refund failed, without a transaction. Every record still says that it stands.
+  const ended = refunds.notice(unclear, 'refund.failed', '_ended');
+  ended.data.object[back] = null;
+  await refuse({ 'notice failed, records stand': { ...row(stands), ...record(stands), ['charges/' + sale.charge.id]: total } }, [ended]);
+  const contradictions = Object.keys(changing).length + 4;
   await rt.send(told, 401, { change: true });
   await rt.send(late);
   await rt.send(told);
@@ -671,7 +704,7 @@ async function failedRefund(rt, makeOwner) {
   await rt.send(first.notice(returnedFirst, 'refund.failed'));
   await rt.send(early.event);
   assert.equal(await check({ refunded: wallet.cents, orders: 2, of: early }), 8);
-  console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 1) + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
+  console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 1) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
 }
 
 // The Worker stops, or loses an answer, between the seat reservation and the account's decision.

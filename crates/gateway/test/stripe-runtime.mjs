@@ -69,7 +69,9 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
       egress++;
       return new Response(null, { status: 403 });
     }
-    const value = records.get(url.pathname.slice(4));
+    // A list of records answers in that order. The last one repeats.
+    const record = records.get(url.pathname.slice(4));
+    const value = Array.isArray(record) && record.length > 1 ? record.shift() : [record].flat()[0];
     return typeof value === 'number' ? new Response(null, { status: value })
       : value ? Response.json(value) : new Response(null, { status: 404 });
   }
