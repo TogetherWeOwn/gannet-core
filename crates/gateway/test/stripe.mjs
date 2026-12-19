@@ -27,6 +27,8 @@ const plans = [
   [50000, 54500, 1480], [100000, 111000, 2930], [200000, 225000, 5830],
 ].map(([cents, grant, fee]) => ({ cents, grant, fee, tier: 'usd' + cents / 100, tag: 'plan' + cents }));
 const extraSeat = { ...plans[0], tag: 'extra' };
+const expired = { ...plans[0], tag: 'expired' };
+const successor = { ...plans[0], tag: 'successor' };
 const wallet = { cents: 20000, grant: 20400, fee: 610, tag: 'wallet' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
@@ -34,16 +36,24 @@ const pico = cents => String(BigInt(cents) * 10000000000n);
 const accountFor = row => 'm7_' + row.tag;
 const notice = (sale, type, tag) => delivery(sale, type, 'evt_' + sale.link.account + '_' + tag);
 
-async function begin(rt, row, makeOwner) {
+// The owner confirms every amount the quote showed.
+const confirmed = quote => ({
+  expected_due: quote.due, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
+});
+
+async function open(rt, row, makeOwner) {
   const account = accountFor(row);
   await rt.system(account, 'create', { kind: 'team', owner: 'owner', name: 'Fictional test team' });
-  const call = rt.owner(account, makeOwner);
+  return { account, call: rt.owner(account, makeOwner) };
+}
+
+async function begin(rt, row, makeOwner, opened) {
+  const { account, call } = opened ?? await open(rt, row, makeOwner);
   const purchase = row.tier ? { kind: 'subscribe', tier: row.tier, seats: 1 } : { kind: 'topup', amount: usd(row.cents) };
   const { quote, revision } = await call({ op: 'quote', purchase });
   assert.deepEqual([quote.due, quote.grant, quote.reclaim], [usd(row.cents), usd(row.grant), usd(0)]);
   const key = randomUUID();
-  const result = await call({ op: 'checkout', key, purchase, expected_due: quote.due,
-    expected_grant: quote.grant, expected_reclaim: quote.reclaim }, revision);
+  const result = await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
   assert.deepEqual(result, { accepted: 'checkout', key });
   const sale = makeSale({ ...row, account, key });
   rt.publish(sale);
@@ -219,8 +229,7 @@ async function addSeat(rt, makeOwner) {
   assert.ok(elapsed > 0 && elapsed < 30 * 86400000 / 2000);
   assert.deepEqual([quote.due, quote.grant], [usd(2000), usd(1999)]);
   const key = randomUUID();
-  await call({ op: 'checkout', key, purchase, expected_due: quote.due,
-    expected_grant: quote.grant, expected_reclaim: quote.reclaim }, revision);
+  await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
   const addition = makeSale({ ...extraSeat, account, key, tag: 'addition', subscription: sale.subscription.id });
   addition.balance.status = 'available';
   rt.publish(addition);
@@ -242,8 +251,152 @@ async function addSeat(rt, makeOwner) {
   console.log('M7 add seat wrong quantity=409 old invoice replay seats=2 postings=2 expected/actual monthly=39.99/' + v.monthly);
 }
 
+// No payment can follow these records. Every one of them must agree.
+function endUnpaid({ session, invoice, intent }) {
+  Object.assign(session, { status: 'expired', payment_status: 'unpaid' });
+  Object.assign(invoice, { status: 'void', paid: false, amount_paid: 0, amount_remaining: invoice.amount_due });
+  Object.assign(intent, { status: 'canceled', amount_received: 0, latest_charge: null });
+}
+
+function succeed({ session, invoice, intent, charge }) {
+  Object.assign(session, { status: 'complete', payment_status: 'paid' });
+  Object.assign(invoice, { status: 'paid', paid: true, amount_paid: invoice.amount_due, amount_remaining: 0 });
+  Object.assign(intent, { status: 'succeeded', amount_received: intent.amount, latest_charge: charge.id });
+}
+
+// An expired session alone proves nothing. Its seat and plan lock stay until the
+// processor's own records rule out a payment, and they are returned only once.
+async function expiry(rt, makeOwner) {
+  const pool = seats => rt.system('billing', 'capacity/inventory', { seats });
+  const occupied = (await pool(6)).reserved;
+  const total = occupied + 1;
+  const reserved = async () => (await pool(total)).reserved;
+  const c = await begin(rt, expired, makeOwner);
+  await c.register();
+  const { sale: s, compare } = c;
+  endUnpaid(s);
+  s.subscription.status = 'incomplete_expired';
+  const closed = notice(s, 'checkout.session.expired', 'expired');
+  const at = {
+    session: 'checkout/sessions/' + s.session.id, invoice: 'invoices/' + s.invoice.id,
+    intent: 'payment_intents/' + s.intent.id, subscription: 'subscriptions/' + s.subscription.id,
+  };
+  const waiting = await open(rt, successor, makeOwner);
+  const ambiguous = [
+    ['session', { status: 'open' }], ['session', { status: 'complete', payment_status: 'paid' }], ['session', 503],
+    ['invoice', { status: 'open' }], ['invoice', { status: 'uncollectible' }],
+    ['invoice', { status: 'paid', paid: true, amount_paid: s.invoice.amount_due }], ['invoice', { amount_paid: 1 }], ['invoice', 503],
+    ['intent', { status: 'requires_payment_method' }], ['intent', { status: 'processing' }],
+    ['intent', { amount_received: 1 }], ['intent', { latest_charge: undefined }],
+    ['intent', { latest_charge: s.charge.id }], ['intent', 503],
+    ['subscription', { status: 'active' }], ['subscription', { status: 'incomplete' }], ['subscription', 503],
+  ];
+  for (const [name, patch] of ambiguous) {
+    const original = rt.records.get(at[name]);
+    rt.records.set(at[name], patch === 503 ? patch : { ...original, ...patch });
+    await rt.send(closed, patch === 503 ? 503 : 409);
+    rt.records.set(at[name], original);
+    await compare('pending');
+    assert.equal(await reserved(), total);
+  }
+  // A declined card leaves the session open for another attempt.
+  const before = structuredClone([s.session, s.invoice, s.intent, s.subscription]);
+  s.session.status = 'open';
+  s.invoice.status = 'open';
+  s.intent.status = 'requires_payment_method';
+  s.subscription.status = 'incomplete';
+  await rt.send(notice(s, 'invoice.payment_failed', 'declined'));
+  await rt.send(notice(s, 'payment_intent.payment_failed', 'retryable'));
+  await compare('pending');
+  await assert.rejects(begin(rt, successor, makeOwner, waiting));
+  assert.equal(await reserved(), total);
+  [s.session, s.invoice, s.intent, s.subscription].forEach((record, i) => Object.assign(record, before[i]));
+  console.log('M7 expired checkout ambiguous records=' + ambiguous.length + ' declines=2 expected/actual reserved=' + total + '/' + total + ' order=pending');
+
+  await rt.send(closed, 200, { drop: true });
+  await rt.reopen();
+  await rt.send(closed);
+  await Promise.all([rt.send(notice(s, 'invoice.voided', 'voided')), rt.send(notice(s, 'customer.subscription.deleted', 'ended')),
+    rt.send(notice(s, 'payment_intent.canceled', 'canceled'))]);
+  await compare('failed');
+  assert.equal(await reserved(), occupied);
+  const next = await begin(rt, successor, makeOwner, waiting);
+  assert.equal(await reserved(), total);
+  await rt.send(closed);
+  await pay(rt, next);
+  assert.equal(await reserved(), total);
+  console.log('M7 unpaid expiry, lost reply, reopened replay and 3 other notices released=1 last seat claimed by another account');
+
+  succeed(s);
+  await Promise.all([rt.send(s.event), rt.send(notice(s, 'payment_intent.succeeded', 'late'))]);
+  await rt.send(closed, 409);
+  await suspended(rt, c, expired.cents);
+  assert.equal(await reserved(), total);
+  console.log('M7 payment after expiry review=true grants=0 reserved=' + total + '/' + total);
+  await resume(rt, next, () => pool(total + 1));
+}
+
+async function suspended(rt, { account, call }, cents) {
+  const v = await call({ op: 'view' });
+  const cash = await rt.system(account, 'billing/report');
+  assert.deepEqual([v.review, cash.suspense_pico], [true, pico(cents)]);
+  return v;
+}
+
+// An unpaid addition or upgrade returns the plan it started from.
+async function resume(rt, c, grow) {
+  const { account, call, sale } = c;
+  const view = () => call({ op: 'view' });
+  const subscription = sale.subscription.id;
+  const { reserved } = await grow();
+  const start = async (purchase, tag) => {
+    const { quote, revision } = await call({ op: 'quote', purchase });
+    const key = randomUUID();
+    await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
+    const cents = Number(BigInt(quote.due.replace('.', '')) / 10000000000n);
+    const tier = purchase.tier ?? c.row.tier;
+    const change = makeSale({ account, key, tier, cents, fee: 88, tag: 'successor_' + tag, subscription });
+    // Until it is paid, the processor still bills the plan the account already has.
+    Object.assign(change.subscription, { latest_invoice: sale.invoice.id, metadata: sale.subscription.metadata });
+    change.subscription.items = structuredClone(sale.subscription.items);
+    rt.publish(change);
+    await rt.system(account, 'billing/stripe-link', change.link);
+    return { ...change, cents, quote };
+  };
+  const addition = { kind: 'add_seats', seats: 1 }, upgrade = { kind: 'upgrade', tier: 'usd100' };
+  const original = await view();
+  for (const [purchase, tag] of [[addition, 'add'], [upgrade, 'upgrade']]) {
+    const change = await start(purchase, tag);
+    await assert.rejects(call({ op: 'quote', purchase: upgrade }));
+    endUnpaid(change);
+    const notify = notice(change, 'checkout.session.expired', tag);
+    const [item] = change.subscription.items.data;
+    item.quantity = 2;
+    await rt.send(notify, 409);
+    item.quantity = 1;
+    await Promise.all([rt.send(notify), rt.send(notice(change, 'invoice.voided', tag + '_void'))]);
+    const v = await view();
+    assert.deepEqual([v.tier, v.seats, v.monthly, v.review], [original.tier, 1, original.monthly, false]);
+    assert.equal((await grow()).reserved, reserved);
+    if (tag === 'add') c.late = change;
+  }
+  const paid = await start(upgrade, 'resumed');
+  Object.assign(paid.subscription, { latest_invoice: paid.invoice.id, metadata: paid.invoice.metadata });
+  paid.subscription.items.data[0].price = paid.invoice.lines.data[0].price;
+  await rt.send(paid.event);
+  const upgraded = await view();
+  assert.deepEqual([upgraded.tier, upgraded.seats], ['usd100', 1]);
+  // The subscription has moved on, but a late payment is still recorded.
+  succeed(c.late);
+  await rt.send(c.late.event);
+  const v = await suspended(rt, c, c.late.cents);
+  assert.deepEqual([v.tier, v.seats, v.monthly], ['usd100', 1, upgraded.monthly]);
+  assert.equal((await grow()).reserved, reserved);
+  console.log('M7 unpaid addition and upgrade released=1 each, next upgrade paid, late addition payment review=true seats=1');
+}
+
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -288,6 +441,7 @@ export async function runPaired(makeOwner) {
     early.sale.balance.status = 'available';
     await refund(rt, early, true);
     await addSeat(rt, makeOwner);
+    await expiry(rt, makeOwner);
   } finally { await rt.close(); }
 }
 

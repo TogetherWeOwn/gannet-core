@@ -20,8 +20,11 @@ const tape = name => rows.filter(r => r.packet.body.account === 'synthetic-' + n
 const subscribe = tier => ({ kind: 'subscribe', tier: 'usd' + tier, seats: 1 });
 const topup = cents => ({ kind: 'topup', amount: usd(cents) });
 const paid = (key, cents, fee = 0) => ({ op: 'paid', key, amount: usd(cents), fee: usd(fee), payment: 'p_' + key, settled: true });
+const confirmed = quote => ({
+  expected_due: quote.due, expected_grant: quote.grant, expected_reclaim: quote.reclaim,
+});
 const checkout = (key, purchase, due, grant) => ({
-  op: 'checkout', key, purchase, expected_due: usd(due), expected_grant: usd(grant), expected_reclaim: zero,
+  op: 'checkout', key, purchase, ...confirmed({ due: usd(due), offset: zero, grant: usd(grant), reclaim: zero }),
 });
 
 function signed(packet) {
@@ -47,8 +50,7 @@ async function client(t, name) {
   const post = (delivery, event, now = start, opts) => call('billing/event', envelope(delivery, event, now), opts);
   const begin = async (key, purchase, now = start) => {
     const { quote } = status(await owner({ op: 'quote', purchase }, now));
-    return status(await owner({ op: 'checkout', key, purchase, expected_due: quote.due,
-      expected_grant: quote.grant, expected_reclaim: quote.reclaim }, now));
+    return status(await owner({ op: 'checkout', key, purchase, ...confirmed(quote) }, now));
   };
   const spend = async (request, cents) => {
     const hold = { request, item: { kind: 'machine', size: 'default' }, max: usd(cents) };
@@ -338,6 +340,62 @@ async function lastSeat(t) {
   assert.equal(status(await inventory(2)).reserved, 0);
 }
 
+// The credit for a removed seat falls through the term. Ten seconds is enough to
+// lose a cent that the amount due, always zero, cannot show.
+async function confirmedCredit(t) {
+  const c = await client(t, 'credit');
+  await c.begin('opening', { ...subscribe(100), seats: 2 });
+  status(await c.post('opening', paid('opening', 20000, 610)));
+  const purchase = { kind: 'remove_seats', seats: 1 };
+  const [shown, later] = [end - 1296264000, end - 1296254000];
+  const quote = async at => status(await c.owner({ op: 'quote', purchase }, at)).quote;
+  const first = await quote(shown);
+  assert.deepEqual([first.due, first.offset, first.reclaim], [zero, usd(5001), usd(5252)]);
+  const before = status(await c.owner({ op: 'view' }, later));
+  const { expected_offset, ...older } = confirmed(first);
+  const refused = [];
+  for (const amounts of [confirmed(first), older]) {
+    const reply = await c.owner({ op: 'checkout', key: 'remove', purchase, ...amounts }, later);
+    refused.push(status(reply, 409).error);
+  }
+  assert.deepEqual(refused, ['billing_conflict', 'billing_conflict']);
+  assert.deepEqual(status(await c.owner({ op: 'view' }, later)), before);
+  const fresh = await quote(later);
+  assert.deepEqual([fresh.due, fresh.offset, fresh.reclaim], [zero, usd(5000), usd(5252)]);
+  const action = { op: 'checkout', key: 'remove', purchase, ...confirmed(fresh) };
+  for (const at of [later, end - day]) {
+    const v = status(await c.owner(action, at));
+    assert.deepEqual([v.seats, v.invoice_credit, v.invoices.length], [1, fresh.offset, 2]);
+  }
+  t.check('a removed seat records the confirmed credit or asks for a new quote', true, { shown: first.offset, recorded: fresh.offset });
+}
+
+// On the real clock, these seats move the amount due by a cent every 80, 40, 20 or
+// 10 ms. Some quotes pass the first check, reserve their seats and are refused by the
+// second. The owner must then be able to confirm a new quote.
+async function movedQuotes(t) {
+  const inventory = async () => status(await system(t.base(), 'capacity/inventory', 'billing', { seats: 2000 })).reserved;
+  const others = await inventory();
+  const c = await client(t, 'moved');
+  await c.begin('opening', subscribe(2000));
+  status(await c.post('opening', paid('opening', 200000, 5830)));
+  let moved = 0;
+  for (let i = 0; i < 120; i++) {
+    const key = 'add' + i;
+    const purchase = { kind: 'add_seats', seats: 162 * 2 ** (i % 4) };
+    const { quote } = status(await c.owner({ op: 'quote', purchase }, null));
+    const reply = await c.owner({ op: 'checkout', key, purchase, ...confirmed(quote) }, null);
+    if (reply.status === 200) {
+      status(await c.post('unpaid' + i, { op: 'failed', key }));
+    } else {
+      assert.equal(status(reply, 409).error, 'billing_conflict');
+      moved++;
+    }
+    assert.equal(await inventory(), others + 1);
+  }
+  t.check('a quote that moved during checkout leaves no seat behind', moved > 0, { moved });
+}
+
 // Test an isolated restore and replay. The old schema-2 writer must stay offline
 // after any billing mutation, even when balances returned to their starting value.
 async function rollback(t) {
@@ -401,5 +459,7 @@ export async function billing(t) {
   await upgrades(t);
   await sharedBalance(t);
   await prorations(t);
+  await movedQuotes(t);
+  await confirmedCredit(t);
   await rollback(t);
 }
