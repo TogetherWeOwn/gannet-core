@@ -1,12 +1,15 @@
-//! One synthetic seat pool, separate from the burst pot. A reservation is the
-//! account's total at the next billing revision. Only a committed account snapshot
-//! at that revision or later can lower it. A timeout alone never frees a seat.
+//! One synthetic seat pool, separate from the burst pot. A claim is an account's
+//! total at its last committed billing revision. An attempt is the total that one
+//! checkout would commit at the next revision, held before the account decides.
+//! Each account reserves the larger of the two. Only a committed snapshot can lower
+//! a claim, and only a refusal from the account can release an attempt early. A
+//! timeout alone never frees a seat. An attempt whose answer was lost stays held
+//! until that account commits its next revision.
 
 use gannet_core::api::from_wire;
 use gannet_core::billing::{Action, Owner, Purchase, Stock, View};
 use gannet_core::receipt::AccountId;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use worker::{Response, SqlStorage, State};
 
 use crate::account::{Fail, json, transaction};
@@ -22,16 +25,16 @@ struct Limit {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Hold {
-    previous_units: u64,
-    fingerprint: String,
+struct Change {
+    account: AccountId,
+    step: Step,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Change {
-    account: AccountId,
-    stock: Stock,
-    hold: Option<Hold>,
+enum Step {
+    Committed(Stock),
+    Checkout { committed: Stock, units: u64 },
+    Refused { attempt: i64 },
 }
 
 enum Command {
@@ -39,13 +42,20 @@ enum Command {
     Reconcile(Change),
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct Claim {
     #[serde(deserialize_with = "exact::de")]
     revision: i64,
     #[serde(deserialize_with = "exact::de")]
     units: i64,
-    fingerprint: String,
+    #[serde(deserialize_with = "exact::de")]
+    held: i64,
+}
+
+#[derive(Deserialize)]
+struct Attempt {
+    #[serde(deserialize_with = "exact::de")]
+    id: i64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -63,7 +73,7 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
         "inventory/apply" => Command::Reconcile(from_wire(body.as_bytes())?),
         _ => return Err(Fail::Http(404, "unknown_op")),
     };
-    let total = transaction(state, move || {
+    transaction(state, move || {
         sql.exec(
             "CREATE TABLE IF NOT EXISTS seat_limit (
                id INTEGER PRIMARY KEY CHECK(id = 1), seats INTEGER NOT NULL CHECK(seats >= 0)
@@ -73,93 +83,128 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
         sql.exec(
             "CREATE TABLE IF NOT EXISTS seat_claim (
                account TEXT PRIMARY KEY, revision INTEGER NOT NULL CHECK(revision >= 0),
-               units INTEGER NOT NULL CHECK(units >= 0), fingerprint TEXT NOT NULL
+               units INTEGER NOT NULL CHECK(units >= 0)
              ) STRICT",
             None,
         )?;
-        match update {
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS seat_attempt (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+               revision INTEGER NOT NULL, units INTEGER NOT NULL CHECK(units >= 0)
+             ) STRICT",
+            None,
+        )?;
+        let setting = matches!(update, Command::Set(_));
+        let attempt = match update {
             Command::Set(limit) => {
                 sql.exec(
                     "INSERT INTO seat_limit (id, seats) VALUES (1, ?1)
                      ON CONFLICT(id) DO UPDATE SET seats = excluded.seats",
                     vec![int(i64::from(limit.seats))],
                 )?;
+                None
             }
-            Command::Reconcile(change) => apply(&sql, change)?,
-        }
+            Command::Reconcile(change) => apply(&sql, &change)?,
+        };
         let total: Inventory = sql
             .exec(
                 "SELECT CAST(COALESCE((SELECT seats FROM seat_limit), 0) AS TEXT) AS seats,
-                    CAST(COALESCE(SUM(units), 0) AS TEXT) AS reserved FROM seat_claim",
+                    CAST(COALESCE(SUM(units), 0) AS TEXT) AS reserved FROM (
+                      SELECT MAX(units) AS units FROM (
+                        SELECT account, units FROM seat_claim
+                        UNION ALL SELECT account, units FROM seat_attempt
+                      ) GROUP BY account
+                    )",
                 None,
             )?
             .one()?;
         if total.reserved > total.seats {
             return Err(Fail::Http(409, "no_capacity"));
         }
-        Ok(total)
-    })?;
-    Ok(json(200, &total)?)
+        Ok(if setting {
+            json(200, &total)?
+        } else {
+            json(200, &attempt)?
+        })
+    })
 }
 
-fn apply(sql: &SqlStorage, change: Change) -> Result<(), Fail> {
+fn number(n: u64) -> Result<i64, Fail> {
+    i64::try_from(n).map_err(|_| Fail::Http(422, "overflow"))
+}
+
+/// Returns the attempt a checkout now holds.
+fn apply(sql: &SqlStorage, change: &Change) -> Result<Option<i64>, Fail> {
     let account = change.account.as_str();
-    let rows: Vec<Claim> = sql
+    match change.step {
+        Step::Committed(stock) => {
+            settle(sql, account, stock)?;
+            Ok(None)
+        }
+        Step::Checkout { committed, units } => {
+            if !settle(sql, account, committed)? {
+                return Err(Fail::Http(409, "reservation_conflict"));
+            }
+            let held: Attempt = sql
+                .exec(
+                    "INSERT INTO seat_attempt (account, revision, units) VALUES (?1, ?2, ?3)
+                     RETURNING CAST(id AS TEXT) AS id",
+                    vec![
+                        account.into(),
+                        int(number(committed.revision)? + 1),
+                        int(number(units)?),
+                    ],
+                )?
+                .one()?;
+            Ok(Some(held.id))
+        }
+        Step::Refused { attempt } => {
+            sql.exec(
+                "DELETE FROM seat_attempt WHERE id = ?1 AND account = ?2",
+                vec![int(attempt), account.into()],
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// Records a committed snapshot. False means the claim is already newer.
+fn settle(sql: &SqlStorage, account: &str, stock: Stock) -> Result<bool, Fail> {
+    let revision = number(stock.revision)?;
+    let units = number(stock.units)?;
+    let claim: Claim = sql
         .exec(
-            "SELECT CAST(revision AS TEXT) AS revision, CAST(units AS TEXT) AS units, fingerprint
+            "SELECT CAST(COALESCE(MAX(revision), 0) AS TEXT) AS revision,
+                CAST(COALESCE(MAX(units), 0) AS TEXT) AS units,
+                CAST(MAX(COALESCE(MAX(units), 0), COALESCE((
+                  SELECT MAX(units) FROM seat_attempt WHERE account = ?1
+                ), 0)) AS TEXT) AS held
              FROM seat_claim WHERE account = ?1",
             vec![account.into()],
         )?
-        .to_array()?;
-    let old = rows.into_iter().next().unwrap_or_default();
-    let number = |n: u64| i64::try_from(n).map_err(|_| Fail::Http(422, "overflow"));
-    let revision = number(change.stock.revision)?;
-    let units = number(change.stock.units)?;
-    let mismatch = Fail::Http(503, "inventory_mismatch");
-    let fingerprint = if let Some(hold) = change.hold {
-        if revision <= old.revision {
-            return if revision == old.revision
-                && units == old.units
-                && hold.fingerprint == old.fingerprint
-            {
-                Ok(())
-            } else {
-                Err(Fail::Http(409, "reservation_conflict"))
-            };
-        }
-        if number(hold.previous_units)? > old.units {
-            return Err(mismatch);
-        }
-        hold.fingerprint
-    } else {
-        if revision < old.revision {
-            return Ok(());
-        }
-        if units > old.units
-            || (revision == old.revision && old.fingerprint.is_empty() && units != old.units)
-        {
-            return Err(mismatch);
-        }
-        if revision == old.revision && old.fingerprint.is_empty() {
-            return Ok(());
-        }
-        String::new()
-    };
-    sql.exec(
-        "INSERT INTO seat_claim (account, revision, units, fingerprint) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(account) DO UPDATE SET revision = excluded.revision,
-             units = excluded.units, fingerprint = excluded.fingerprint",
-        vec![
-            account.into(),
-            int(revision),
-            int(units),
-            fingerprint.into(),
-        ],
-    )?;
-    Ok(())
+        .one()?;
+    if revision < claim.revision {
+        return Ok(false);
+    }
+    if units > claim.held || (revision == claim.revision && units != claim.units) {
+        return Err(Fail::Http(503, "inventory_mismatch"));
+    }
+    if revision > claim.revision {
+        sql.exec(
+            "INSERT INTO seat_claim (account, revision, units) VALUES (?1, ?2, ?3)
+             ON CONFLICT(account) DO UPDATE SET revision = excluded.revision,
+                 units = excluded.units",
+            vec![account.into(), int(revision), int(units)],
+        )?;
+        sql.exec(
+            "DELETE FROM seat_attempt WHERE account = ?1 AND revision <= ?2",
+            vec![account.into(), int(revision)],
+        )?;
+    }
+    Ok(true)
 }
 
-async fn update(gate: &Gate, stock: Stock, hold: Option<Hold>) -> Result<(), CallError> {
+async fn update(gate: &Gate, step: Step) -> Result<Option<i64>, CallError> {
     let stub = gate
         .env
         .durable_object("CAPACITY")
@@ -176,11 +221,9 @@ async fn update(gate: &Gate, stock: Stock, hold: Option<Hold>) -> Result<(), Cal
     };
     let change = Change {
         account: gate.account.clone(),
-        stock,
-        hold,
+        step,
     };
-    pool.call_text("inventory/apply", &change).await?;
-    Ok(())
+    pool.call("inventory/apply", &change).await
 }
 
 /// Signed system calls only. A replay rechecks current ownership, then returns
@@ -188,6 +231,7 @@ async fn update(gate: &Gate, stock: Stock, hold: Option<Hold>) -> Result<(), Cal
 /// transaction so a stale preflight can never use a superseded reservation.
 pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Response> {
     let mut reading = false;
+    let mut attempt = None;
     let reply = if op == "billing/owner" {
         let Ok(mut owner) = from_wire::<Owner>(body.as_bytes()) else {
             return error(400, "invalid_billing_action");
@@ -218,28 +262,31 @@ pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Resp
                 && expected == current.revision
                 && expected.checked_add(1) == Some(proposed.stock.revision)
             {
-                let identity = serde_json::to_vec(&(&owner.by, &owner.action))?;
-                let hold = Hold {
-                    previous_units: current.units,
-                    fingerprint: Sha256::digest(identity)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect(),
+                let step = Step::Checkout {
+                    committed: current,
+                    units: proposed.stock.units,
                 };
                 // The same checkout may have committed between preflight and
                 // reserve. Once the account advances, the original revision
                 // only permits a replay of the exact recorded command.
-                if let Err(e) = update(&gate, proposed.stock, Some(hold)).await
-                    && !gate
-                        .call::<_, Stock>("billing/stock", &())
-                        .await
-                        .is_ok_and(|s| s.revision > expected)
-                {
-                    return passthrough(e);
+                match update(&gate, step).await {
+                    Ok(held) => attempt = held,
+                    Err(e) => {
+                        let now = gate.call::<_, Stock>("billing/stock", &()).await;
+                        if !now.is_ok_and(|s| s.revision > expected) {
+                            return passthrough(e);
+                        }
+                    }
                 }
             }
         }
-        gate.call_text(op, &owner).await
+        let reply = gate.call_text(op, &owner).await;
+        // A refusal from the account committed nothing. Any other failure may
+        // have, so its attempt stays held.
+        if let (Some(attempt), Err(CallError { status: ..500, .. })) = (attempt, &reply) {
+            let _ = update(&gate, Step::Refused { attempt }).await;
+        }
+        reply
     } else {
         gate.call_raw(op, body).await
     };
@@ -250,7 +297,7 @@ pub async fn dispatch(gate: Gate, op: &str, body: String) -> worker::Result<Resp
     let view: View = serde_json::from_str(&text)?;
     // Payment evidence reaches the account even during a pool outage. Ask
     // writers to retry the same operation until both writers have acknowledged.
-    if update(&gate, view.stock, None).await.is_err() && !reading {
+    if update(&gate, Step::Committed(view.stock)).await.is_err() && !reading {
         return error(503, "inventory_reconciliation_pending");
     }
     raw_json(text)
