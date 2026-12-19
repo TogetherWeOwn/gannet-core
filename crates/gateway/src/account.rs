@@ -857,6 +857,17 @@ impl Account {
                     self.tx(move || Ok(billing::load(&sql)?.unwrap_or_default().stock()))?;
                 Ok(json(200, &stock)?)
             }
+            // Only the seat pool calls this. It has no system or bearer route.
+            "billing/close-checkout" if crate::synthetic(&self.env) => {
+                let (attempt, revision): (u64, u64) = from_wire(body.as_bytes())?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("seats {attempt}"));
+                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
+                        book.close_checkout(ctx, revision)
+                    })
+                })?;
+                Ok(json(200, &view.stock)?)
+            }
             "billing/report" if crate::synthetic(&self.env) => {
                 let report = self.tx(move || {
                     billing::load(&sql)?

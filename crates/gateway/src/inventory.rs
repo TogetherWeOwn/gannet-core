@@ -2,17 +2,21 @@
 //! total at its last committed billing revision. An attempt is the total that one
 //! checkout would commit at the next revision, held before the account decides.
 //! Each account reserves the larger of the two. Only a committed snapshot can lower
-//! a claim, and only a refusal from the account can release an attempt early. A
-//! timeout alone never frees a seat. An attempt whose answer was lost stays held
-//! until that account commits its next revision.
+//! a claim, and only a refusal from the account can release an attempt early.
+//!
+//! A timeout alone never frees a seat. If an attempt is still open after a while, the
+//! pool's alarm asks the account to close it. The account answers with its committed
+//! snapshot, and from then on refuses that checkout if it was not part of it. Without
+//! an answer the seats stay reserved and the alarm asks again.
 
 use gannet_core::api::from_wire;
 use gannet_core::billing::{Action, Owner, Purchase, Stock, View};
 use gannet_core::receipt::AccountId;
 use serde::{Deserialize, Serialize};
-use worker::{Response, SqlStorage, State};
+use wasm_bindgen::JsValue;
+use worker::{Env, Response, ScheduledTime, SqlStorage, State};
 
-use crate::account::{Fail, json, transaction};
+use crate::account::{Fail, json, transaction, var_i64};
 use crate::exact::{self, int};
 use crate::{CallError, Gate, error, passthrough, raw_json};
 
@@ -66,13 +70,8 @@ struct Inventory {
     reserved: i64,
 }
 
-pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
+fn tables(state: &State) -> Result<(), Fail> {
     let sql = state.storage().sql();
-    let update = match op {
-        "capacity/inventory" => Command::Set(from_wire(body.as_bytes())?),
-        "inventory/apply" => Command::Reconcile(from_wire(body.as_bytes())?),
-        _ => return Err(Fail::Http(404, "unknown_op")),
-    };
     transaction(state, move || {
         sql.exec(
             "CREATE TABLE IF NOT EXISTS seat_limit (
@@ -94,6 +93,33 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
              ) STRICT",
             None,
         )?;
+        // An attempt from before this column counts as old.
+        let timed: Vec<Attempt> = sql
+            .exec(
+                "SELECT '1' AS id FROM pragma_table_info('seat_attempt') WHERE name = 'at_ms'",
+                None,
+            )?
+            .to_array()?;
+        if timed.is_empty() {
+            sql.exec(
+                "ALTER TABLE seat_attempt ADD COLUMN at_ms INTEGER NOT NULL DEFAULT 0",
+                None,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
+    tables(state)?;
+    let sql = state.storage().sql();
+    let update = match op {
+        "capacity/inventory" => Command::Set(from_wire(body.as_bytes())?),
+        "inventory/apply" => Command::Reconcile(from_wire(body.as_bytes())?),
+        _ => return Err(Fail::Http(404, "unknown_op")),
+    };
+    let now = worker::Date::now().as_millis() as i64;
+    transaction(state, move || {
         let setting = matches!(update, Command::Set(_));
         let attempt = match update {
             Command::Set(limit) => {
@@ -104,7 +130,7 @@ pub fn handle(state: &State, op: &str, body: &str) -> Result<Response, Fail> {
                 )?;
                 None
             }
-            Command::Reconcile(change) => apply(&sql, &change)?,
+            Command::Reconcile(change) => apply(&sql, &change, now)?,
         };
         let total: Inventory = sql
             .exec(
@@ -134,7 +160,7 @@ fn number(n: u64) -> Result<i64, Fail> {
 }
 
 /// Returns the attempt a checkout now holds.
-fn apply(sql: &SqlStorage, change: &Change) -> Result<Option<i64>, Fail> {
+fn apply(sql: &SqlStorage, change: &Change, now: i64) -> Result<Option<i64>, Fail> {
     let account = change.account.as_str();
     match change.step {
         Step::Committed(stock) => {
@@ -147,12 +173,13 @@ fn apply(sql: &SqlStorage, change: &Change) -> Result<Option<i64>, Fail> {
             }
             let held: Attempt = sql
                 .exec(
-                    "INSERT INTO seat_attempt (account, revision, units) VALUES (?1, ?2, ?3)
-                     RETURNING CAST(id AS TEXT) AS id",
+                    "INSERT INTO seat_attempt (account, revision, units, at_ms)
+                     VALUES (?1, ?2, ?3, ?4) RETURNING CAST(id AS TEXT) AS id",
                     vec![
                         account.into(),
                         int(number(committed.revision)? + 1),
                         int(number(units)?),
+                        int(now),
                     ],
                 )?
                 .one()?;
@@ -204,6 +231,90 @@ fn settle(sql: &SqlStorage, account: &str, stock: Stock) -> Result<bool, Fail> {
     Ok(true)
 }
 
+fn check_ms(env: &Env) -> i64 {
+    var_i64(env, "SEAT_CHECK_MS", 30_000)
+}
+
+/// An alarm is set exactly while an attempt is open. Call this in the same turn as the
+/// change to the attempts, so that both are stored together.
+pub async fn watch(state: &State, env: &Env) -> Result<(), Fail> {
+    #[derive(Deserialize)]
+    struct Oldest {
+        #[serde(deserialize_with = "exact::de_opt")]
+        at_ms: Option<i64>,
+    }
+    let storage = state.storage();
+    let oldest: Oldest = storage
+        .sql()
+        .exec(
+            "SELECT CAST(MIN(at_ms) AS TEXT) AS at_ms FROM seat_attempt",
+            None,
+        )?
+        .one()?;
+    match oldest.at_ms {
+        Some(at) => {
+            let due = JsValue::from_f64((at + check_ms(env) + 50) as f64);
+            let due = ScheduledTime::new(js_sys::Date::new(&due));
+            storage.set_alarm(due).await?;
+        }
+        None => storage.delete_alarm().await?,
+    }
+    Ok(())
+}
+
+/// The pool's alarm. It asks each account about attempts that nobody finished.
+pub async fn recover(state: &State, env: &Env) -> Result<(), Fail> {
+    #[derive(Deserialize)]
+    struct Open {
+        account: AccountId,
+        #[serde(deserialize_with = "exact::de")]
+        attempt: i64,
+        #[serde(deserialize_with = "exact::de")]
+        revision: i64,
+    }
+    tables(state)?;
+    let sql = state.storage().sql();
+    let now = worker::Date::now().as_millis() as i64;
+    let due = vec![int(now - check_ms(env))];
+    // Open attempts of one account all name the revision after its claim.
+    let open: Vec<Open> = sql
+        .exec(
+            "SELECT account, CAST(MAX(id) AS TEXT) AS attempt, CAST(MAX(revision) AS TEXT) AS revision
+             FROM seat_attempt WHERE at_ms <= ?1 GROUP BY account",
+            due.clone(),
+        )?
+        .to_array()?;
+    // Schedule the next check first. A stop in the middle then only repeats this one.
+    sql.exec(
+        "UPDATE seat_attempt SET at_ms = ?2 WHERE at_ms <= ?1",
+        [due, vec![int(now)]].concat(),
+    )?;
+    watch(state, env).await?;
+    for Open {
+        account,
+        attempt,
+        revision,
+    } in open
+    {
+        let stub = env.durable_object("ACCOUNT")?;
+        let gate = Gate {
+            stub: stub.get_by_name(account.as_str())?,
+            env: env.clone(),
+            account,
+            authorization: None,
+        };
+        let closed = gate
+            .call::<_, Stock>("billing/close-checkout", &(attempt, revision))
+            .await;
+        // No answer, or one that contradicts the pool, releases nothing.
+        if let Ok(stock) = closed {
+            let sql = sql.clone();
+            let _ = transaction(state, move || settle(&sql, gate.account.as_str(), stock));
+        }
+    }
+    watch(state, env).await
+}
+
 async fn update(gate: &Gate, step: Step) -> Result<Option<i64>, CallError> {
     let stub = gate
         .env
@@ -240,7 +351,9 @@ pub async fn dispatch(gate: &Gate, op: &str, body: String) -> worker::Result<Res
         if matches!(
             owner.action,
             Action::Checkout {
-                purchase: Purchase::Subscribe { .. } | Purchase::AddSeats { .. },
+                purchase: Purchase::Subscribe { .. }
+                    | Purchase::AddSeats { .. }
+                    | Purchase::RemoveSeats { .. },
                 ..
             }
         ) {
@@ -258,7 +371,7 @@ pub async fn dispatch(gate: &Gate, op: &str, body: String) -> worker::Result<Res
             }
             // Preflight advances exactly once for a new command. Any later
             // revision is an already committed replay, checked by the account.
-            if proposed.stock.units > current.units
+            if proposed.stock.units != current.units
                 && expected == current.revision
                 && expected.checked_add(1) == Some(proposed.stock.revision)
             {
@@ -282,7 +395,7 @@ pub async fn dispatch(gate: &Gate, op: &str, body: String) -> worker::Result<Res
         }
         let reply = gate.call_text(op, &owner).await;
         // A refusal from the account committed nothing. Any other failure may
-        // have, so its attempt stays held.
+        // have, so its attempt stays held. The alarm covers a release that is lost.
         if let (Some(attempt), Err(CallError { status: ..500, .. })) = (attempt, &reply) {
             let _ = update(gate, Step::Refused { attempt }).await;
         }

@@ -509,12 +509,36 @@ impl DurableObject for Capacity {
         let path = req.path();
         let subject = req.headers().get("x-gannet-account")?.unwrap_or_default();
         let body = req.text().await?;
-        self.handle(path.trim_start_matches('/'), &subject, &body)
+        let op = path.trim_start_matches('/');
+        if !self.seats(op, &subject) {
+            return self
+                .handle(op, &subject, &body)
+                .or_else(Fail::into_response);
+        }
+        let reply = self.handle(op, &subject, &body);
+        crate::inventory::watch(&self.state, &self.env)
+            .await
+            .and(reply)
             .or_else(Fail::into_response)
+    }
+
+    async fn alarm(&self) -> worker::Result<Response> {
+        if crate::synthetic(&self.env) {
+            crate::inventory::recover(&self.state, &self.env)
+                .await
+                .map_err(|e| worker::Error::RustError(format!("seat recovery failed: {e:?}")))?;
+        }
+        Response::ok("ok")
     }
 }
 
 impl Capacity {
+    fn seats(&self, op: &str, subject: &str) -> bool {
+        matches!(op, "capacity/inventory" | "inventory/apply")
+            && crate::synthetic(&self.env)
+            && subject == crate::inventory::POT
+    }
+
     fn handle(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
         let sql = self.state.storage().sql();
         if !self.ready.get() {
@@ -531,11 +555,7 @@ impl Capacity {
         }
         let now = worker::Date::now().as_millis() as i64;
         match op {
-            "capacity/inventory" | "inventory/apply"
-                if crate::synthetic(&self.env) && subject == crate::inventory::POT =>
-            {
-                crate::inventory::handle(&self.state, op, body)
-            }
+            op if self.seats(op, subject) => crate::inventory::handle(&self.state, op, body),
             "nonce" => {
                 #[derive(Deserialize)]
                 struct In {

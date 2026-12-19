@@ -502,6 +502,20 @@ impl Billing {
         self.commit(next, &ctx)
     }
 
+    /// Ends a checkout that reserved seats for `revision` and gave no answer. If it was not
+    /// committed by now, moving past that revision refuses it for good, so its seats can go
+    /// to someone else.
+    pub fn close_checkout(&mut self, ctx: &Context, revision: u64) -> Result<View, Error> {
+        if self.revision >= revision {
+            return self.view(ctx, None);
+        }
+        // This account is older than the pool. Only a paired restore can explain that.
+        if self.revision.checked_add(1) != Some(revision) {
+            return Err(Error::Conflict);
+        }
+        self.commit(self.clone(), ctx)
+    }
+
     fn open(
         &mut self,
         ctx: &Context,

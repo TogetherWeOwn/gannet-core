@@ -1467,6 +1467,47 @@ fn a_failed_refund_never_revives_a_plan_or_a_declined_reload() {
 }
 
 #[test]
+fn a_closed_checkout_can_never_commit_and_a_committed_one_is_never_closed() {
+    let mut a = Account::new();
+    let purchase = Purchase::Topup {
+        amount: money(20000),
+    };
+    let quote = a.owner(Action::Quote { purchase }).unwrap().quote.unwrap();
+    let confirm = |a: &mut Account, key: &str, revision| {
+        let action = Action::Checkout {
+            key: key.into(),
+            purchase,
+            expected_due: quote.due,
+            expected_offset: Some(quote.offset),
+            expected_grant: quote.grant,
+            expected_reclaim: quote.reclaim,
+        };
+        let owner = Owner {
+            action,
+            by: UserId::parse("owner").unwrap(),
+            generation: "0".into(),
+            expected_revision: Some(revision),
+            clock_ms: None,
+        };
+        a.book.owner(&a.ctx, owner)
+    };
+    for _ in 0..3 {
+        let v = a.book.close_checkout(&a.ctx, 1).unwrap();
+        assert_eq!((v.stock.revision, v.stock.units), (1, 0));
+    }
+    assert_eq!(confirm(&mut a, "late", 0).unwrap_err(), Error::Conflict);
+    confirm(&mut a, "next", 1).unwrap();
+    let v = a.book.close_checkout(&a.ctx, 2).unwrap();
+    assert_eq!((v.stock.revision, v.invoices.len()), (2, 1));
+    // The lost reply is still there for the same command.
+    assert_eq!(confirm(&mut a, "next", 1).unwrap().stock.revision, 2);
+    // A pool that is ahead of this account was not restored with it.
+    let ahead = a.book.close_checkout(&a.ctx, 4);
+    assert_eq!(ahead.unwrap_err(), Error::Conflict);
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+}
+
+#[test]
 fn a_repeated_refund_notice_still_reports_a_larger_return() {
     let mut a = Account::new();
     let link = wallet_order(&mut a, "wallet");
