@@ -29,6 +29,7 @@ use worker::{
 };
 
 use crate::exact::{self, int};
+use crate::handoff::Handoff;
 use crate::ledger::{Credit, Hold, Ledger, LedgerError, M1_SCHEMA};
 use crate::limits::{self, Band, Limits, WINDOW_MS};
 use crate::{access, billing};
@@ -36,6 +37,8 @@ use crate::{access, billing};
 pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
+/// How long an alarm waits while a handoff lasts.
+const HANDOFF_MS: i64 = 30_000;
 const GATEWAY_SCHEMA: &str = "
 CREATE TABLE gateway_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 CREATE TABLE system_nonce (nonce TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;
@@ -463,9 +466,12 @@ impl DurableObject for Account {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let next = self
-            .recover_expired()
-            .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
+        // The work waits for the next Worker, so the alarm has to stay set.
+        let next = match Handoff::read(&self.env) {
+            Ok(None) => self.recover_expired(),
+            _ => Ok(Some(self.now() + HANDOFF_MS)),
+        }
+        .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
         if let Some(at) = next {
             self.arm(at)
                 .await
@@ -599,6 +605,7 @@ impl Account {
         token: Option<&str>,
         body: &str,
     ) -> Result<Response, Fail> {
+        let handoff = Handoff::admit(&self.env, op, body)?;
         let now = self.now();
         match op {
             "nonce" => return self.nonce(account, body, now),
@@ -931,8 +938,11 @@ impl Account {
                 if !access::guarded(&sql)? {
                     return Err(Fail::Http(409, "unsafe_downgrade"));
                 }
-                billing::check_downgrade(&sql)?;
-                Ok(json(200, &serde_json::json!({ "guarded": true }))?)
+                billing::check_downgrade(&sql, handoff.as_ref())?;
+                Ok(json(
+                    200,
+                    &serde_json::json!({ "guarded": true, "handoff": handoff }),
+                )?)
             }
             "caps/member" => {
                 #[derive(Deserialize)]

@@ -12,6 +12,7 @@ use worker::SqlStorage;
 
 use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
+use crate::handoff::Handoff;
 use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
@@ -126,8 +127,10 @@ pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
-pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
-    if load(sql)?.is_some() {
+/// Whether the next Worker may serve this account. Without a handoff that is the Worker from
+/// before billing, which cannot read a managed account.
+pub fn check_downgrade(sql: &SqlStorage, next: Option<&Handoff>) -> Result<(), Fail> {
+    if load(sql)?.is_some() && !next.is_some_and(Handoff::keeps_billing) {
         return Err(Fail::Http(409, "unsafe_downgrade"));
     }
     Ok(())

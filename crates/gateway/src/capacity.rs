@@ -22,6 +22,7 @@ use worker::{DurableObject, Env, Request, Response, SqlStorage, State, durable_o
 
 use crate::account::{Fail, controlled_clock, json, remember_nonce, transaction};
 use crate::exact::{self, int};
+use crate::handoff::Handoff;
 use crate::limits::WINDOW_MS;
 
 /// The pot a deployment lends from. Synthetic runs may name one per test.
@@ -510,12 +511,14 @@ impl DurableObject for Capacity {
         let subject = req.headers().get("x-gannet-account")?.unwrap_or_default();
         let body = req.text().await?;
         let op = path.trim_start_matches('/');
+        let handoff = match Handoff::admit(&self.env, op, &body) {
+            Ok(handoff) => handoff,
+            Err(refused) => return refused.into_response(),
+        };
+        let reply = self.handle(op, &subject, &body, handoff);
         if !self.seats(op, &subject) {
-            return self
-                .handle(op, &subject, &body)
-                .or_else(Fail::into_response);
+            return reply.or_else(Fail::into_response);
         }
-        let reply = self.handle(op, &subject, &body);
         crate::inventory::watch(&self.state, &self.env)
             .await
             .and(reply)
@@ -545,7 +548,13 @@ impl Capacity {
         crate::synthetic(&self.env) && subject == crate::inventory::POT
     }
 
-    fn handle(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
+    fn handle(
+        &self,
+        op: &str,
+        subject: &str,
+        body: &str,
+        handoff: Option<Handoff>,
+    ) -> Result<Response, Fail> {
         let sql = self.state.storage().sql();
         if !self.ready.get() {
             transaction(&self.state, {
@@ -594,7 +603,10 @@ impl Capacity {
                 if self.sells(subject) {
                     crate::inventory::check_downgrade(&self.state)?;
                 }
-                Ok(json(200, &serde_json::json!({ "guarded": true }))?)
+                Ok(json(
+                    200,
+                    &serde_json::json!({ "guarded": true, "handoff": handoff }),
+                )?)
             }
             "capacity/headroom" => {
                 let next = serde_json::from_str::<HeadroomIn>(body)?.room()?;

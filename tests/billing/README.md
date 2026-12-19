@@ -34,12 +34,19 @@ Unmanaged schema 2 accounts still work under the previous Worker. A managed acco
 
 ## Roll back
 
-The previous Worker cannot finish a seat checkout. It keeps an open one reserved for good and replaces its Wasm instance whenever the pool's alarm fires. Waiting proves nothing, because a checkout stays open for as long as its account does not answer. The pool has to show that none is open.
+The next Worker has to keep every billing record. [handoff.rs](../../crates/gateway/src/handoff.rs) lists the commits that do. Today that is only `f11e3d255d698737e401afddeddb2d5980c56e84`. Each release adds the one before it. For any other target an account with billing records answers 409 `unsafe_downgrade`. The Worker from before billing cannot read such an account. Earlier builds of M7 forget a recorded refund failure or accept contradictory answers about one.
 
-1. Send `capacity/pause` with `{"paused":true}` to the pool `billing`. New seat checkouts then get 409 `no_capacity`. Payments, refunds, cancellations, replays and the check of open checkouts go on. The reply has the number of open checkouts. Send it again for a new count.
-2. Send `capacity/guard` to the pools `billing` and `burst`, and `downgrade/check` to every account. Continue only if every answer is 200. `seat_checkouts_open` means that an account has not decided yet. After that answer, any other refusal or no answer, keep the current Worker and ask again later. Never delete a reservation to get a 200.
-3. Stop the writers. Keep every account and pool together, and start the previous Worker. The pool stores the pause, so it refuses a late request under either Worker. The previous Worker cannot end the pause.
-4. After the next upgrade, send `capacity/pause` with `{"paused":false}`. That also starts the check of checkouts that a rollback without a pause left open.
+The variable `HANDOFF` fences the stored objects. Its value is `{"id":"ID","target":"COMMIT"}`, with a new ID of 16 to 64 lowercase letters, digits and hyphens each time. A Worker that was started with it answers only the checks of step 4. It refuses everything else with 503 `handoff`, and the alarms of the accounts wait. Every passing check repeats the value.
+
+1. Build the Worker at the target commit in a separate checkout.
+2. Send `capacity/pause` with `{"paused":true}` to the pool `billing`. New seat checkouts then get 409 `no_capacity`. Everything else goes on. The reply has the number of open checkouts. Send it again until that is 0. A checkout stays open for as long as its account does not answer, so waiting alone proves nothing.
+3. Start the current Worker again with `HANDOFF` for all traffic. The processor repeats a notice that gets 503.
+4. Now list the stored accounts. Send `capacity/guard` to the pools `billing` and `burst`, and `downgrade/check` to every account. Continue only if each of them answers 200 with exactly this `handoff`. An answer without it, or with another one, is from a time when the object could still change.
+5. If an answer is missing, refused or different, start the current Worker without `HANDOFF`. Settle the cause while it serves, then begin again at step 2 with a new ID. Never delete a reservation or a record to get a 200.
+6. Replace the current Worker by the target, without `HANDOFF`. Keep every account and pool together. The target finds the pool still paused. Send `capacity/pause` with `{"paused":false}` to sell seats again.
+7. To upgrade again, start this build without `HANDOFF`. It reads everything that the target stored, so no fence is needed.
+
+The Worker from before billing passes these checks only while no account has billing records. It keeps the pause and cannot end it. Resume the pool after the next upgrade. That also starts the check of checkouts that a rollback without a pause left open.
 
 ## Limits of this evidence
 
