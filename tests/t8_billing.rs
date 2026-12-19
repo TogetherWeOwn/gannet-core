@@ -1387,6 +1387,57 @@ fn a_read_that_still_counts_a_failed_refund_changes_nothing() {
 }
 
 #[test]
+fn a_list_that_contradicts_a_recorded_failure_explains_nothing() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let paid = payment(&link, 610, true);
+    a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    let healed = a.cash();
+    for (refund, reversal) in [("re_a", Some("txn_a".to_owned())), ("re_b", None)] {
+        a.observe(Some(&link), "evt_seen", paid.clone(), money(5000))
+            .unwrap_err();
+        let mut list = vec![(refund, 5000, RefundState::Failed { reversal })];
+        if refund == "re_b" {
+            let reversal = Some("txn_a".to_owned());
+            list.push(("re_a", 5000, RefundState::Failed { reversal }));
+        }
+        a.fail(&link, "evt_failed", 0, &list).unwrap();
+        assert_eq!(a.cash(), healed);
+    }
+    // A third refund fails with proof of its own, but the list changes what it said before.
+    a.observe(Some(&link), "evt_more", paid, money(20000))
+        .unwrap_err();
+    let stopped = a.cash();
+    assert!(stopped.1);
+    let list = |first: Option<&str>, second: Option<&str>| {
+        [("re_a", 5000, first), ("re_b", 5000, second)]
+            .map(|(id, cents, reversal)| {
+                let reversal = reversal.map(str::to_owned);
+                (id, cents, RefundState::Failed { reversal })
+            })
+            .into_iter()
+            .chain([failed("re_c", 20000)])
+            .collect::<Vec<_>>()
+    };
+    for (first, second) in [
+        (None, None),
+        (Some("txn_other"), None),
+        (Some("txn_a"), Some("txn_b")),
+    ] {
+        let refused = a.fail(&link, "evt_less", 0, &list(first, second));
+        assert_eq!(
+            refused.unwrap_err(),
+            Error::Conflict,
+            "{first:?} {second:?}"
+        );
+        assert_eq!(a.cash(), stopped);
+    }
+    a.fail(&link, "evt_c", 0, &list(Some("txn_a"), None))
+        .unwrap();
+    assert_eq!(a.cash(), healed);
+}
+
+#[test]
 fn a_failed_refund_never_revives_a_plan_or_a_declined_reload() {
     let mut a = Account::new();
     let plan = Purchase::Subscribe {

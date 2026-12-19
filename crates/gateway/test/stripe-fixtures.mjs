@@ -100,6 +100,11 @@ export function refundsOf(sale, records) {
       move(refund.failure_balance_transaction, 'refund_failure', refund, refund.amount);
       settle();
     },
+    // Canceled before it took money. Its record says so with two explicit nulls.
+    cancel(refund) {
+      Object.assign(refund, { status: 'canceled', balance_transaction: null });
+      settle();
+    },
     notice: (refund, type, tag = '') => delivery({ ...sale, refund }, type, 'evt_' + type.slice(7) + '_' + refund.id + tag),
   };
 }

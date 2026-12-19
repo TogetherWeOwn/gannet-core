@@ -121,18 +121,23 @@ export function runtime(plans, accounts, { interrupt, seatCheck } = {}) {
       rmSync(storage, { recursive: true });
       cpSync(backup, storage, { recursive: true });
     }
-    if (mode === 'damage') {
-      let changed = 0;
+    if (mode === 'damage' || mode === 'insert') {
+      let found = 0;
       for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
         const db = new DatabaseSync(join(storage, file));
+        const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
         try {
-          if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='access_account'").get() &&
-              db.prepare('SELECT account FROM access_account').get()?.account === target) {
-            changed += db.prepare("DELETE FROM gateway_meta WHERE k='stripe_links'").run().changes;
+          if (mode === 'damage' && has('access_account') && db.prepare('SELECT account FROM access_account').get()?.account === target) {
+            found += db.prepare("DELETE FROM gateway_meta WHERE k='stripe_links'").run().changes;
+          }
+          // What a previous Worker stores for a seat checkout. A paused pool refuses it.
+          if (mode === 'insert' && has('seat_attempt')) {
+            assert.throws(() => db.exec("INSERT INTO seat_attempt (account, revision, units) VALUES ('old', 1, 1)"), /paused/);
+            found++;
           }
         } finally { db.close(); }
       }
-      assert.equal(changed, 1);
+      assert.equal(found, 1);
     }
     await start();
   }

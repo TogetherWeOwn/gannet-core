@@ -562,38 +562,71 @@ async function failedRefund(rt, makeOwner) {
 
   // The charge shows a return, and its refund fails before any notice of it was accepted.
   const late = notice(sale, 'invoice.paid', 'undone');
-  const stopped = async () => {
+  const stopped = async (end = refunds.fail) => {
     const refund = refunds.add(wallet.cents);
     await rt.send(late, 409);
     await check({ suspense: -wallet.cents });
-    refunds.fail(refund);
+    end(refund);
     return refund;
   };
   const lost = await stopped(), failed = refunds.notice(lost, 'refund.failed');
   await Promise.all([rt.send(failed), rt.send(failed), rt.send(refunds.notice(lost, 'refund.updated')), rt.send(late)]);
   await check({});
 
+  const list = 'charges/' + sale.charge.id + '/refunds', out = 'balance_transaction', back = 'failure_balance_transaction';
+  // Each case replaces some records. An undefined field is absent, which is not the same as null.
+  const refuse = async (cases, events) => {
+    for (const [why, changed] of Object.entries(cases)) {
+      const real = Object.keys(changed).map(path => [path, rt.records.get(path)]);
+      for (const [path, record] of Object.entries(changed)) rt.records.set(path, record);
+      for (const event of events) {
+        try { await rt.send(event, Object.values(changed).includes(503) ? 503 : 409); }
+        catch (e) { throw new Error(why + ', ' + event.type, { cause: e }); }
+      }
+      for (const [path, record] of real) rt.records.set(path, record);
+    }
+    await rt.reopen();
+    await check({ suspense: -wallet.cents });
+  };
   const unclear = await stopped(), told = refunds.notice(unclear, 'refund.failed');
-  const list = 'charges/' + sale.charge.id + '/refunds', undo = 'balance_transactions/' + unclear.failure_balance_transaction;
-  const listed = rt.records.get(list), reversal = rt.records.get(undo);
-  const row = patch => ({ ...listed, data: [lost, { ...unclear, ...patch }] });
-  const unproven = [
-    ...[undefined, 503, { ...listed, has_more: true }, { ...listed, data: [lost] }, { ...listed, data: [lost, unclear, unclear] }].map(record => [list, record]),
-    ...[{ status: 'succeeded' }, { status: 'unknown' }, { charge: 'ch_other' }, { amount: 1 }, { failure_balance_transaction: null }, { balance_transaction: null }]
-      .map(patch => [list, row(patch)]),
-    [undo, undefined], [undo, 503], ...[{ source: 're_other' }, { type: 'refund' }, { amount: 1, net: 1 }].map(patch => [undo, { ...reversal, ...patch }]),
-  ];
-  for (const [path, record] of unproven) {
-    const original = rt.records.get(path);
-    rt.records.set(path, record);
-    for (const event of [told, late]) await rt.send(event, record === 503 ? 503 : 409);
-    rt.records.set(path, original);
-  }
+  const own = 'refunds/' + unclear.id, listed = rt.records.get(list), undo = 'balance_transactions/' + unclear[back], reversal = rt.records.get(undo);
+  const row = patch => ({ [list]: { ...listed, data: [lost, { ...unclear, ...patch }] } }), record = patch => ({ [own]: { ...unclear, ...patch } });
+  // Complete transactions of the same refund that only one of its two records names.
+  for (const [id, as] of [['txn_out_twin', unclear[out]], ['txn_back_twin', unclear[back]]]) rt.records.set('balance_transactions/' + id, { ...rt.records.get('balance_transactions/' + as), id });
+  const unproven = {
+    'no list': { [list]: undefined }, 'list unavailable': { [list]: 503 }, 'more pages': { [list]: { ...listed, has_more: true } },
+    'not listed': { [list]: { ...listed, data: [lost] } }, 'listed twice': { [list]: { ...listed, data: [lost, unclear, unclear] } },
+    'listed as succeeded': row({ status: 'succeeded' }), 'unknown status': row({ status: 'unknown' }), 'other charge': row({ charge: 'ch_other' }), 'other amount': row({ amount: 1 }),
+    'list without a way back': row({ [back]: null }), 'list without a way out': row({ [out]: null }),
+    'no reversal': { [undo]: undefined }, 'reversal unavailable': { [undo]: 503 }, 'reversal of another refund': { [undo]: { ...reversal, source: 're_other' } },
+    'reversal of another kind': { [undo]: { ...reversal, type: 'refund' } }, 'smaller reversal': { [undo]: { ...reversal, amount: 1, net: 1 } },
+    'charge still counts it': { ['charges/' + sale.charge.id]: { ...sale.charge, amount_refunded: wallet.cents, refunded: true } },
+    'list omits both transactions': row({ [out]: undefined, [back]: undefined }), 'list says no transactions': row({ [out]: null, [back]: null }),
+    'record omits both transactions': record({ [out]: undefined, [back]: undefined }), 'record says no transactions': record({ [out]: null, [back]: null }),
+    'both omit both transactions': { ...row({ [out]: undefined, [back]: undefined }), ...record({ [out]: undefined, [back]: undefined }) },
+    'list names another way out': row({ [out]: 'txn_out_twin' }), 'list names another way back': row({ [back]: 'txn_back_twin' }),
+    'record names another way out': record({ [out]: 'txn_out_twin' }), 'record names another way back': record({ [back]: 'txn_back_twin' }),
+    'no record': { [own]: undefined }, 'record unavailable': { [own]: 503 }, 'record still succeeded': record({ status: 'succeeded' }), 'record of another amount': record({ amount: 1 }),
+  };
+  // The notice of the failure asks for the list. So does a payment notice that comes later.
+  await refuse(unproven, [told, late]);
+  const twin = refunds.notice(unclear, 'refund.failed', '_twin');
+  twin.data.object[back] = 'txn_back_twin';
+  await refuse({ 'notice names another way back': {} }, [twin]);
   await rt.send(told, 401, { change: true });
-  await rt.reopen();
-  await check({ suspense: -wallet.cents });
   await rt.send(late);
   await rt.send(told);
+  assert.equal(await check({}), 2);
+
+  // This one never took money. Both records have to say that, and silence does not.
+  const unsent = await stopped(refunds.cancel), mine = 'refunds/' + unsent.id, all = rt.records.get(list);
+  const silent = fields => ({ ...unsent, ...Object.fromEntries(fields.map(field => [field, undefined])) });
+  const silence = Object.fromEntries([[out], [back], [out, back]].flatMap(fields => [
+    ['list omits ' + fields, { [list]: { ...all, data: [...all.data.slice(0, -1), silent(fields)] } }], ['record omits ' + fields, { [mine]: silent(fields) }],
+    ['both omit ' + fields, { [list]: { ...all, data: [...all.data.slice(0, -1), silent(fields)] }, [mine]: silent(fields) }],
+  ]));
+  await refuse(silence, [refunds.notice(unsent, 'refund.updated'), late]);
+  await rt.send(late);
   assert.equal(await check({}), 2);
 
   // The refund was recorded and its credit removed. Its failure puts the credit back once.
@@ -638,14 +671,14 @@ async function failedRefund(rt, makeOwner) {
   await rt.send(first.notice(returnedFirst, 'refund.failed'));
   await rt.send(early.event);
   assert.equal(await check({ refunded: wallet.cents, orders: 2, of: early }), 8);
-  console.log('M7 failed refund unproven records=' + unproven.length + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
+  console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 1) + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
 }
 
 // The Worker stops, or loses an answer, between the seat reservation and the account's decision.
 // Nobody returns to that checkout. The pool then asks the account, which decides for good.
 async function abandoned(makeOwner) {
   const row = tag => ({ ...plans[0], tag: 'seat_' + tag });
-  const teams = ['unsent', 'unheard', 'uncleaned', 'late', 'stocked', 'next', 'kept'];
+  const teams = ['unsent', 'unheard', 'uncleaned', 'late', 'stocked', 'next', 'kept', 'away', 'bought', 'buyer'];
   const pass = async () => false;
   let interrupt = pass;
   const seatCheck = 400;
@@ -742,6 +775,39 @@ async function abandoned(makeOwner) {
     await kept();
     assert.deepEqual([await orders('kept'), await pool(2)], [['pending'], 2]);
     console.log('M7 abandoned checkout last seat released after the account closed it, 4 ways. Kept while unanswered=1 and when sold=1. Late request=409');
+
+    // A previous Worker cannot finish a checkout. Before one may serve, the pool has to be paused
+    // and show that no checkout is open. Two accounts do not answer, and only one of them bought.
+    const guard = status => rt.system('billing', 'capacity/guard', {}, status);
+    const pause = async paused => (await rt.system('billing', 'capacity/pause', { paused })).open;
+    await pool(5);
+    const [away, bought, buyer] = await Promise.all(['away', 'bought', 'buyer'].map(confirm));
+    const silent = { [accountFor(row('away'))]: 'before', [accountFor(row('bought'))]: 'after' };
+    interrupt = async ({ op, name, when }) => name in silent && (op === 'billing/close-checkout' || (op === 'billing/owner' && when === silent[name]));
+    for (const checkout of [away, bought]) await assert.rejects(checkout());
+    assert.equal((await guard(409)).error, 'seat_checkouts_not_paused');
+    assert.equal(await pause(true), 2);
+    for (let n = 0; n < 3; n++) {
+      await settled();
+      assert.equal((await guard(409)).error, 'seat_checkouts_open');
+      await rt.reopen();
+    }
+    await assert.rejects(buyer());
+    assert.equal(await pause(true), 2);
+    interrupt = pass;
+    await settled();
+    assert.deepEqual([await pause(true), await orders('away'), await orders('bought'), await pool(5)], [0, [], ['pending'], 3]);
+    assert.equal((await guard()).guarded, true);
+    // The pause is stored with the pool. It also refuses the checkout of a Worker that does not know it.
+    await rt.reopen('insert');
+    for (const checkout of [away, buyer]) await assert.rejects(checkout());
+    await bought();
+    assert.equal((await guard()).guarded, true);
+    assert.equal(await pause(false), 0);
+    await buyer();
+    assert.equal((await guard(409)).error, 'seat_checkouts_not_paused');
+    assert.equal(await pool(5), 4);
+    console.log('M7 rollback pause open checkouts=2 refused the downgrade until both accounts answered. Then sold=1 abandoned=1 open=0, and no checkout until resumed');
   } finally { await rt.close(); }
 }
 
