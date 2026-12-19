@@ -11,9 +11,8 @@ use worker::Env;
 use crate::account::Fail;
 use crate::system::valid_nonce;
 
-/// The commits whose Worker keeps every billing record that this build stores. No earlier one
-/// keeps what was said about a refund that is still open.
-const KEEPS_BILLING: &[&str] = &[];
+/// The commits whose Worker keeps every billing record that this build stores.
+const KEEPS_BILLING: &[&str] = &["7845796e002bea743fb701486e31128e0405e20f"];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
