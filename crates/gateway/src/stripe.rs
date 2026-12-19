@@ -146,7 +146,11 @@ async fn read_body(req: &mut Request) -> Check<String> {
 }
 
 pub async fn receive(mut req: Request, env: Env) -> worker::Result<Response> {
-    let result = match handle(&mut req, env).await {
+    answer(handle(&mut req, env).await)
+}
+
+fn answer(result: Check<()>) -> worker::Result<Response> {
+    let result = match result {
         Ok(()) => crate::json(200, &json!({"received":true})),
         Err(Reject::Disabled) => error(404, "no_route"),
         Err(Reject::Signature) => error(401, "invalid_signature"),
@@ -175,6 +179,19 @@ struct Api {
 }
 
 impl Api {
+    fn new(env: &Env, told: &[Value]) -> Check<Self> {
+        Ok(Api {
+            service: env
+                .service("STRIPE_TEST_API")
+                .map_err(|_| Reject::Disabled)?,
+            told: told.to_vec(),
+            refunds: RefCell::default(),
+            answers: RefCell::default(),
+            known: BTreeMap::new(),
+            proven: RefCell::default(),
+        })
+    }
+
     async fn get(&self, path: &str) -> Check<Value> {
         let mut init = RequestInit::new();
         init.with_redirect(RequestRedirect::Manual);
@@ -194,6 +211,11 @@ impl Api {
         let bytes = response.bytes().await.map_err(|_| Reject::Unavailable)?;
         require(bytes.len() <= MAX_BODY)?;
         from_wire(&bytes).map_err(|_| Reject::Mismatch)
+    }
+
+    async fn sandbox(&self, config: &Config) -> Check<()> {
+        let account = self.get("account").await?;
+        fields(&account, json!({"object":"account","id":config.sandbox}))
     }
 
     async fn object(&self, path: &str, kind: &str, key: &str) -> Check<Value> {
@@ -348,16 +370,7 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         return Err(Reject::Disabled);
     }
     let config = Config::read(&env).ok_or(Reject::Disabled)?;
-    let mut api = Api {
-        service: env
-            .service("STRIPE_TEST_API")
-            .map_err(|_| Reject::Disabled)?,
-        told: Vec::new(),
-        refunds: RefCell::default(),
-        answers: RefCell::default(),
-        known: BTreeMap::new(),
-        proven: RefCell::default(),
-    };
+    let api = Api::new(&env, &[])?;
     let primary = signing_key(&env, "STRIPE_TEST_KEY").ok_or(Reject::Disabled)?;
     let mut keys = vec![primary];
     keys.extend(signing_key(&env, "STRIPE_TEST_PREVIOUS_KEY"));
@@ -393,9 +406,7 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
     let kind = event["type"].as_str().ok_or(Reject::Malformed)?;
     let snapshot = &event["data"]["object"];
     require(snapshot["livemode"] == false)?;
-    api.told = refunds_in(snapshot).to_vec();
-    let account = api.get("account").await?;
-    fields(&account, json!({"object":"account","id":config.sandbox}))?;
+    api.sandbox(&config).await?;
     let endpoint = api
         .object("webhook_endpoints", "webhook_endpoint", &config.destination)
         .await?;
@@ -432,12 +443,75 @@ async fn handle(req: &mut Request, env: Env) -> Check<()> {
         account,
         authorization: None,
     };
+    deliver(&config, &gate, key, (Some(event_id), kind), snapshot).await
+}
+
+/// Reads the returns of one order again without a notice. A notice can get lost, and the processor
+/// stops repeating it. The caller only names the order, so nothing but the processor's own records
+/// can change the account. They take the same way as they do for a notice.
+pub async fn recheck(gate: &Gate, body: &str) -> worker::Result<Response> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Order {
+        key: String,
+    }
+    match from_wire::<Order>(body.as_bytes()) {
+        Ok(order) => answer(read_again(gate, &order.key).await),
+        Err(_) => error(400, "invalid_recheck"),
+    }
+}
+
+async fn read_again(gate: &Gate, key: &str) -> Check<()> {
+    let config = Config::read(&gate.env).ok_or(Reject::Disabled)?;
+    let api = Api::new(&gate.env, &[])?;
+    api.sandbox(&config).await?;
+    let (link, ..) = purchase(gate, key).await?;
+    let charge = api.object("charges", "charge", &link.charge).await?;
+    let list = api.get(&format!("charges/{}/refunds", link.charge)).await?;
+    // A refund that stands has its own event. After that the charge has to be explained completely.
+    for refund in list["data"].as_array().ok_or(Reject::Mismatch)? {
+        if refund["status"] == "succeeded" {
+            deliver(&config, gate, key, (None, "refund.updated"), refund).await?;
+        }
+    }
+    deliver(&config, gate, key, (None, "charge.refunded"), &charge).await
+}
+
+/// Reads the purchase until nothing else changes it in the meantime.
+async fn deliver(
+    config: &Config,
+    gate: &Gate,
+    key: &str,
+    notice: (Option<&str>, &str),
+    snapshot: &Value,
+) -> Check<()> {
+    let mut api = Api::new(&gate.env, refunds_in(snapshot))?;
     for _ in 0..READS {
-        if settle(&mut api, &config, &gate, key, (event_id, kind), snapshot).await? {
+        if settle(&mut api, config, gate, key, notice, snapshot).await? {
             return Ok(());
         }
     }
     Err(Reject::Unavailable)
+}
+
+/// What the account has registered and knows about one order.
+type Purchase = (
+    StripeLink,
+    Option<u64>,
+    Option<(TierId, u64)>,
+    Returns,
+    BTreeMap<String, RefundSeen>,
+    bool,
+);
+
+async fn purchase(gate: &Gate, key: &str) -> Check<Purchase> {
+    gate.call("stripe/link", &key).await.map_err(|e| {
+        if e.status >= 500 {
+            Reject::Unavailable
+        } else {
+            Reject::Mismatch
+        }
+    })
 }
 
 /// Reads the purchase once and applies what it shows. False means that the account learned
@@ -447,25 +521,10 @@ async fn settle(
     config: &Config,
     gate: &Gate,
     key: &str,
-    (event_id, kind): (&str, &str),
+    (event_id, kind): (Option<&str>, &str),
     snapshot: &Value,
 ) -> Check<bool> {
-    type Purchase = (
-        StripeLink,
-        Option<u64>,
-        Option<(TierId, u64)>,
-        Returns,
-        BTreeMap<String, RefundSeen>,
-        bool,
-    );
-    let (link, paid_seats, unpaid, since, known, reread): Purchase =
-        gate.call("stripe/link", &key).await.map_err(|e| {
-            if e.status >= 500 {
-                Reject::Unavailable
-            } else {
-                Reject::Mismatch
-            }
-        })?;
+    let (link, paid_seats, unpaid, since, known, reread) = purchase(gate, key).await?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
     api.known = known;
     let expected = Expected {
@@ -507,7 +566,12 @@ async fn settle(
         account: link.account.clone(),
         currency: "USD".into(),
         price_version: PRICE_VERSION.into(),
-        delivery: event_id.to_owned(),
+        // Without a notice the result names itself, so the same result counts once.
+        delivery: match (event_id, &event) {
+            (Some(id), _) => id.to_owned(),
+            (None, Event::Refund { refund, .. }) => format!("recheck_{refund}"),
+            (None, _) => format!("recheck_{}", link.charge),
+        },
         event,
         clock_ms: None,
     });

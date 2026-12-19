@@ -80,6 +80,8 @@ pub struct Report {
     pub net_pico: i128,
     #[serde(serialize_with = "signed")]
     pub suspense_pico: i128,
+    /// What the orders under review are about.
+    pub disputed: Total,
 }
 
 // Signed totals stay decimal strings through the Worker binding.
@@ -109,6 +111,9 @@ impl Billing {
                     totals.suspense_pico += pico(i.due);
                 }
                 totals.suspense_pico -= pico(order.returned());
+            }
+            if let Some(amount) = self.disputed(order)? {
+                totals.disputed += amount;
             }
         }
         Ok(totals)

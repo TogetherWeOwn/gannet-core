@@ -6,7 +6,7 @@ use gannet_core::billing::{Billing, Context, Error, TERM_MS, View};
 use gannet_core::int::MAX_SAFE;
 use gannet_core::money::Amount;
 use gannet_core::plan::TierId;
-use gannet_core::receipt::AccountId;
+use gannet_core::receipt::{AccountId, Balance};
 use serde::Deserialize;
 use worker::{SqlStorage, SqlStorageValue};
 
@@ -188,6 +188,16 @@ pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), LedgerError> {
         return Err(LedgerError::BillingReconciliation);
     }
     Ok(())
+}
+
+/// The balance that a member can use. While billing stops new spend, nothing is spendable.
+pub fn usable(sql: &SqlStorage, ledger: &Ledger, now: i64) -> Result<Balance, Fail> {
+    let mut balance = ledger.balance()?;
+    match check_spend(sql, now) {
+        Err(LedgerError::BillingReconciliation) => balance.spendable = Amount::ZERO,
+        other => other?,
+    }
+    Ok(balance)
 }
 
 /// Called only inside Account::tx. A preflight observes a proposed change

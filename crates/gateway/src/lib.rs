@@ -91,6 +91,7 @@ const SYNTHETIC_OPS: &[&str] = &[
     "billing/event",
     "billing/stripe-link",
     "billing/report",
+    "billing/recheck",
     "capacity/inventory",
     "capacity/pause",
 ];
@@ -466,6 +467,9 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
         "billing/owner" | "billing/event" | "billing/stripe-link"
     ) {
         return inventory::dispatch(&gate, op, body).await;
+    }
+    if op == "billing/recheck" {
+        return stripe::recheck(&gate, &body).await;
     }
     if op == "reconcile" {
         return reconcile(gate).await;

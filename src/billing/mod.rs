@@ -171,6 +171,9 @@ pub struct Invoice {
     pub grant: Amount,
     pub refund: Amount,
     pub settled: bool,
+    /// How much of it is under review. Only a view tells this. It is never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disputed: Option<Amount>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +341,25 @@ impl Billing {
             || self.has_open_refunds()
     }
 
+    /// The part of an order that its review is about. None unless the order is one of the reasons.
+    fn disputed(&self, order: &Order) -> Result<Option<Amount>, Error> {
+        let Invoice {
+            state, due, refund, ..
+        } = order.invoice;
+        let reviewed = state == State::Review;
+        // A payment that bought nothing is in question as a whole.
+        if reviewed && order.invoice.grant == Amount::ZERO {
+            return Ok(Some(due));
+        }
+        // A return that was seen on the charge and the refunds named for it are the same money.
+        let returned = order.returned().checked_sub(refund).ok_or(Error::Invalid)?;
+        let mut amount = self.open_refunds(order)?.max(returned);
+        if reviewed || order.payment.is_none() {
+            amount = amount.checked_add(refund)?;
+        }
+        Ok((amount != Amount::ZERO).then_some(amount.min(due)))
+    }
+
     /// Zero freezes spending immediately. The gateway materializes this field
     /// in the same commit, so admission never has to decode the invoice history.
     pub fn stop_at(&self) -> i64 {
@@ -396,7 +418,16 @@ impl Billing {
                 .checked_add(self.invoice_credit)?,
             reload,
             quote,
-            invoices: self.orders.values().map(|o| o.invoice.clone()).collect(),
+            invoices: self
+                .orders
+                .values()
+                .map(|order| {
+                    Ok(Invoice {
+                        disputed: self.disputed(order)?,
+                        ..order.invoice.clone()
+                    })
+                })
+                .collect::<Result<_, Error>>()?,
             stock: self.stock(),
         })
     }
@@ -544,6 +575,7 @@ impl Billing {
             grant: Amount::ZERO,
             refund: Amount::ZERO,
             settled: false,
+            disputed: None,
         };
         self.orders.insert(
             key.to_owned(),

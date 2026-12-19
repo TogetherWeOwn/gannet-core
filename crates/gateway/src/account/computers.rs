@@ -844,7 +844,7 @@ impl<'a> Book<'a> {
             .map(|s|json!({"id":s.id,"size":s.size,"name":s.name,"expires":s.expires,"paid":s.paid})).collect();
         Ok(json!({
             "contract":"gannet.computers.v1","account":self.account,"user":member.user,"as_of":self.now,
-            "balance":self.ledger.balance()?,"active":self.active(),"limit":price.limits.computers,
+            "balance":crate::billing::usable(self.sql, self.ledger, self.now_ms)?,"active":self.active(),"limit":price.limits.computers,
             "starts":price.limits.starts,"saved_slots":price.limits.saved_slots,
             "sizes":Catalog::current().machines.iter().filter(|m| sizes.contains(&m.size)).collect::<Vec<_>>(),
             "next_fee":price.fee,"retry_at":price.retry,"snapshot_fee":price.storage,"extra_day":daily(),

@@ -355,15 +355,36 @@ impl Billing {
                 .is_some_and(|order| self.is_open(order))
     }
 
+    fn is_open(&self, order: &Order) -> bool {
+        order
+            .refunds_seen
+            .iter()
+            .any(|(id, seen)| self.unexplained(id, seen))
+    }
+
     /// A refund that failed has an entry only while something contradicts its record. One that
     /// stands keeps the name of the transaction that took the money.
-    fn is_open(&self, order: &Order) -> bool {
-        order.refunds_seen.iter().any(|(id, seen)| {
-            seen.failed
-                || !seen.back.is_empty()
-                || seen.out.len() > 1
-                || !self.refunds.contains_key(id)
-        })
+    fn unexplained(&self, id: &str, seen: &RefundSeen) -> bool {
+        seen.failed || !seen.back.is_empty() || seen.out.len() > 1 || !self.refunds.contains_key(id)
+    }
+
+    /// The refunds of this order that are not explained yet, added up.
+    pub(super) fn open_refunds(&self, order: &Order) -> Result<Amount, Error> {
+        let mut total = Amount::ZERO;
+        for (_, seen) in order
+            .refunds_seen
+            .iter()
+            .filter(|(id, s)| self.unexplained(id, s))
+        {
+            total = total.checked_add(seen.amount)?;
+        }
+        for (id, failure) in &self.failures {
+            let mine = failure.key == order.invoice.key && !failure.settled();
+            if mine && !order.refunds_seen.contains_key(id) {
+                total = total.checked_add(failure.amount)?;
+            }
+        }
+        Ok(total)
     }
 
     /// Applies a notice and keeps what it said about refunds, even if the notice is refused.
