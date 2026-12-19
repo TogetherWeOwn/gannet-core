@@ -76,6 +76,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     }
     // A list of records answers in that order. The last one repeats. A text is a body that is no JSON.
     const record = records.get(name) ?? (refund && movementsOf(records, refund));
+    if (typeof record === 'function') return record();
     const value = Array.isArray(record) && record.length > 1 ? record.shift() : [record].flat()[0];
     return typeof value === 'number' ? new Response(null, { status: value })
       : typeof value === 'string' ? new Response(value) : value ? Response.json(value) : new Response(null, { status: 404 });

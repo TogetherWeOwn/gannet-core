@@ -38,6 +38,7 @@ const undone = { ...wallet, tag: 'undone' };
 const hidden = { ...wallet, tag: 'hidden' };
 const unmoved = { ...wallet, tag: 'unmoved' };
 const rival = { ...wallet, tag: 'rival' };
+const sooner = { ...wallet, tag: 'sooner' };
 const cases = [...plans, wallet, { cents: 1000000, grant: 1250000, fee: 29030, tag: 'large' }, { ...wallet, tag: 'early' }];
 const usd = cents => (BigInt(cents) / 100n) + '.' + String(cents % 100).padStart(2, '0') + '0000000000';
 const pico = cents => String(BigInt(cents) * 10000000000n);
@@ -960,6 +961,75 @@ async function rivalMovement(rt, makeOwner) {
   console.log('M7 rival movement recorded first=2 right=2 orders, and both at once=1. Stopped until one pair belonged elsewhere, then each recovered once, postings=' + count());
 }
 
+// One answer names a transaction, and no later answer repeats it. The name stands until it is
+// proven to belong to something else, also if the rest of that read fails or stops early.
+async function firstAnswers(rt, makeOwner) {
+  const { begun, check, recheck, count } = await watch(rt, sooner, makeOwner);
+  const movement = id => 'balance_transactions/' + id;
+  const standsUntilProven = async (s, names) => {
+    for (let n = 0; n < 2; n++) {
+      await Promise.all([recheck(s, 409), recheck(s, 409)]);
+      for (const type of ['refund.failed', ...payments]) await rt.send(s.tell(type), 409);
+      await check(true, -wallet.cents);
+      await rt.reopen();
+    }
+    for (const [name, like] of names) {
+      await recheck(s, 409);
+      rt.records.set(movement(name), { ...rt.records.get(movement(like)), id: name });
+      reassign(rt.records, name);
+    }
+    await Promise.all([recheck(s), recheck(s), recheck(s)]);
+    await rt.reopen();
+    await recheck(s);
+    await check(false);
+  };
+  // Only the first list of a recheck has the name. What follows is complete, empty or missing.
+  for (const word of ['failed', 'canceled']) for (const field of [out, back]) for (const next of [409, 'null', 503]) {
+    const s = await begun(true, 'fail', word), path = 'charges/' + s.sale.charge.id + '/refunds', list = rt.records.get(path);
+    const odd = 'txn_odd_' + s.refund.id, customer = 'customers/' + s.sale.customer.id;
+    rt.records.set(path, [{ ...list, data: [{ ...s.real, [field]: odd }] }, list]);
+    if (next === 'null') s.blanks();
+    if (next === 503) rt.records.set(customer, 503);
+    await recheck(s, next === 503 ? 503 : 409).catch(cause => { throw new Error(word + ' ' + field + ' ' + next, { cause }); });
+    rt.records.set(customer, s.sale.customer);
+    rt.records.set(path, list);
+    s.names();
+    await standsUntilProven(s, [[odd, s.real[field]]]);
+  }
+  // A list that says less than the later ones takes nothing away.
+  const later = await begun(true), all = 'charges/' + later.sale.charge.id + '/refunds', full = rt.records.get(all);
+  rt.records.set(all, [{ ...full, data: [{ ...later.real, ...nothing }] }, full]);
+  await recheck(later);
+  await check(false);
+  // The read stops at one row, and only a row behind it has the name.
+  for (const answer of ['list', 'charge', 'balance']) {
+    const s = await begun(true), other = s.refunds.add(wallet.cents), charge = 'charges/' + s.sale.charge.id, path = { list: charge + '/refunds', charge, balance: s.movements }[answer];
+    s.refunds.fail(other);
+    const record = rt.records.get(path), [first, second] = ['txn_stops_' + s.refund.id, 'txn_behind_' + s.refund.id];
+    const rows = answer === 'balance' ? [{ object: 'balance_transaction', id: first, type: 'refund', source: 're_other' }, { ...rt.records.get(movement(s.real[back])), id: second }]
+      : [{ ...s.real, [back]: first }, { ...other, [back]: second }];
+    rt.records.set(path, answer === 'charge' ? { ...record, refunds: { ...empty, data: rows } } : { ...empty, data: rows });
+    await rt.send(s.tell('refund.failed'), 409);
+    if (record) rt.records.set(path, record); else rt.records.delete(path);
+    await standsUntilProven(s, answer === 'balance' ? [[second, s.real[back]]] : [[first, s.real[back]], [second, other[back]]])
+      .catch(cause => { throw new Error('behind a row of the ' + answer, { cause }); });
+  }
+  // The Worker ends while the next record is on its way. Only the last answer before that had the name.
+  for (const type of ['recheck', 'invoice.paid', 'refund.failed']) {
+    const s = await begun(true), odd = 'txn_before_' + s.refund.id, next = movement(s.real[out]), record = rt.records.get(next);
+    rt.records.set(s.movements, { ...empty, data: [{ ...rt.records.get(movement(s.real[back])), id: odd }] });
+    const asked = new Promise(resolve => rt.records.set(next, () => { resolve(); return new Promise(() => {}); }));
+    const cut = (type === 'recheck' ? recheck(s) : rt.send(s.tell(type))).catch(() => {});
+    await asked;
+    await rt.reopen();
+    await cut;
+    rt.records.set(next, record);
+    rt.records.delete(s.movements);
+    await standsUntilProven(s, [[odd, s.real[back]]]).catch(cause => { throw new Error('ended during ' + type, { cause }); });
+  }
+  console.log('M7 first answers names said once=18 stood through later answers, refusals and restarts. Each recovered once when the name belonged elsewhere, postings=' + count());
+}
+
 // The Worker stops, or loses an answer, between the seat reservation and the account's decision.
 // Nobody returns to that checkout. The pool then asks the account, which decides for good.
 async function abandoned(makeOwner) {
@@ -1206,7 +1276,7 @@ async function replaced(makeOwner) {
 }
 
 export async function runPaired(makeOwner) {
-  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden, unmoved, rival].map(accountFor));
+  const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden, unmoved, rival, sooner].map(accountFor));
   try {
     await rt.start();
     await rt.system('billing', 'capacity/inventory', { seats: 6 });
@@ -1255,6 +1325,7 @@ export async function runPaired(makeOwner) {
     await failedRefund(rt, makeOwner);
     await lateMovement(rt, makeOwner);
     await rivalMovement(rt, makeOwner);
+    await firstAnswers(rt, makeOwner);
     await lapse(rt, makeOwner);
     await expiry(rt, makeOwner);
   } finally { await rt.close(); }
