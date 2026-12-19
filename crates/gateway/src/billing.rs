@@ -17,6 +17,17 @@ use crate::ledger::{Ledger, LedgerError};
 
 const VERSION: &str = "2+billing-v1";
 const LINKED: &str = "2+billing-v2";
+/// Something that was said about a refund still has to be explained. An earlier Worker would
+/// forget it with its next write and could then take a contradiction for proof.
+const OPEN_REFUNDS: &str = "2+billing-v3";
+
+fn version_of(book: &Billing) -> &'static str {
+    match (book.has_stripe_links(), book.has_open_refunds()) {
+        (false, _) => VERSION,
+        (true, false) => LINKED,
+        (true, true) => OPEN_REFUNDS,
+    }
+}
 
 pub fn clock(now: i64, controlled: bool, at: Option<i64>) -> Result<i64, Fail> {
     match at {
@@ -37,7 +48,7 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         .to_array()?;
     // A later release can change any other table, so its marker is read alone.
     let version = match marker.first().map(|m| m.v.as_str()) {
-        Some(version @ (SCHEMA_VERSION | VERSION | LINKED)) => version,
+        Some(version @ (SCHEMA_VERSION | VERSION | LINKED | OPEN_REFUNDS)) => version,
         _ => return Err(mismatch()),
     };
     #[derive(Deserialize)]
@@ -73,11 +84,11 @@ pub fn load(sql: &SqlStorage) -> Result<Option<Billing>, Fail> {
         {
             Ok(None)
         }
-        (VERSION | LINKED, Some(data)) => {
+        (VERSION | LINKED | OPEN_REFUNDS, Some(data)) => {
             let book: Billing = serde_json::from_str(&data).map_err(|_| mismatch())?;
             let linked = book.has_stripe_links();
             if book.revision() == 0
-                || linked != (version == LINKED)
+                || version != version_of(&book)
                 || row.links != linked.then(|| book.stripe_link_count().to_string())
                 || row.revisions != book.revision().to_string()
                 || row.stop_at != Some(book.stop_at().to_string())
@@ -221,18 +232,15 @@ pub fn apply(
             access::set_allowance(sql, false, Amount::ZERO)?;
         }
     }
-    let version = if book.has_stripe_links() {
+    if book.has_stripe_links() {
         sql.exec(
             "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('stripe_links', ?1)",
             vec![book.stripe_link_count().to_string().into()],
         )?;
-        LINKED
-    } else {
-        VERSION
-    };
+    }
     sql.exec(
         "INSERT OR REPLACE INTO gateway_meta (k, v) VALUES ('schema', ?1), ('billing', ?2), ('billing_stop', ?3)",
-        vec![version.into(), serde_json::to_string(&book)?.into(), book.stop_at().to_string().into()],
+        vec![version_of(&book).into(), serde_json::to_string(&book)?.into(), book.stop_at().to_string().into()],
     )?;
     Ok(view)
 }

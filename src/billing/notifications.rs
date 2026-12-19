@@ -481,6 +481,9 @@ impl Billing {
             }
             self.orders.insert(key, order);
         }
+        if let Some(order) = self.orders.get_mut(&failure.key) {
+            order.refunds_seen.remove(&refund);
+        }
         self.failures.insert(refund, failure);
         Ok(())
     }

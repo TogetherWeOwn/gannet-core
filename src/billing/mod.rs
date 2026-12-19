@@ -18,7 +18,7 @@ use crate::receipt::{AccountId, Balance};
 
 pub use notifications::{Event, Notification, Report};
 pub use pricing::{Purchase, Quote};
-pub use processor::{ChargeRead, ChargeRefund, RefundState, Returns, StripeLink};
+pub use processor::{ChargeRead, RefundSeen, Returns, StripeLink};
 
 const CENT: u64 = 10_000_000_000;
 pub const TERM_MS: i64 = 30 * 86_400_000;
@@ -195,6 +195,10 @@ struct Order {
     /// refund that failed since. The refunds that explain it can arrive later.
     #[serde(default, skip_serializing_if = "none_returned")]
     processor_returned: Amount,
+    /// What verified notices said about each refund, also when they were refused. It is kept
+    /// until the refund is recorded as failed, because a later notice can say less.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refunds_seen: BTreeMap<String, RefundSeen>,
     /// The payment of this wallet order arrived after its refund, so its credit was never
     /// decided. If the refund fails, it is decided then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -547,6 +551,7 @@ impl Billing {
                 settlement: None,
                 generation: self.generation,
                 processor_returned: Amount::ZERO,
+                refunds_seen: BTreeMap::new(),
                 undecided: false,
             },
         );

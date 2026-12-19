@@ -807,7 +807,8 @@ impl Account {
                     billing::load(&sql)?
                         .and_then(|b| {
                             let (link, paid) = b.stripe_purchase(&key)?;
-                            Some((link, paid, b.stripe_unpaid(&key), b.stripe_returns(&key)?))
+                            let (unpaid, since) = (b.stripe_unpaid(&key), b.stripe_returns(&key)?);
+                            Some((link, paid, unpaid, since, b.stripe_refunds(&key)?.clone()))
                         })
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;

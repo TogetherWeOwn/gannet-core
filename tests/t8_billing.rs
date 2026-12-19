@@ -1,12 +1,14 @@
 use gannet_core::access::UserId;
 use gannet_core::billing::{
-    Action, Billing, ChargeRead, ChargeRefund, Context, Error, Event, Notification, Owner,
-    Purchase, Quote, RefundState, Returns, State, StripeLink, TERM_MS, View, wallet,
+    Action, Billing, ChargeRead, Context, Error, Event, Notification, Owner, Purchase, Quote,
+    RefundSeen, Returns, State, StripeLink, TERM_MS, View, wallet,
 };
 use gannet_core::catalog::PRICE_VERSION;
 use gannet_core::money::{Amount, Total};
 use gannet_core::plan::TierId::{self, *};
 use gannet_core::receipt::{AccountId, Balance};
+use serde_json::Value;
+use std::collections::BTreeSet;
 
 fn money(cents: u64) -> Amount {
     Amount::from_pico(cents * 10_000_000_000).unwrap()
@@ -22,6 +24,7 @@ const NOTHING: Returns = Returns {
     failed: 0,
 };
 
+#[derive(Clone)]
 struct Account {
     book: Billing,
     ctx: Context,
@@ -101,25 +104,34 @@ impl Account {
         self.apply(link, delivery, event, read)
     }
 
-    /// A read of the charge that starts now.
+    /// A read of the charge that starts now, with the complete list of its refunds or none.
     fn read(
         &self,
         link: &StripeLink,
         returned: Amount,
-        refunds: Option<&[(&str, u64, RefundState)]>,
+        refunds: Option<&[(&str, RefundSeen)]>,
     ) -> ChargeRead {
+        let list = refunds.unwrap_or_default().iter();
         ChargeRead {
             since: self.book.stripe_returns(&link.key).unwrap_or(NOTHING),
             returned,
-            refunds: refunds.map(|list| {
-                list.iter()
-                    .map(|(id, cents, state)| {
-                        let (amount, state) = (money(*cents), state.clone());
-                        (id.to_string(), ChargeRefund { amount, state })
-                    })
-                    .collect()
-            }),
+            refunds: list
+                .map(|(id, seen)| (id.to_string(), seen.clone()))
+                .collect(),
+            complete: refunds.is_some(),
+            refuted: BTreeSet::new(),
         }
+    }
+
+    /// Everything stored except what notices said about refunds that nothing has explained yet,
+    /// and the revisions that stored it.
+    fn books(&self) -> Value {
+        let mut book = serde_json::to_value(&self.book).unwrap();
+        book["revision"] = Value::Null;
+        for order in book["orders"].as_object_mut().unwrap().values_mut() {
+            order.as_object_mut().unwrap().remove("refunds_seen");
+        }
+        book
     }
 
     fn apply(
@@ -1135,13 +1147,29 @@ fn an_unmatched_return_stops_new_spend_until_its_refunds_are_recorded_once() {
     assert!(a.owner(Action::Quote { purchase: topup }).is_ok());
 }
 
-fn standing(id: &str, cents: u64) -> (&str, u64, RefundState) {
-    (id, cents, RefundState::Standing)
+fn standing(id: &str, cents: u64) -> (&str, RefundSeen) {
+    let seen = RefundSeen {
+        amount: money(cents),
+        failed: false,
+        out: Some(format!("txn_out_{id}")),
+        back: None,
+    };
+    (id, seen)
 }
 
-fn failed(id: &str, cents: u64) -> (&str, u64, RefundState) {
-    let reversal = Some(format!("txn_{id}"));
-    (id, cents, RefundState::Failed { reversal })
+fn failed(id: &str, cents: u64) -> (&str, RefundSeen) {
+    ended(id, cents, Some(&format!("txn_{id}")))
+}
+
+/// A refund that failed. Without a way back its money never left.
+fn ended<'a>(id: &'a str, cents: u64, back: Option<&str>) -> (&'a str, RefundSeen) {
+    let seen = RefundSeen {
+        failed: true,
+        out: back.and(standing(id, cents).1.out),
+        back: back.map(str::to_owned),
+        ..standing(id, cents).1
+    };
+    (id, seen)
 }
 
 impl Account {
@@ -1151,7 +1179,7 @@ impl Account {
         link: &StripeLink,
         delivery: &str,
         returned: u64,
-        refunds: &[(&str, u64, RefundState)],
+        refunds: &[(&str, RefundSeen)],
     ) -> Result<View, Error> {
         let read = self.read(link, money(returned), Some(refunds));
         let key = link.key.clone();
@@ -1274,11 +1302,9 @@ fn a_smaller_return_needs_the_complete_list_and_every_reversal() {
     a.observe(Some(&link), "evt_a", event, money(5000)).unwrap();
     a.observe(Some(&link), "evt_late", paid.clone(), money(20000))
         .unwrap_err();
-    let before = serde_json::to_vec(&a.book).unwrap();
     let pending = || Event::Pending {
         key: link.key.clone(),
     };
-    let unmoved = RefundState::Failed { reversal: None };
     for (why, returned, list) in [
         ("total alone", 0, None),
         ("total alone", 5000, None),
@@ -1307,7 +1333,7 @@ fn a_smaller_return_needs_the_complete_list_and_every_reversal() {
         (
             "recorded refund has no reversal",
             0,
-            Some(vec![("re_a", 5000, unmoved.clone()), failed("re_b", 15000)]),
+            Some(vec![ended("re_a", 5000, None), failed("re_b", 15000)]),
         ),
         (
             "recorded refund has another amount",
@@ -1315,11 +1341,13 @@ fn a_smaller_return_needs_the_complete_list_and_every_reversal() {
             Some(vec![failed("re_a", 4999), failed("re_b", 15001)]),
         ),
     ] {
+        // Every case starts from the same account, so that none decides about the next one.
+        let mut b = a.clone();
         for event in [pending(), paid.clone()] {
-            let read = a.read(&link, money(returned), list.as_deref());
-            let refused = a.apply(Some(&link), "evt_less", event, Some(read));
+            let read = b.read(&link, money(returned), list.as_deref());
+            let refused = b.apply(Some(&link), "evt_less", event, Some(read));
             assert_eq!(refused.unwrap_err(), Error::Conflict, "{why}");
-            assert_eq!(before, serde_json::to_vec(&a.book).unwrap(), "{why}");
+            assert_eq!((a.books(), a.cash()), (b.books(), b.cash()), "{why}");
         }
     }
     // A read that began before the last return is stale in both directions.
@@ -1330,22 +1358,19 @@ fn a_smaller_return_needs_the_complete_list_and_every_reversal() {
     let list = [standing("re_a", 5000), failed("re_b", 15000)];
     for (returned, list) in [(5000, &list[..]), (20000, &[][..])] {
         let refunds = (!list.is_empty()).then_some(list);
-        let mut read = a.read(&link, money(returned), refunds);
+        let mut b = a.clone();
+        let mut read = b.read(&link, money(returned), refunds);
         read.since = old;
-        if returned == 20000 {
-            // It shows nothing new, so its age does not matter.
-            let refused = a.apply(Some(&link), "evt_old", pending(), Some(read));
-            assert_eq!(refused.unwrap_err(), Error::Conflict);
-        } else {
-            let refused = a.apply(Some(&link), "evt_old", pending(), Some(read));
-            assert_eq!(refused.unwrap_err(), Error::Stale);
-        }
-        assert_eq!(before, serde_json::to_vec(&a.book).unwrap());
+        let refused = b.apply(Some(&link), "evt_old", pending(), Some(read));
+        // The second one shows nothing new, so its age does not matter.
+        let why = [Error::Stale, Error::Conflict][usize::from(returned == 20000)];
+        assert_eq!(refused.unwrap_err(), why);
+        assert_eq!((a.books(), a.cash()), (b.books(), b.cash()));
     }
     assert!(a.book.blocks_spend(a.ctx.now_ms));
 
     // A refund that never moved money explains its part of the total as well.
-    let list = [standing("re_a", 5000), ("re_b", 15000, unmoved)];
+    let list = [standing("re_a", 5000), ended("re_b", 15000, None)];
     a.fail(&link, "evt_b", 5000, &list).unwrap();
     assert_eq!(a.cash().4, -5000);
     // The same failure cannot explain a second return of the same size.
@@ -1387,19 +1412,146 @@ fn a_read_that_still_counts_a_failed_refund_changes_nothing() {
 }
 
 #[test]
+fn what_a_refused_notice_said_about_a_refund_binds_every_later_one() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    let paid = payment(&link, 610, true);
+    a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
+    let healed = a.cash();
+    a.observe(Some(&link), "evt_seen", paid.clone(), money(20000))
+        .unwrap_err();
+    let stopped = a.cash();
+    assert!(stopped.1);
+    let books = a.books();
+    let pending = || Event::Pending {
+        key: link.key.clone(),
+    };
+    let told = |a: &Account, (id, seen): (&str, RefundSeen)| ChargeRead {
+        refunds: [(id.to_owned(), seen)].into(),
+        complete: false,
+        ..a.read(&link, Amount::ZERO, None)
+    };
+    // The notice names both transactions and is refused, because its records did not agree.
+    for delivery in ["evt_failed", "evt_failed", "evt_failed_again"] {
+        let read = told(&a, failed("re_a", 20000));
+        let refused = a.apply(Some(&link), delivery, pending(), Some(read));
+        assert_eq!(refused.unwrap_err(), Error::Conflict);
+    }
+    let revision = a.book.revision();
+    assert!(a.book.has_open_refunds());
+    let other_way_out = RefundSeen {
+        out: Some("txn_out_other".into()),
+        ..failed("re_a", 20000).1
+    };
+    for (why, list) in [
+        ("no money moved", vec![ended("re_a", 20000, None)]),
+        (
+            "another way back",
+            vec![ended("re_a", 20000, Some("txn_other"))],
+        ),
+        ("another way out", vec![("re_a", other_way_out)]),
+        ("not in the list", vec![failed("re_b", 20000)]),
+        (
+            "one more than the list had",
+            vec![ended("re_a", 20000, None), ended("re_b", 20000, None)],
+        ),
+    ] {
+        let mut b = a.clone();
+        for event in [pending(), paid.clone()] {
+            let read = b.read(&link, Amount::ZERO, Some(&list));
+            let refused = b.apply(Some(&link), "evt_next", event, Some(read));
+            assert_eq!(refused.unwrap_err(), Error::Conflict, "{why}");
+            assert_eq!((b.books(), b.cash()), (books.clone(), stopped), "{why}");
+        }
+        // The first notice decides. Its own proof is still good after the contradiction.
+        if why != "not in the list" && why != "one more than the list had" {
+            b.fail(&link, "evt_true", 0, &[failed("re_a", 20000)])
+                .unwrap();
+            assert_eq!(b.cash(), healed, "{why}");
+        }
+    }
+    // A failure is final as well, so the refund cannot stand again.
+    let mut b = a.clone();
+    let mut read = told(&b, standing("re_a", 20000));
+    read.returned = money(20000);
+    let event = returned(&link, "re_a", 20000);
+    let refused = b.apply(Some(&link), "evt_stands", event, Some(read));
+    assert_eq!(refused.unwrap_err(), Error::Conflict);
+    assert_eq!((b.books(), b.cash()), (books, stopped));
+    // A name that the processor does not attribute to the refund gives way to the real one.
+    let mut b = a.clone();
+    let real = [ended("re_a", 20000, Some("txn_real"))];
+    let mut read = b.read(&link, Amount::ZERO, Some(&real));
+    read.refuted = ["txn_re_a".to_owned()].into();
+    b.apply(Some(&link), "evt_real", pending(), Some(read))
+        .unwrap();
+    assert_eq!(b.cash(), healed);
+
+    // The true records are taken once, whatever was refused before.
+    assert_eq!(a.book.revision(), revision);
+    for delivery in ["evt_true", "evt_true", "evt_true_again"] {
+        a.fail(&link, delivery, 0, &[failed("re_a", 20000)])
+            .unwrap();
+        assert_eq!(a.cash(), healed);
+    }
+    assert!(!a.book.has_open_refunds());
+    assert!(!serde_json::to_string(&a.book).unwrap().contains("_seen"));
+}
+
+#[test]
+fn a_cancellation_that_never_moved_money_needs_silence_from_every_notice() {
+    let mut a = Account::new();
+    let [first, second] = ["one", "two"].map(|key| {
+        let link = wallet_order(&mut a, key);
+        a.deliver(Some(&link), key, payment(&link, 610, true))
+            .unwrap();
+        link
+    });
+    let healed = a.cash();
+    let waiting = |id| {
+        let (id, seen) = ended(id, 20000, None);
+        let failed = false;
+        (id, RefundSeen { failed, ..seen })
+    };
+    // Both refunds wait at first. The second one then took money, and the first one did not.
+    for (link, id) in [(&first, "re_a"), (&second, "re_b")] {
+        let read = a.read(link, money(20000), Some(&[waiting(id)]));
+        let event = payment(link, 610, true);
+        a.apply(Some(link), &format!("evt_{id}"), event, Some(read))
+            .unwrap_err();
+    }
+    let read = a.read(&second, money(20000), Some(&[standing("re_b", 20000)]));
+    let event = payment(&second, 610, true);
+    a.apply(Some(&second), "evt_took", event, Some(read))
+        .unwrap_err();
+    assert_eq!(a.cash().4, -40000);
+    // The same nulls are proof for one order and a contradiction for the other.
+    a.fail(&first, "evt_one", 0, &[ended("re_a", 20000, None)])
+        .unwrap();
+    assert_eq!(a.cash().4, -20000);
+    for _ in 0..2 {
+        let nothing = a.fail(&second, "evt_two", 0, &[ended("re_b", 20000, None)]);
+        assert_eq!(nothing.unwrap_err(), Error::Conflict);
+        assert_eq!((a.cash().1, a.cash().4), (true, -20000));
+    }
+    a.fail(&second, "evt_true", 0, &[failed("re_b", 20000)])
+        .unwrap();
+    assert_eq!(a.cash(), healed);
+}
+
+#[test]
 fn a_list_that_contradicts_a_recorded_failure_explains_nothing() {
     let mut a = Account::new();
     let link = wallet_order(&mut a, "wallet");
     let paid = payment(&link, 610, true);
     a.deliver(Some(&link), "evt_paid", paid.clone()).unwrap();
     let healed = a.cash();
-    for (refund, reversal) in [("re_a", Some("txn_a".to_owned())), ("re_b", None)] {
+    for (refund, reversal) in [("re_a", Some("txn_a")), ("re_b", None)] {
         a.observe(Some(&link), "evt_seen", paid.clone(), money(5000))
             .unwrap_err();
-        let mut list = vec![(refund, 5000, RefundState::Failed { reversal })];
+        let mut list = vec![ended(refund, 5000, reversal)];
         if refund == "re_b" {
-            let reversal = Some("txn_a".to_owned());
-            list.push(("re_a", 5000, RefundState::Failed { reversal }));
+            list.push(ended("re_a", 5000, Some("txn_a")));
         }
         a.fail(&link, "evt_failed", 0, &list).unwrap();
         assert_eq!(a.cash(), healed);
@@ -1410,14 +1562,11 @@ fn a_list_that_contradicts_a_recorded_failure_explains_nothing() {
     let stopped = a.cash();
     assert!(stopped.1);
     let list = |first: Option<&str>, second: Option<&str>| {
-        [("re_a", 5000, first), ("re_b", 5000, second)]
-            .map(|(id, cents, reversal)| {
-                let reversal = reversal.map(str::to_owned);
-                (id, cents, RefundState::Failed { reversal })
-            })
-            .into_iter()
-            .chain([failed("re_c", 20000)])
-            .collect::<Vec<_>>()
+        [
+            ended("re_a", 5000, first),
+            ended("re_b", 5000, second),
+            failed("re_c", 20000),
+        ]
     };
     for (first, second) in [
         (None, None),
