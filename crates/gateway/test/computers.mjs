@@ -2,9 +2,10 @@
 // independent view of the simulator. No control response or credential goes to Web.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { join } from 'node:path';
 import { parseReceipts } from '../../../packages/contract/index.js';
 import { MODEL, ZERO, fund, setPlan, state } from './cases.mjs';
-import { call, chat, provision, system, user } from './runtime.mjs';
+import { ROOT, Runtime, call, chat, get, provision, sleep, system, user } from './runtime.mjs';
 
 const path = '/v1/computers';
 const day = '0.080000000000';
@@ -504,4 +505,73 @@ export async function t9_bounded_reply(t) {
   assert.equal((await ask('ben', '?max_bytes=1', { request: 'late', action: use('stop', 'x_ben') })).status, 401);
   assert.equal(run(await submit(), 'x_ben').state, 'running');
   t.check('bounded reply lists the jobs to stop, one Stop, replay, pages, scopes and unchanged whole view', true);
+}
+
+// gannet-core#32: what a page of jobs, a Stop, its replay and an alarm read doesn't depend on what else the account
+// holds. test/metered.js counts the rows. This runs on the real clock, because only that sets alarms.
+export async function t9_bounded_work(t) {
+  const dir = join(t.rt.logDir, 'metered-' + t.route), config = join(dir, 'wrangler.toml');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(config, fs.readFileSync(join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', join(ROOT, 'test/metered.js')));
+  const rt = new Runtime({ ...t.rt, name: 'metered', config, persist: join(dir, 'state'), port: 18827, logDir: dir });
+  try {
+    await rt.start();
+    await boundedWork({ ...t, rt, base: () => rt.base(t.route) });
+  } finally {
+    rt.kill();
+  }
+}
+
+async function boundedWork(t) {
+  const account = t.acct('vm_work');
+  await provision(t.base(), account, { kind: 'team', owner: 'ana' });
+  const { submit } = await fixture(t, account, { seat_price: '2000.000000000000', members: 100, purchased: 100 }, '100.000000000000');
+  await system(t.base(), 'members/add', account, { by: 'ana', user: 'ben', role: 'member' });
+  const { token } = (await system(t.base(), 'keys/issue', account, { by: 'ben', scope: 'machines' })).json;
+  const ask = async (query, request, action) => {
+    const r = await user(t.base(), path + query, token, request ? { request, action } : null, request ? 'POST' : 'GET');
+    assert.equal(r.status, 200, r.text);
+    return r.json;
+  };
+  const used = async work => {
+    await get(t.base() + '/meter');
+    const view = await work();
+    return [JSON.parse((await get(t.base() + '/meter')).text), view];
+  };
+  const ids = view => view.runs.map(r => r.id);
+  const round = async n => {
+    const spent = {};
+    const measure = async (name, work) => { const [used_, view] = await used(work); spent[name] = used_; return view; };
+    for (const id of ['stay', 'end']) await ask('?max_bytes=1', id + n, create());
+    const mine = Array.from({ length: n }, (_, i) => 'stay' + (i + 1));
+    assert.deepEqual(ids(await measure('page', () => ask('?max_bytes=1'))), ['end' + n, ...mine]);
+    assert.deepEqual(ids(await measure('next page', () => ask('?max_bytes=1&after=end' + n))), mine);
+    const stop = () => ask('?max_bytes=1', 'stop' + n, use('stop', 'end' + n));
+    const stopped = await measure('stop', stop);
+    assert.deepEqual([ids(stopped), stopped.runs[0].state], [['end' + n], 'kept']);
+    assert.deepEqual((await measure('replay', stop)).runs, stopped.runs);
+    await ask('?max_bytes=1', 'short' + n, create(1));
+    await measure('alarm', () => sleep(2500));
+    assert.deepEqual(ids(await ask('?max_bytes=1')), mine);
+    return spent;
+  };
+  const before = await round(1);
+  const grown = 40;
+  for (let i = 0; i < grown; i++) {
+    await submit('live' + i, create());
+    await submit('kept' + i, create());
+    await submit('stop-kept' + i, use('stop', 'kept' + i));
+    await submit('gone' + i, create());
+    await submit('stop-gone' + i, use('stop', 'gone' + i));
+    await submit('remove-gone' + i, use('remove', 'gone' + i));
+    await submit('disk' + i, use('snapshot', 'live0', { name: 'disk' + i, max_fee: day }));
+    await fund(t, account, 'wallet', one, 'top-up' + i);
+  }
+  const after = await round(2);
+  console.log('T9 rows before and after unrelated growth', JSON.stringify({ before, after }));
+  for (const [name, { read, loaded }] of Object.entries(after)) {
+    // Ben's second job adds one job to a page. The count of active jobs reads one index entry for each, up to 101.
+    t.check(name + ' loads no unrelated record', loaded <= before[name].loaded + 12, { before: before[name], after: after[name] });
+    t.check(name + ' reads no unrelated record', read <= before[name].read + grown + 40, { before: before[name], after: after[name] });
+  }
 }
