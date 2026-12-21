@@ -2,11 +2,9 @@
 // independent view of the simulator. No control response or credential goes to Web.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { parseReceipts } from '../../../packages/contract/index.js';
 import { MODEL, ZERO, fund, setPlan, state } from './cases.mjs';
-import { ROOT, Runtime, call, chat, get, provision, sleep, system, user } from './runtime.mjs';
+import { call, chat, metered, provision, sleep, system, user } from './runtime.mjs';
 
 const path = '/v1/computers';
 const day = '0.080000000000';
@@ -518,18 +516,7 @@ export async function t9_bounded_reply(t) {
 
 // gannet-core#32: what a page of jobs, a Stop, its replay and an alarm read doesn't depend on what else the account
 // holds. test/metered.js counts the rows. This runs on the real clock, because only that sets alarms.
-export async function t9_bounded_work(t) {
-  const dir = join(t.rt.logDir, 'metered-' + t.route), config = join(dir, 'wrangler.toml');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(config, fs.readFileSync(join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', join(ROOT, 'test/metered.js')));
-  const rt = new Runtime({ ...t.rt, name: 'metered', config, persist: join(dir, 'state'), port: 18827, logDir: dir });
-  try {
-    await rt.start();
-    await boundedWork({ ...t, rt, base: () => rt.base(t.route) });
-  } finally {
-    rt.kill();
-  }
-}
+export const t9_bounded_work = t => metered(t, 'metered', boundedWork);
 
 async function boundedWork(t) {
   const account = t.acct('vm_work');
@@ -542,11 +529,7 @@ async function boundedWork(t) {
     assert.equal(r.status, status, r.text);
     return r.json;
   };
-  const used = async work => {
-    await get(t.base() + '/meter');
-    const view = await work();
-    return [JSON.parse((await get(t.base() + '/meter')).text), view];
-  };
+  const { used } = t;
   const ids = view => view.runs.map(r => r.id);
   const round = async n => {
     const spent = {};
@@ -601,19 +584,9 @@ async function boundedWork(t) {
   await Promise.all(late.map(id => call(t.base(), path + '?max_bytes=1', account, { request: id, action: create(4) }).then(r => assert.equal(r.status, 200, r.text))));
   assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 7 } } })).status, 200);
   assert.equal((await ask('?max_bytes=1', 'lose-stay1', use('stop', 'stay1'))).runs[0].state, 'pending');
-  const edit = change => {
-    for (const file of t.rt.sqliteFiles()) {
-      const db = new DatabaseSync(file);
-      try {
-        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gateway_meta'").get()) change(db);
-      } finally {
-        db.close();
-      }
-    }
-  };
   t.rt.kill();
   await sleep(4500);
-  edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1));
+  t.rt.edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1));
   await t.rt.start();
   // The alarm alone closes them, in more than one batch.
   const open = () => t.rt.persisted("SELECT k FROM gateway_meta WHERE k > 'vm1/run/' AND k < 'vm1/run0' AND (k LIKE '%/late%' OR k = 'vm1/run/stay1') AND json_extract(v, '$.state') IN ('running', 'pending')").length;
@@ -632,7 +605,7 @@ async function boundedWork(t) {
     await sleep(1500);
     t.rt.kill();
     await sleep(450);
-    edit(db => assert.equal(sql.reduce((sum, one) => sum + db.prepare(one).run().changes, 0), rows));
+    t.rt.edit(db => assert.equal(sql.reduce((sum, one) => sum + db.prepare(one).run().changes, 0), rows));
     await t.rt.start();
   };
 

@@ -2,8 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import { ApiError, createClient } from '../../../packages/contract/index.js';
-import { body, CHARGE, fund, last, MODEL, setPlan, std, X, ZERO } from './cases.mjs';
-import { chat, provision, system, user, web, SYSTEM_KEY, WEB_KEY } from './runtime.mjs';
+import { body, CHARGE, fund, last, MODEL, setPlan, std, usd, X, ZERO } from './cases.mjs';
+import { chat, metered, provision, sleep, system, user, web, SYSTEM_KEY, WEB_KEY } from './runtime.mjs';
 
 export async function t5_web(t) {
   const base = t.base();
@@ -92,3 +92,108 @@ export async function t5_web(t) {
   await control('recover', { user: 'bob' });
   await refused('recovered account drops old session', call('receipts', { ...again, request: 'settled' }), 401);
 }
+
+/// The whole ledger grouped by request: what the dashboard must find without reading all of it.
+const LATEST = `WITH visible AS (
+    SELECT h.seq AS opening, h.event_key AS request, max(e.seq) AS latest
+    FROM entry e JOIN entry h ON h.seq = coalesce(e.hold_seq, e.seq) LEFT JOIN spend s ON s.request = h.event_key
+    WHERE h.kind IN ('hold', 'deny') AND (?1 IS NULL OR s.user = ?1) AND (?2 IS NULL OR h.event_key = ?2)
+    GROUP BY h.seq ORDER BY latest DESC LIMIT 20)
+  SELECT v.request, e.seq AS sequence, e.event_key AS event
+  FROM visible v JOIN entry e ON e.seq = v.opening OR e.hold_seq = v.opening ORDER BY v.latest DESC, e.seq`;
+const SUM = 'SELECT SUM(monthly_available) AS monthly, SUM(wallet_available) AS wallet, SUM(monthly_held) + SUM(wallet_held) AS held FROM entry';
+
+/// Web asks for the dashboard of every account that a person belongs to, before each page and each Stop.
+export const t5_web_work = (t) => metered(t, 'web-work', async (t) => {
+  const account = t.acct('web_work');
+  const alice = await provision(t.base(), account, { owner: 'alice', kind: 'team', name: 'Acme Robotics' });
+  const control = async (op, payload) => {
+    const r = await system(t.base(), op, account, payload);
+    if (r.status !== 200) throw new Error(`${op}: ${r.status} ${r.text}`);
+    return r.json;
+  };
+  await control('members/add', { by: 'alice', user: 'bob', role: 'member' });
+  const bob = (await control('keys/issue', { by: 'bob', scope: 'all' })).token;
+  await fund(t, account, 'wallet', X);
+  const hold = (key, request, max = '0.010000000000') => user(t.base(), '/v1/ledger/hold', key, { request, item: { kind: 'model', model: MODEL }, max });
+  const settle = (request) => control('ledger/settle', { request, event: 'end-' + request, usage: { tokens: { input: 100, output: 1, cached: 0 } } });
+  const release = (request) => control('ledger/release', { request, event: 'free-' + request });
+  const several = (n, work) => Promise.all(Array.from({ length: n }, (_, i) => work(i)));
+
+  // Bob has three requests. Alice has more than one dashboard lists.
+  for (const request of ['bob-open', 'bob-settled']) await hold(bob, request);
+  await hold(bob, 'bob-denied', '999999.000000000000');
+  await settle('bob-settled');
+  await several(25, (i) => hold(alice, 'early-' + i));
+
+  const readers = {
+    owner: { by: 'alice', generation: '0' }, member: { by: 'bob', generation: '0' },
+    'older request': { by: 'alice', generation: '0', request: 'early-0' }, 'hidden request': { by: 'bob', generation: '0', request: 'early-0' },
+  };
+  const read = async (reader) => (await web(t.base(), 'dashboard', account, reader)).json;
+  const measure = async () => {
+    const all = {};
+    for (const [name, reader] of Object.entries(readers)) {
+      const [cost, view] = await t.used(() => read(reader));
+      all[name] = { ...cost, view };
+    }
+    return all;
+  };
+  // Every answer against the ledger itself, grouped and added up from the start.
+  const exact = (label, all) => {
+    const [sum] = t.rt.persisted(SUM);
+    for (const [name, { view }] of Object.entries(all)) {
+      const { by, request } = readers[name];
+      const requests = [];
+      for (const { request: id, ...event } of t.rt.persisted(LATEST, by === 'alice' ? null : by, request ?? null)) {
+        if (requests.at(-1)?.request !== id) requests.push({ request: id, events: [] });
+        requests.at(-1).events.push({ sequence: Number(event.sequence), event: event.event });
+      }
+      const balance = { monthly: usd(sum.monthly), wallet: usd(sum.wallet), held: usd(sum.held), spendable: usd(sum.monthly + sum.wallet) };
+      t.check(`${label}: ${name} gets the latest requests and the balance of the whole ledger`,
+        equal(view?.requests, requests) && equal(view?.balance, balance), { got: view, requests, balance });
+    }
+  };
+  await measure();
+  const before = await measure();
+  exact('at first', before);
+
+  // Older requests end between newer ones, so the order of their latest entries differs from the order they began in.
+  // Then come credits, which belong to no request, and keys that no longer work.
+  await several(40, async (i) => {
+    await hold(alice, 'late-' + i);
+    if (i % 4 === 0) await release('late-' + i);
+    else if (i % 4 === 1) await settle('late-' + i);
+    if (i % 5 === 0) await settle('early-' + i / 5);
+  });
+  await settle('bob-open');
+  for (let i = 0; i < 200; i++) await fund(t, account, 'wallet', '0.000000000001', 'top-up-' + i);
+  await several(40, async () => control('keys/revoke', { by: 'bob', key: (await control('keys/issue', { by: 'bob', scope: 'models' })).id }));
+  const after = await measure();
+  console.log('T5 dashboard rows before and after unrelated growth', JSON.stringify([before, after].map((all) => Object.values(all).map(({ read, loaded }) => [read, loaded]))));
+  for (const name of Object.keys(readers)) {
+    const [was, is] = [before[name], after[name]];
+    // The newest 20 histories have a few more entries by now, and up to 100 credits are added up again.
+    t.check(`${name}: unrelated history costs nothing`, is.read <= was.read + 300 && is.loaded <= was.loaded + 20, [was.read, was.loaded, is.read, is.loaded]);
+  }
+  exact('after growth', after);
+
+  // An account that an earlier Core wrote has none of this. The first dashboard makes it, and gives the same answers.
+  await sleep(500);
+  t.rt.kill();
+  await sleep(450);
+  t.rt.edit((db) => {
+    for (const { type, name } of db.prepare("SELECT type, name FROM sqlite_master WHERE name LIKE 'web_%' AND type <> 'index' ORDER BY type DESC").all()) db.exec(`DROP ${type} ${name}`);
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'web_%'").all()) db.exec(`DROP INDEX ${name}`);
+    db.exec("DELETE FROM gateway_meta WHERE k = 'ledger/balance'");
+  });
+  await t.rt.start();
+  const again = await measure();
+  t.check('an account from an earlier Core gets the same answers', Object.keys(readers).every((name) => equal(again[name].view, after[name].view)));
+  await hold(bob, 'bob-new');
+  await settle('late-2');
+  const last = await measure();
+  exact('after an upgrade', last);
+  t.check('a new request comes first for its member', last.member.view.requests[0].request === 'bob-new', last.member.view.requests[0]);
+  t.check('the older request still ends once', last['older request'].view.requests[0].events.length === 2, last['older request'].view.requests);
+});
