@@ -4,10 +4,10 @@
 mod common;
 
 use common::{
-    MODEL_A, MODEL_B, ai, ample, book, compute_pools, contract, held_reasons, model, model_pool,
-    pool, route, sale, singles, world,
+    MODEL_A, MODEL_B, ai, ample, book, codes, compute_pools, contract, held_reasons, model,
+    model_pool, pool, route, sale, singles, world,
 };
-use gannet_eligibility::book::{Decision, SalesBook, Snapshot};
+use gannet_eligibility::book::{Decision, SalesBook, Snapshot, SupplyStatus};
 use gannet_eligibility::evidence::Basis;
 use gannet_eligibility::money::Overflow;
 use gannet_eligibility::quantity::{Quantities, Resource};
@@ -514,4 +514,89 @@ fn failover_amounts_too_large_to_compare_hold_and_one_large_pool_still_counts() 
         large.burst_headroom,
         ai(22_538_372, 2_253_837_175_002, 7_294_241)
     );
+}
+
+/// How many ways there are to give each call, by its tokens, to one of the pools `left` without
+/// passing a request or token limit. Calls may run one after another, so streams never bind.
+fn whole_splits(calls: &[u64], left: &[Quantities]) -> usize {
+    let Some((&tokens, rest)) = calls.split_first() else {
+        return 1;
+    };
+    (0..left.len())
+        .filter(|&i| left[i][RPM] > 0 && left[i][TPM] >= tokens)
+        .map(|i| {
+            let mut after = left.to_vec();
+            after[i][RPM] -= 1;
+            after[i][TPM] -= tokens;
+            whole_splits(rest, &after)
+        })
+        .sum()
+}
+
+/// A $20 customer alone, with one ample pool to lose and pools of these tokens left.
+fn one_customer(left: &[Quantities]) -> (Decision, SupplyStatus) {
+    let snapshot = world_of(&model(MODEL_A), &[&[ample()], left].concat());
+    let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
+    (
+        SalesBook::default().preview(&buyer, &snapshot, None),
+        book(vec![singles("syn-buyer", Tier::Usd20, 1)]).status(&snapshot),
+    )
+}
+
+/// Every total is large enough and every call fits a pool alone, but no split serves the calls
+/// that the plan allows. A plan sets no limit on one call, so its whole minute may be one call.
+#[test]
+fn failover_booked_calls_with_no_whole_split_hold_the_sale() {
+    for (tokens, calls) in [
+        (
+            [215_000; 3],
+            [120_000, 120_000, 120_000, 120_000, 20_000].as_slice(),
+        ),
+        ([190_000, 190_000, 390_000], &[250_000, 250_000]),
+        ([400_000; 3], &[500_000]),
+    ] {
+        let left = tokens.map(|t| ai(20, t, 8));
+        let plan = Tier::Usd20.single_seat();
+        assert!(calls.len() as u64 <= plan[RPM] && calls.iter().sum::<u64>() <= plan[TPM]);
+        assert_eq!(whole_splits(calls, &left), 0, "{calls:?} in {tokens:?}");
+
+        let (decision, status) = one_customer(&left);
+        assert_eq!(codes(&decision), ["CAPACITY_STRANDED"].into(), "{tokens:?}");
+        assert_eq!(status.pause.len(), 1, "{tokens:?}");
+        assert_eq!(status.burst_headroom, Quantities::ZERO, "{tokens:?}");
+    }
+}
+
+/// The last pool holds the customer. An extra call as large as the whole headroom still has a
+/// pool, whichever way the customer spends the plan.
+#[test]
+fn failover_a_burst_call_as_large_as_the_headroom_has_a_pool() {
+    let left = [190_000, 190_000, 500_000].map(|t| ai(20, t, 8));
+    let (decision, status) = one_customer(&left);
+    assert_qualified(&decision, "one pool holds the whole plan");
+    let burst = status.burst_headroom[TPM];
+    assert!(status.burst_headroom[RPM] > 0 && burst > 0);
+    for booked in [
+        [500_000].as_slice(),
+        &[250_000, 250_000],
+        &[120_000, 120_000, 120_000, 120_000, 20_000],
+        &[100_000; 5],
+    ] {
+        let calls = [&[burst], booked].concat();
+        assert!(whole_splits(&calls, &left) > 0, "{burst} beside {booked:?}");
+    }
+}
+
+/// A $2,000 customer stops every computer in pool b at once and keeps every computer in pool c
+/// running. Then c stops taking starts when its machines are full, and b when its day is used up,
+/// whichever pool each start goes to. Two halves of the reserved plan end far below its 240 starts.
+#[test]
+fn failover_starts_in_a_pool_without_a_free_machine_do_not_count() {
+    let half = compute(15, 5, 38, 150, 10);
+    let snapshot = world_of(&Service::Compute, &[ample(), half, half]);
+    let most = half[Resource::StartsPerDay] + half[Resource::Machines];
+    assert!(most < Tier::Usd2000.single_seat()[Resource::StartsPerDay]);
+    let decision =
+        SalesBook::default().preview(&sale("syn-buyer-1", Tier::Usd2000, 1), &snapshot, None);
+    assert_eq!(codes(&decision), ["CAPACITY_STRANDED"].into());
 }
