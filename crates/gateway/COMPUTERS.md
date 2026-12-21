@@ -16,7 +16,21 @@ Retry the same request and action to read the current view. An accepted ID binds
 
 The simulator enforces a hard lease of 1 to 604800 seconds. It stops billing at the confirmed end. Kept machines expire after one day. An extra saved slot prepays one 86400-second day. One further day can be reserved explicitly. The simulator never auto-renews. These are simulation choices. Partial-day refunds, late stops and live D6 remain open.
 
-The `gannet.computers.v1` view contains current spendable and held balances, rolling limits, fees, slots, jobs, snapshots and their receipt histories. The pinned rc.4 meters carry only runtime. The optional `computer_fee` on a stored settlement identifies a wallet-only start or snapshot_day. The charged split includes that amount. This preserves the rc.4 meter vocabulary and never invents usage. The same premium cap includes outstanding and settled AI and machine premiums. Historical reads grow with the account history. Measure and index them before scaling.
+The `gannet.computers.v1` view contains current spendable and held balances, rolling limits, fees, slots, jobs, snapshots and their receipt histories. The pinned rc.4 meters carry only runtime. The optional `computer_fee` on a stored settlement identifies a wallet-only start or snapshot_day. The charged split includes that amount. This preserves the rc.4 meter vocabulary and never invents usage. The same premium cap includes outstanding and settled AI and machine premiums.
+
+That view repeats the whole history, so it grows without limit. Core needs about 13 times the size of the reply in memory to build it. An account with 5,000 paid storage days takes 6 MB and 80 MB of memory. Add `max_bytes` to either request to name the largest view you can read. Core then stops building a view that would be larger and answers with `gannet.computers.jobs.v1` instead.
+
+```text
+GET /v1/computers?max_bytes=4194304
+GET /v1/computers?max_bytes=4194304&after=example
+```
+
+- `account`, `user`, `as_of`, `active` and `blocked` mean the same as in the whole view.
+- `runs` holds up to 100 running or pending jobs in ID order. Each row is the same as in the whole view. The largest page takes 146 kB, whatever `max_bytes` says.
+- `next` is the ID to send as `after` for the next page, or `null`. A request with `after` always gets jobs. The ID only selects rows. Core checks the key and the member again for every page and reads the account as it is then.
+- After a `stop`, `runs` holds only the job that the Stop named, with its receipts. A replay returns the same row. After any other command it holds the first page.
+
+The jobs leave out the balance, quotes, snapshots, storage and every job that has ended. They can't show the result of a command other than a Stop. Without `max_bytes` the reply is unchanged. An unreadable `max_bytes` or `after` returns `400 invalid_request` before the command runs. An older Worker ignores both and sends the whole view, so a caller must still limit what it reads.
 
 ## Recovery
 

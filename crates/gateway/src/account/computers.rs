@@ -15,9 +15,13 @@ use gannet_core::plan::{self, Seats, TierId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use supplier::{Attempt, Fault, Probe};
+use worker::Url;
 
 const DAY: i64 = 86_400;
+/// Jobs in one bounded reply. With the longest IDs and lost stops they take 146 kB.
+const PAGE: usize = 100;
 const UNKNOWN: Fail = Fail::Http(404, "unknown_resource");
 const INCONSISTENT: Fail = Fail::Http(503, "computer_evidence_missing");
 
@@ -69,6 +73,40 @@ enum Action {
     DeleteSnapshot {
         source: RequestKey,
     },
+}
+
+/// The largest whole view a caller can read, from its `max_bytes`. `after` is the last job
+/// of the page before. It selects rows and grants nothing.
+pub(super) struct Bound {
+    max_bytes: usize,
+    after: Option<RequestKey>,
+}
+
+impl Bound {
+    const NONE: Self = Self {
+        max_bytes: usize::MAX,
+        after: None,
+    };
+
+    /// Callers that send no `max_bytes` get the whole view, as before.
+    pub(super) fn parse(url: &Url) -> Result<Option<Self>, Fail> {
+        let find = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let invalid = Fail::Http(400, "invalid_request");
+        let Some(max) = find("max_bytes") else {
+            return Ok(None);
+        };
+        let (Ok(max_bytes), Ok(after)) = (
+            max.parse(),
+            find("after").map(RequestKey::parse).transpose(),
+        ) else {
+            return Err(invalid);
+        };
+        Ok(Some(Self { max_bytes, after }))
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -831,32 +869,78 @@ impl<'a> Book<'a> {
             .collect()
     }
 
-    fn view(&self, member: &access::Member) -> Result<Value, Fail> {
+    fn job(&self, r: &Run) -> Result<Value, Fail> {
+        Ok(
+            json!({"id":r.id,"size":r.size,"state":r.state,"start":r.start,"stop":r.stop,
+                "expires":r.expires,"fee":r.fee,"receipts":self.receipts(&r.id)?}),
+        )
+    }
+
+    /// Everything this member can see, or nothing if that takes more than `max_bytes`.
+    fn view(&self, member: &access::Member, max_bytes: usize) -> Result<Option<Value>, Fail> {
         let price = self.price(member)?;
         let sizes = price.tier.plan().machine_sizes;
+        let mut left = max_bytes;
         let mut runs = Vec::new();
         for r in self.runs.values().filter(|r| visible(member, &r.actor)) {
-            runs.push(
-                json!({"id":r.id,"size":r.size,"state":r.state,"start":r.start,"stop":r.stop,
-                "expires":r.expires,"fee":r.fee,"receipts":self.receipts(&r.id)?}),
-            );
+            let row = self.job(r)?;
+            let Some(rest) = left.checked_sub(row.to_string().len()) else {
+                return Ok(None);
+            };
+            left = rest;
+            runs.push(row);
         }
         let mut storage = Vec::new();
         for day in records::<Retention>(self.sql, "day")?
             .into_values()
             .filter(|d| visible(member, &d.actor))
         {
-            storage.push(json!({"id":day.id,"snapshot":day.snapshot,"fee":day.fee,"receipts":self.receipts(&day.id)?}));
+            let row = json!({"id":day.id,"snapshot":day.snapshot,"fee":day.fee,"receipts":self.receipts(&day.id)?});
+            let Some(rest) = left.checked_sub(row.to_string().len()) else {
+                return Ok(None);
+            };
+            left = rest;
+            storage.push(row);
         }
         let snapshots:Vec<_> = self.snapshots.values().filter(|s|visible(member,&s.actor))
             .map(|s|json!({"id":s.id,"size":s.size,"name":s.name,"expires":s.expires,"paid":s.paid})).collect();
-        Ok(json!({
+        let view = json!({
             "contract":"gannet.computers.v1","account":self.account,"user":member.user,"as_of":self.now,
             "balance":self.ledger.balance()?,"active":self.active(),"limit":price.limits.computers,
             "starts":price.limits.starts,"saved_slots":price.limits.saved_slots,
             "sizes":Catalog::current().machines.iter().filter(|m| sizes.contains(&m.size)).collect::<Vec<_>>(),
             "next_fee":price.fee,"retry_at":price.retry,"snapshot_fee":price.storage,"extra_day":daily(),
             "blocked":self.blocked(),"runs":runs,"snapshots":snapshots,"storage":storage,
+        });
+        Ok((view.to_string().len() <= max_bytes).then_some(view))
+    }
+
+    /// The job a Stop named, or else one page of the jobs this member can stop or must wait
+    /// for. Its size never depends on the history, the snapshots or the other jobs.
+    fn jobs(
+        &self,
+        member: &access::Member,
+        after: Option<&RequestKey>,
+        stopped: Option<&RequestKey>,
+    ) -> Result<Value, Fail> {
+        let range = match stopped {
+            Some(id) => (Included(id), Included(id)),
+            None => (after.map_or(Unbounded, Excluded), Unbounded),
+        };
+        let mut found = self
+            .runs
+            .range(range)
+            .map(|(_, r)| r)
+            .filter(|r| visible(member, &r.actor) && (stopped.is_some() || r.active()));
+        let page: Vec<_> = found.by_ref().take(PAGE).collect();
+        let next = found.next().and(page.last()).map(|r| &r.id);
+        let runs = page
+            .iter()
+            .map(|r| self.job(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "contract":"gannet.computers.jobs.v1","account":self.account,"user":member.user,
+            "as_of":self.now,"active":self.active(),"blocked":self.blocked(),"runs":runs,"next":next,
         }))
     }
 
@@ -888,7 +972,7 @@ struct Price {
 }
 
 pub(super) enum Operation {
-    User(ApiKey, Option<Command>),
+    User(ApiKey, Option<Command>, Option<Bound>),
     Control(Control, bool),
 }
 
@@ -907,17 +991,33 @@ pub(super) fn handle(
             let view = book.audit(probe)?;
             (book, view)
         }
-        Operation::User(key, cmd) => {
+        Operation::User(key, cmd, bound) => {
             let (member, scope) = access::authenticate(sql, account, &key)?;
             if scope == Scope::Models {
                 return Err(AccessError::Forbidden.into());
             }
             let mut book = Book::open(sql, account, ledger, now)?;
             book.refresh()?;
+            let stopped = match &cmd {
+                Some(Command {
+                    action: Action::Stop { source },
+                    ..
+                }) => Some(source.clone()),
+                _ => None,
+            };
             if let Some(cmd) = cmd {
                 book.act(&member, &key, cmd)?;
             }
-            let view = book.view(&member)?;
+            let Bound { max_bytes, after } = bound.unwrap_or(Bound::NONE);
+            // A page after the first one is only for jobs, so don't build the whole view.
+            let whole = match after {
+                Some(_) => None,
+                None => book.view(&member, max_bytes)?,
+            };
+            let view = match whole {
+                Some(view) => view,
+                None => book.jobs(&member, after.as_ref(), stopped.as_ref())?,
+            };
             (book, view)
         }
     };
