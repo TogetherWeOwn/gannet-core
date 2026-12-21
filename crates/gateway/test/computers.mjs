@@ -187,6 +187,14 @@ export async function t9_starts(t) {
   await short.submit('remove-b', use('remove','b'));
   await short.submit('remove-free', use('remove','free'));
   await short.clean();
+  // A resumed machine is not a new start, so the next quote is still for the second one.
+  const again = await fixture(t, t.acct('again'), paid);
+  await again.control({ at: 0, spare: true });
+  await again.submit('a', create(1));
+  await again.control({ at: 1 });
+  await again.submit('b', use('resume', 'a', { seconds: 1, max_fee: ZERO }));
+  await again.control({ at: 2 });
+  assert.equal((await again.submit()).next_fee, '0.150000000000');
 }
 
 export async function t9_shared_cap(t) {
@@ -581,6 +589,12 @@ async function boundedWork(t) {
     t.check(name + ' reads no unrelated record', read <= before[name].read + counted + 40, { before: before[name], after: after[name] });
   }
 
+  const owner = (query, request, action) => call(t.base(), path + query, account, action ? { request, action } : null, action ? 'POST' : 'GET');
+  // The owner's history is far above this limit. Core counts that and doesn't build the first 50 kB to throw them away.
+  const [least] = await used(() => owner('?max_bytes=1'));
+  const [more] = await used(() => owner('?max_bytes=50000'));
+  t.check('a history that is too long is counted, not loaded', more.loaded <= least.loaded + 8, { least, more });
+
   // More jobs end while the Worker is down than one alarm brings up to date. A pending job was saved by an older
   // Core, which stores no report time.
   const late = Array.from({ length: 105 }, (_, i) => 'late' + String(i).padStart(3, '0'));
@@ -613,19 +627,59 @@ async function boundedWork(t) {
   assert.deepEqual([run(view, 'stay1').state, run(view, 'stay1').receipts.map(r => r.status), view.blocked], ['kept', ['held', 'pending', 'settled'], false]);
   t.check('alarms close every overdue job once after an outage', true);
 
+  const change = async (rows, ...sql) => {
+    // Each command sets an alarm one second later. Let that one pass, or it runs before the next request.
+    await sleep(1500);
+    t.rt.kill();
+    await sleep(450);
+    edit(db => assert.equal(sql.reduce((sum, one) => sum + db.prepare(one).run().changes, 0), rows));
+    await t.rt.start();
+  };
+
+  // A request can come before the alarm and find more ended jobs than it brings up to date, even a whole page of them.
+  // It shows none of them as running, and still finds the open jobs behind them. The alarm is a week away here. A
+  // pending job from an older Core doesn't keep the whole view away. Of the paid snapshots only disk39 has time left.
+  const lag = Array.from({ length: 205 }, (_, i) => 'lag' + String(i).padStart(3, '0'));
+  await Promise.all(lag.map(id => owner('?max_bytes=1', id, create()).then(r => assert.equal(r.status, 200, r.text))));
+  await ask('?max_bytes=1', 'silent', create());
+  assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 900 } } })).status, 200);
+  await ask('?max_bytes=1', 'lose-silent', use('stop', 'silent'));
+  await change(2 * lag.length + 1 + grown,
+    "UPDATE gateway_meta SET v = json_set(v, '$.paid', json('true'), '$.expires', IIF(k LIKE '%/disk39', 4000000000, 1)) WHERE k LIKE 'vm1/snapshot/disk%'",
+    "UPDATE gateway_meta SET v = json_set(v, '$.expires', json_extract(v, '$.start') + 1) WHERE k LIKE 'vm1/run/lag%'",
+    "UPDATE gateway_meta SET v = json_set(v, '$.stop', json_extract(v, '$.start') + 1) WHERE k LIKE 'vm1/attempt/lag%'",
+    "UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/silent' AND v LIKE '%report_at%'");
+  const first = (await owner('?max_bytes=4194304')).json;
+  const running = Array.from({ length: grown }, (_, i) => 'live' + i).sort();
+  assert.deepEqual([first.contract, ids(first), first.next], ['gannet.computers.jobs.v1', [...running, 'silent', 'stay2'], null]);
+  const second = (await owner('?max_bytes=4194304')).json;
+  assert.deepEqual([second.contract, second.blocked, run(second, 'silent').state], ['gannet.computers.v1', true, 'pending']);
+  assert.deepEqual(second.snapshots.map(s => s.id), ['disk39']);
+  for (const id of lag) {
+    const { state, receipts } = run(second, id);
+    assert.deepEqual([state, receipts.map(r => r.status), receipts.at(-1).lines[0].quantity], ['kept', ['held', 'settled'], 1], id);
+  }
+  t.check('a request that finds too many ended jobs shows only the open ones', true);
+
+  // A supplier record without a job stops every start and the whole inventory. A Stop needs only its own job.
+  await change(1, "INSERT INTO gateway_meta SELECT 'vm1/attempt/ghost', v FROM gateway_meta WHERE k = 'vm1/attempt/live0'");
+  for (const refused of [await owner(''), await owner('?max_bytes=1', 'more', create())]) {
+    assert.deepEqual([refused.status, refused.json.error], [503, 'computer_evidence_missing']);
+  }
+  assert.equal((await owner('?max_bytes=1', 'stop-live3', use('stop', 'live3'))).json.runs[0].state, 'kept');
+
   // A damaged record stops whatever uses it, and every command that can spend. It doesn't take away another Stop.
-  t.rt.kill();
-  await sleep(450);
-  edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_set(v, '$.tenant', 'acct_other') WHERE k IN ('vm1/attempt/kept1', 'vm1/attempt/live1')").run().changes, 2));
-  await t.rt.start();
-  const owner = (query, request, action) => call(t.base(), path + query, account, action ? { request, action } : null, action ? 'POST' : 'GET');
+  await change(3, "DELETE FROM gateway_meta WHERE k = 'vm1/attempt/ghost'",
+    "UPDATE gateway_meta SET v = json_set(v, '$.tenant', 'acct_other') WHERE k IN ('vm1/attempt/kept1', 'vm1/attempt/live1')");
   for (const refused of [await owner('?max_bytes=1'), await owner(''), await owner('?max_bytes=1', 'stop-live1', use('stop', 'live1')), await owner('?max_bytes=1', 'more', create())]) {
     assert.deepEqual([refused.status, refused.json.error], [503, 'computer_evidence_missing']);
   }
   await ask('?max_bytes=1', 'more', create(), 503);
-  assert.deepEqual(ids(await ask('?max_bytes=1')), ['stay2']);
+  assert.deepEqual(ids(await ask('?max_bytes=1')), ['silent', 'stay2']);
   assert.equal((await ask('?max_bytes=1', 'stop-stay2', use('stop', 'stay2'))).runs[0].state, 'kept');
   assert.equal((await owner('?max_bytes=1', 'stop-live2', use('stop', 'live2'))).json.runs[0].state, 'kept');
-  assert.equal(t.rt.persisted("SELECT 1 FROM entry WHERE event_key IN ('more', 'vm-settle:live1', 'stop-live1')").length, 0);
+  // Neither the refused start nor the refused Stop left a trace in the ledger.
+  assert.deepEqual(t.rt.persisted("SELECT event_key FROM entry WHERE event_key = 'more' OR hold_seq = (SELECT seq FROM entry WHERE event_key = 'live1')"), []);
+  assert.equal(t.rt.persisted("SELECT 1 FROM entry WHERE hold_seq = (SELECT seq FROM entry WHERE event_key = 'live2')").length, 1);
   t.check('a damaged record stops only its own reads and Stop, and every start', true);
 }
