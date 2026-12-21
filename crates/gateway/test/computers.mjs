@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { parseReceipts } from '../../../packages/contract/index.js';
 import { MODEL, ZERO, fund, setPlan, state } from './cases.mjs';
 import { ROOT, Runtime, call, chat, get, provision, sleep, system, user } from './runtime.mjs';
@@ -528,9 +529,9 @@ async function boundedWork(t) {
   const { submit } = await fixture(t, account, { seat_price: '2000.000000000000', members: 100, purchased: 100 }, '100.000000000000');
   await system(t.base(), 'members/add', account, { by: 'ana', user: 'ben', role: 'member' });
   const { token } = (await system(t.base(), 'keys/issue', account, { by: 'ben', scope: 'machines' })).json;
-  const ask = async (query, request, action) => {
+  const ask = async (query, request, action, status = 200) => {
     const r = await user(t.base(), path + query, token, request ? { request, action } : null, request ? 'POST' : 'GET');
-    assert.equal(r.status, 200, r.text);
+    assert.equal(r.status, status, r.text);
     return r.json;
   };
   const used = async work => {
@@ -546,9 +547,12 @@ async function boundedWork(t) {
     const mine = Array.from({ length: n }, (_, i) => 'stay' + (i + 1));
     assert.deepEqual(ids(await measure('page', () => ask('?max_bytes=1'))), ['end' + n, ...mine]);
     assert.deepEqual(ids(await measure('next page', () => ask('?max_bytes=1&after=end' + n))), mine);
-    const stop = () => ask('?max_bytes=1', 'stop' + n, use('stop', 'end' + n));
+    const whole = await measure('whole view', () => ask('?max_bytes=4194304'));
+    assert.deepEqual([whole.contract, ids(whole).includes('end' + n)], ['gannet.computers.v1', true]);
+    // A Stop reads and returns its one job, even if the whole view would fit.
+    const stop = () => ask('?max_bytes=4194304', 'stop' + n, use('stop', 'end' + n));
     const stopped = await measure('stop', stop);
-    assert.deepEqual([ids(stopped), stopped.runs[0].state], [['end' + n], 'kept']);
+    assert.deepEqual([stopped.contract, ids(stopped), stopped.next, stopped.runs[0].state], ['gannet.computers.jobs.v1', ['end' + n], null, 'kept']);
     assert.deepEqual((await measure('replay', stop)).runs, stopped.runs);
     await ask('?max_bytes=1', 'short' + n, create(1));
     await measure('alarm', () => sleep(2500));
@@ -570,8 +574,58 @@ async function boundedWork(t) {
   const after = await round(2);
   console.log('T9 rows before and after unrelated growth', JSON.stringify({ before, after }));
   for (const [name, { read, loaded }] of Object.entries(after)) {
-    // Ben's second job adds one job to a page. The count of active jobs reads one index entry for each, up to 101.
-    t.check(name + ' loads no unrelated record', loaded <= before[name].loaded + 12, { before: before[name], after: after[name] });
-    t.check(name + ' reads no unrelated record', read <= before[name].read + grown + 40, { before: before[name], after: after[name] });
+    // Ben has a few more jobs by now. The count of active jobs reads one index entry for each, up to 101. The whole
+    // view also counts today's starts in three windows for its quote. The plan limits those.
+    const counted = name === 'whole view' ? 11 * grown : grown;
+    t.check(name + ' loads no unrelated record', loaded <= before[name].loaded + 16, { before: before[name], after: after[name] });
+    t.check(name + ' reads no unrelated record', read <= before[name].read + counted + 40, { before: before[name], after: after[name] });
   }
+
+  // More jobs end while the Worker is down than one alarm brings up to date. A pending job was saved by an older
+  // Core, which stores no report time.
+  const late = Array.from({ length: 105 }, (_, i) => 'late' + String(i).padStart(3, '0'));
+  await Promise.all(late.map(id => call(t.base(), path + '?max_bytes=1', account, { request: id, action: create(4) }).then(r => assert.equal(r.status, 200, r.text))));
+  assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 7 } } })).status, 200);
+  assert.equal((await ask('?max_bytes=1', 'lose-stay1', use('stop', 'stay1'))).runs[0].state, 'pending');
+  const edit = change => {
+    for (const file of t.rt.sqliteFiles()) {
+      const db = new DatabaseSync(file);
+      try {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gateway_meta'").get()) change(db);
+      } finally {
+        db.close();
+      }
+    }
+  };
+  t.rt.kill();
+  await sleep(4500);
+  edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1));
+  await t.rt.start();
+  // The alarm alone closes them, in more than one batch.
+  const open = () => t.rt.persisted("SELECT k FROM gateway_meta WHERE k > 'vm1/run/' AND k < 'vm1/run0' AND (k LIKE '%/late%' OR k = 'vm1/run/stay1') AND json_extract(v, '$.state') IN ('running', 'pending')").length;
+  for (let i = 0; i < 80 && open() > 0; i++) await sleep(100);
+  assert.equal(open(), 0);
+  const view = await submit();
+  for (const id of late) {
+    const { state, receipts } = run(view, id);
+    assert.deepEqual([state, receipts.map(r => r.status), receipts.at(-1).lines[0].quantity], ['kept', ['held', 'settled'], 4], id);
+  }
+  assert.deepEqual([run(view, 'stay1').state, run(view, 'stay1').receipts.map(r => r.status), view.blocked], ['kept', ['held', 'pending', 'settled'], false]);
+  t.check('alarms close every overdue job once after an outage', true);
+
+  // A damaged record stops whatever uses it, and every command that can spend. It doesn't take away another Stop.
+  t.rt.kill();
+  await sleep(450);
+  edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_set(v, '$.tenant', 'acct_other') WHERE k IN ('vm1/attempt/kept1', 'vm1/attempt/live1')").run().changes, 2));
+  await t.rt.start();
+  const owner = (query, request, action) => call(t.base(), path + query, account, action ? { request, action } : null, action ? 'POST' : 'GET');
+  for (const refused of [await owner('?max_bytes=1'), await owner(''), await owner('?max_bytes=1', 'stop-live1', use('stop', 'live1')), await owner('?max_bytes=1', 'more', create())]) {
+    assert.deepEqual([refused.status, refused.json.error], [503, 'computer_evidence_missing']);
+  }
+  await ask('?max_bytes=1', 'more', create(), 503);
+  assert.deepEqual(ids(await ask('?max_bytes=1')), ['stay2']);
+  assert.equal((await ask('?max_bytes=1', 'stop-stay2', use('stop', 'stay2'))).runs[0].state, 'kept');
+  assert.equal((await owner('?max_bytes=1', 'stop-live2', use('stop', 'live2'))).json.runs[0].state, 'kept');
+  assert.equal(t.rt.persisted("SELECT 1 FROM entry WHERE event_key IN ('more', 'vm-settle:live1', 'stop-live1')").length, 0);
+  t.check('a damaged record stops only its own reads and Stop, and every start', true);
 }

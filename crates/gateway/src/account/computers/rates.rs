@@ -2,19 +2,15 @@ use gannet_core::money::Amount;
 use gannet_core::plan::Starts;
 
 /// Quote one new allocation against confirmed starts, in seconds. A refusal
-/// carries the first instant when every rolling window has room again.
-pub(super) fn quote(
+/// carries the first instant when every rolling window has room again. `since`
+/// counts the starts after a time, and `newest` gives the nth newest one.
+pub(super) fn quote<E>(
     starts: Starts,
-    history: &[i64],
     now: i64,
     paid: bool,
-) -> (Option<Amount>, Option<i64>) {
-    let mut recent: Vec<_> = history
-        .iter()
-        .copied()
-        .filter(|&at| now.saturating_sub(at) < 86_400)
-        .collect();
-    recent.sort_unstable();
+    since: impl Fn(i64) -> Result<u64, E>,
+    newest: impl Fn(u64) -> Result<i64, E>,
+) -> Result<(Option<Amount>, Option<i64>), E> {
     let mut retry = None;
     let mut cents = 0;
     for (seconds, limit, multiplier) in [
@@ -23,17 +19,15 @@ pub(super) fn quote(
         (86_400, starts.per_day.get(), 6),
     ] {
         if limit == 0 {
-            return (None, None);
+            return Ok((None, None));
         }
-        let expired = recent.partition_point(|&at| now.saturating_sub(at) >= seconds);
-        let count = (recent.len() - expired) as u64 + 1;
+        let count = since(now - seconds)? + 1;
         // The plan uses SafeUint limits. Even six times the largest fits in u64.
         let cap = if paid { limit * multiplier } else { limit };
         if count > cap {
             // After a downgrade several starts may need to expire. Wait for
             // the cap-th newest one even if the oldest expires sooner.
-            let at = recent[recent.len() - cap as usize];
-            retry = retry.max(Some(at.saturating_add(seconds)));
+            retry = retry.max(Some(newest(cap)?.saturating_add(seconds)));
         } else if count > limit {
             cents = cents.max(if 2 * count <= 3 * limit {
                 12
@@ -45,10 +39,10 @@ pub(super) fn quote(
         }
     }
     if retry.is_some() {
-        return (None, retry);
+        return Ok((None, retry));
     }
     let fee = Amount::from_pico(cents * 10_000_000_000).expect("at most 20 cents");
-    (Some(fee), None)
+    Ok((Some(fee), None))
 }
 
 #[cfg(test)]
@@ -56,6 +50,19 @@ mod tests {
     use super::*;
     use gannet_core::plan::TierId;
     use serde::Deserialize;
+
+    fn quote(
+        starts: Starts,
+        history: &[i64],
+        now: i64,
+        paid: bool,
+    ) -> (Option<Amount>, Option<i64>) {
+        let mut newest = history.to_vec();
+        newest.sort_unstable_by_key(|at| std::cmp::Reverse(*at));
+        let since = |time| Ok(newest.iter().filter(|&&at| at > time).count() as u64);
+        let nth = |n: u64| Ok::<_, std::convert::Infallible>(newest[n as usize - 1]);
+        super::quote(starts, now, paid, since, nth).unwrap()
+    }
 
     // ComputeProof inputs.jsonl and expected.jsonl, *-w* and *-expiry*.
     // Counts hold [incoming ordinal, off, on]. Expiry holds [limit, before,

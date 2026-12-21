@@ -25,12 +25,16 @@ GET /v1/computers?max_bytes=4194304
 GET /v1/computers?max_bytes=4194304&after=example
 ```
 
-- `account`, `user`, `as_of`, `active` and `blocked` mean the same as in the whole view.
+- `account`, `user`, `as_of` and `blocked` mean the same as in the whole view. `active` counts the running and pending jobs up to 101, so it is never less than the jobs in `runs` and more if there is a next page.
 - `runs` holds up to 100 running or pending jobs in ID order. Each row is the same as in the whole view. The largest page takes 146 kB, whatever `max_bytes` says.
 - `next` is the ID to send as `after` for the next page, or `null`. A request with `after` always gets jobs. The ID only selects rows. Core checks the key and the member again for every page and reads the account as it is then.
-- After a `stop`, `runs` holds only the job that the Stop named, with its receipts. A replay returns the same row. After any other command it holds the first page.
+- A `stop` with `max_bytes` always gets this contract. `runs` holds only the job that the Stop named, with its receipts, and `next` is `null`. A replay returns the same row. After any other command `runs` holds the first page.
 
 The jobs leave out the balance, quotes, snapshots, storage and every job that has ended. They can't show the result of a command other than a Stop. Without `max_bytes` the reply is unchanged. An unreadable `max_bytes` or `after` returns `400 invalid_request` before the command runs. An older Worker ignores both and sends the whole view, so a caller must still limit what it reads.
+
+A page, a Stop, the replay of any command and an alarm read only the jobs that they need. Six indexes on the metadata table find those. Core creates them on the first request that uses computers, and SQLite keeps them right under an older Worker too. Each of these jobs is checked against its own supplier record. A new command other than a Stop, a request without `max_bytes`, a control call and the downgrade check still read and check the whole inventory. So one damaged record can't take away the Stop of another job, but it still blocks every start. A request or an alarm brings at most 100 overdue jobs up to date. If more are overdue, the alarm repeats at once, and until then a request with `max_bytes` gets jobs instead of the whole view.
+
+What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts ended jobs and paid days until it is sure that they don't fit in `max_bytes`. A balance adds up the credits since the last receipt.
 
 ## Recovery
 
