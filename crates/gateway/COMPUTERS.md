@@ -34,7 +34,7 @@ The jobs leave out the balance, quotes, snapshots, storage and every job that ha
 
 A page, a Stop, the replay of any command and an alarm read only the jobs that they need. Six indexes on the metadata table find those. Core creates them on the first request that uses computers, and SQLite keeps them right under an older Worker too. Each of these jobs is checked against its own supplier record. A new command other than a Stop, a request without `max_bytes`, a control call and the downgrade check still read and check the whole inventory. So one damaged record can't take away the Stop of another job, but it still blocks every start. A request or an alarm brings at most 100 overdue jobs up to date. If more are overdue, the alarm repeats at once, and until then a request with `max_bytes` gets jobs instead of the whole view.
 
-What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts ended jobs and paid days until it is sure that they don't fit in `max_bytes`. A balance adds up the credits since the last receipt.
+What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts ended jobs and paid days until it is sure that they don't fit in `max_bytes`. A balance adds up the credits since the last receipt, and saves the sum after 100 of them.
 
 ## Recovery
 
@@ -48,7 +48,7 @@ Keep the account writer and alarms running during a Web rollback. Before a Worke
 
 - `scripts/check.sh` includes the shared arithmetic, rounding, overflow, replay and linked correction tests.
 - `crates/gateway/scripts/check.sh` runs the Rust start vectors and Worker scenarios. The reduced vectors come from the verified ComputeProof window and expiry cases. The tests compare the signed inventory, API and ledger, and reject four damaged histories. Web pins the same [lost-stop history](test/lost-stop.json). Only wall timestamps are normalized.
-- Build the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` in a separate checkout with `worker-build --release` in its gateway directory. Run `node crates/gateway/test/computer-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` against the built revisions. The drill kills each runtime before switching and tests two damaged copies of a pending stop. One loses a confirmed start, the other points to another tenant. Both must fail the offline scan, reject replacement and preserve the original balance. The healthy copy checks the previous reader and a later wallet grant. The drill removes its temporary state on exit.
+- Build the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` in a separate checkout with `worker-build --release` in its gateway directory. Run `node crates/gateway/test/computer-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` against the built revisions. The drill kills each runtime before switching and tests two damaged copies of a pending stop. One loses a confirmed start, the other points to another tenant. Both must fail the offline scan, reject replacement and preserve the original balance. The healthy copy checks the previous reader, a later wallet grant, and that the dashboard lists a request that the previous Worker wrote. The drill removes its temporary state on exit.
 
 ## Release holds
 

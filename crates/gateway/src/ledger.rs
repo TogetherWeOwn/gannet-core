@@ -31,6 +31,8 @@ pub enum ComputerFee {
 }
 
 pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
+/// The most credits that every balance adds up again.
+const UNSAVED: i64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
@@ -199,6 +201,10 @@ struct SumRow {
     wallet: i64,
     #[serde(deserialize_with = "exact::de")]
     held: i64,
+    #[serde(deserialize_with = "exact::de")]
+    entries: i64,
+    #[serde(deserialize_with = "exact::de")]
+    seq: i64,
 }
 
 #[derive(Deserialize)]
@@ -481,8 +487,9 @@ impl Ledger {
         self.record(&entry, head(hold, event), status)
     }
 
-    /// Every receipt holds the balance after its own entry. So only the entries since the
-    /// last receipt are left to add, however long the ledger is.
+    /// Starts at the newest balance on record, so only the entries after it are left to add,
+    /// however long the ledger is. Every receipt holds the balance after its own entry. Credits
+    /// have no receipt, so a balance after many of them is saved here.
     pub fn balance(&self) -> Result<Balance, LedgerError> {
         #[derive(Default, Deserialize)]
         struct Known {
@@ -491,7 +498,12 @@ impl Ledger {
         let last: Vec<HoldRow> = self
             .sql
             .exec(
-                "SELECT CAST(seq AS TEXT) AS seq, receipt FROM entry WHERE receipt IS NOT NULL ORDER BY entry.seq DESC LIMIT 1",
+                "WITH saved AS (SELECT json_extract(v, '$.sequence') AS seq, v FROM gateway_meta WHERE k = 'ledger/balance')
+                 SELECT CAST(seq AS TEXT) AS seq, receipt FROM (
+                   SELECT * FROM (SELECT seq, receipt FROM entry WHERE receipt IS NOT NULL
+                     AND seq > COALESCE((SELECT seq FROM saved), 0) ORDER BY seq DESC LIMIT 1)
+                   UNION ALL SELECT seq, v FROM saved
+                 ) known ORDER BY known.seq DESC LIMIT 1",
                 None,
             )?
             .to_array()?;
@@ -507,7 +519,9 @@ impl Ledger {
             .exec(
                 "SELECT CAST(COALESCE(SUM(monthly_available), 0) AS TEXT) AS monthly,
                         CAST(COALESCE(SUM(wallet_available), 0) AS TEXT) AS wallet,
-                        CAST(COALESCE(SUM(monthly_held + wallet_held), 0) AS TEXT) AS held
+                        CAST(COALESCE(SUM(monthly_held + wallet_held), 0) AS TEXT) AS held,
+                        CAST(COUNT(*) AS TEXT) AS entries,
+                        CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq
                  FROM entry WHERE seq > CAST(?1 AS INTEGER)",
                 vec![int(seq)],
             )?
@@ -520,12 +534,21 @@ impl Ledger {
         };
         let monthly = add(balance.monthly, later.monthly)?;
         let wallet = add(balance.wallet, later.wallet)?;
-        Ok(Balance {
+        let balance = Balance {
             monthly,
             wallet,
             held: add(balance.held, later.held)?,
             spendable: monthly.checked_add(wallet)?,
-        })
+        };
+        if later.entries > UNSAVED {
+            let saved = json!({ "sequence": later.seq, "balance": balance });
+            self.sql.exec(
+                "INSERT INTO gateway_meta (k, v) VALUES ('ledger/balance', ?1)
+                 ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+                vec![saved.to_string().into()],
+            )?;
+        }
+        Ok(balance)
     }
 
     pub fn receipts(&self, request: &RequestKey) -> Result<Vec<Receipt>, LedgerError> {
