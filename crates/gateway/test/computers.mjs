@@ -760,7 +760,8 @@ async function overdueLimit(t) {
   const DAY = 86400, whole = '?max_bytes=4194304';
   const names = (prefix, n) => Array.from({ length: n }, (_, i) => prefix + String(i).padStart(3, '0'));
   const ids = view => view.runs.map(r => r.id);
-  // Starts these jobs, given as their seconds and IDs.
+  // Starts these jobs, given as their seconds and IDs, 10 at a time. All accounts open together, so a slow machine
+  // has at most 100 starts to answer at once.
   const open = async (name, jobs, at = 0) => {
     const account = t.acct(name);
     await provision(t.base(), account, { kind: 'team', owner: 'ana' });
@@ -779,7 +780,7 @@ async function overdueLimit(t) {
     };
     if (at !== null) await control({ at });
     for (const [seconds, list] of jobs) {
-      for (let i = 0; i < list.length; i += 25) await Promise.all(list.slice(i, i + 25).map(id => ask('?max_bytes=1', id, create(seconds))));
+      for (let i = 0; i < list.length; i += 10) await Promise.all(list.slice(i, i + 10).map(id => ask('?max_bytes=1', id, create(seconds))));
     }
     return { account, control, ask, ben };
   };
@@ -790,12 +791,30 @@ async function overdueLimit(t) {
     assert.ok(more.length === 0 && saved <= most && cost.alarms.every(([, n]) => n <= 100), 'one request saved jobs ' + JSON.stringify(cost));
     return [{ ...cost, saved }, view];
   };
-  // Waits until the alarm that the account set has run.
-  const idle = async account => {
-    for (let polls = 0; (await get(`${t.base()}/meter/idle?account=${account}`)).text !== 'true'; polls++) {
-      assert.ok(polls < 1200, account + ' keeps an alarm');
-      await sleep(50);
+  // Each command sets an alarm one second later on the real clock. Under the controlled clock that alarm brings up to
+  // 100 overdue jobs up to date and sets no other. Waits until it has run, so that it runs between the same two
+  // commands however slow the machine is.
+  const idle = async (...accounts) => {
+    for (const account of accounts) {
+      for (let polls = 0; (await get(`${t.base()}/meter/idle?account=${account}`)).text !== 'true'; polls++) {
+        assert.ok(polls < 1200, account + ' keeps an alarm');
+        await sleep(50);
+      }
     }
+  };
+  // What a request or an alarm has yet to bring up to date at the account's own time, as Core finds them: each job
+  // that ended, each Stop and report that waits, and each kept machine that has to go.
+  const behind = account => t.rt.persisted(`SELECT r.k FROM gateway_meta r JOIN gateway_meta c ON c.k = 'vm1/control'
+    WHERE r.k > 'vm1/run/' AND r.k < 'vm1/run0' AND (SELECT account FROM access_account) = ? AND CASE json_extract(r.v, '$.state')
+      WHEN 'running' THEN COALESCE(json_extract(r.v, '$.report_at'), json_extract(r.v, '$.expires'))
+      WHEN 'pending' THEN COALESCE(json_extract(r.v, '$.report_at'), 0) WHEN 'kept' THEN json_extract(r.v, '$.stop') + 86400
+    END <= json_extract(c.v, '$.at')`, account).length;
+  // One command and the alarm that it set: how many jobs were behind before, the jobs that the request saved and kept,
+  // those that it saved and undid, and those that its alarm saved.
+  const command = async (account, work, most) => {
+    const before = behind(account);
+    const [cost, view] = await measured(async () => { const view = await work(); await idle(account); return view; }, most);
+    return [[before, cost.jobs, cost.undone, cost.alarms.filter(([a]) => a === account).map(([, n]) => n)], view];
   };
   const finish = async (ask) => {
     for (let reads = 1; ; reads++) {
@@ -805,23 +824,35 @@ async function overdueLimit(t) {
     }
   };
 
-  const few = names('a', 105), five = names('b', 5), some = names('a', 205), many = names('a', 305), most = names('a', 405), long = 100_000;
+  // Each account has enough overdue jobs for what its requests and their alarms bring up to date before its checks.
+  const few = names('a', 105), five = names('b', 5), some = names('a', 205), many = names('a', 305), ahead = names('a', 405);
+  const most = names('a', 705), long = 100_000;
   const mixed = names('j', 408), live = mixed.filter((_, i) => i % 4 === 3), over = mixed.filter(id => !live.includes(id));
-  const [small, large, pages, stops, tied, conflict, lost, union, alarms] = await Promise.all([
+  const [small, large, pages, stops, writes, tied, conflict, lost, union, alarms] = await Promise.all([
     open('vm_overdue_105', [[100, few], [long, ['live']]]),
     open('vm_overdue_305', [[100, many], [long, ['live']]]),
     open('vm_overdue_pages', [[100, over], [long, live]]),
     open('vm_overdue_stop', [[100, most], [5003, ['next']], [long, ['stay', 'stop_1', 'stop_2']]]),
+    open('vm_overdue_writes', [[100, ahead], [long, ['stay']]]),
     open('vm_overdue_tied', [[100, few.slice(5)], [5000, ['tie']], [long, ['stop_1']]]),
-    open('vm_overdue_conflict', [[100, few], [long, ['stop_1']]]),
+    open('vm_overdue_conflict', [[100, some], [long, ['stop_1']]]),
     open('vm_overdue_lost', [[100, some], [long, ['stop_1']]]),
     open('vm_overdue_union', [[100, some], [DAY + 50, five]]),
     open('vm_overdue_alarms', [[3600, some]], null),
   ]);
+  const timed = [small, large, pages, stops, writes, tied, conflict, lost, union];
+  // No alarm is left to run when the Worker starts again with the accounts' clocks moved.
+  const moved = async (...moves) => {
+    await idle(...timed.map(({ account }) => account));
+    await later(t, ...moves);
+  };
   for (const { control } of [lost, union]) await control({ at: 100 });
   await pages.ben('ben_ended');
-  await later(t, [small.account, 5000], [large.account, 5000], [pages.account, 5000], [stops.account, 5000], [tied.account, 5000],
-    [conflict.account, 5000], [lost.account, DAY + 100, { lost_stop: { delay: 5, report_after: 20 } }], [union.account, DAY + 100]);
+  await moved([small.account, 5000], [large.account, 5000], [pages.account, 5000], [stops.account, 5000], [writes.account, 5000],
+    [tied.account, 5000], [conflict.account, 5000], [lost.account, DAY + 100, { lost_stop: { delay: 5, report_after: 20 } }],
+    [union.account, DAY + 100]);
+  // What each account has to bring up to date before any request. A kept machine has to go a day after its job ended.
+  assert.deepEqual(timed.map(({ account }) => behind(account)), [105, 305, over.length + 1, 705, 405, 101, 205, 205, 210]);
 
   // A growing backlog in front of one running job.
   const costs = {};
@@ -856,58 +887,90 @@ async function overdueLimit(t) {
   }
 
   // A Stop behind the backlog works at once. Its receipts follow those of the jobs that ended before it, and until
-  // then no page offers the stopped job again.
+  // then no page offers the stopped job again. Each line below is one command and the alarm that it set.
   const stop = ({ ask }, id) => () => ask(whole, 'end_' + id, use('stop', id));
   const rows = view => view.runs.map(r => [r.id, ...facts(r)]);
   const waits = [['stop_1', 'running', 0, 5000, ['held'], undefined]];
-  const [, stopped] = await measured(stop(stops, 'stop_1'), 101);
-  assert.deepEqual([stopped.contract, stopped.next, rows(stopped)], ['gannet.computers.jobs.v1', null, waits]);
-  assert.deepEqual(ids((await measured(() => stops.ask('?max_bytes=1')))[1]), ['next', 'stay', 'stop_2']);
-  assert.deepEqual(rows((await measured(stop(stops, 'stop_1')))[1]), waits);
+  {
+    const { account, ask } = stops;
+    const [first, stopped] = await command(account, stop(stops, 'stop_1'), 101);
+    assert.deepEqual([first, stopped.contract, stopped.next, rows(stopped)], [[705, [101], [], [100]], 'gannet.computers.jobs.v1', null, waits]);
+    const [read, page] = await command(account, () => ask('?max_bytes=1'));
+    assert.deepEqual([read, ids(page)], [[506, [100], [], []], ['next', 'stay', 'stop_2']]);
+    const [replay, same] = await command(account, stop(stops, 'stop_1'));
+    assert.deepEqual([replay, rows(same)], [[406, [100], [], [100]], waits]);
+    // The machine can't be stopped twice, and a job whose time is over needs no Stop. A refused command undoes what it
+    // brought up to date. The last 5 overdue jobs started last, so a704 is not among the 100 that this one takes.
+    for (const [id, before] of [['stop_1', 206], [most.at(-1), 106]]) {
+      const [again, refused] = await command(account, () => ask('?max_bytes=1', 'again', use('stop', id), 409));
+      assert.deepEqual([again, refused.error], [[before, [], [100], [100]], 'not_running']);
+    }
+  }
+  // Nothing that spends or deletes goes ahead of the overdue jobs while more are overdue than one request brings up to
+  // date. Once 100 or fewer are left, a write first brings them up to date and then goes ahead.
+  {
+    const { account, ask } = writes;
+    for (const [i, action] of [create(), use('fork', 'stay', { seconds: 60, max_fee: ZERO }), use('snapshot', 'stay', { name: 'disk', max_fee: day }), use('remove', ahead[0])].entries()) {
+      const [write, refused] = await command(account, () => ask('?max_bytes=1', 'new', action, 409));
+      assert.deepEqual([write, refused.error], [[405 - 100 * i, [], [100], [100]], 'reconciliation_required']);
+    }
+    const [write, view] = await command(account, () => ask(whole, 'new', create()));
+    assert.deepEqual([write, run(view, 'new').state], [[5, [6], [], []], 'running']);
+    for (const id of ahead) assert.deepEqual(facts(run(view, id)), ['kept', 0, 100, ['held', 'settled'], 100], id);
+    assert.deepEqual(settled(t, account), ahead);
+    t.check('writes wait until one request can bring the overdue jobs up to date', true);
+  }
   // A job that ended in the same second still comes first, even if it is the only one that waits.
-  assert.deepEqual(rows((await measured(stop(tied, 'stop_1'), 101))[1]), waits);
-  const view = await tied.ask(whole);
-  assert.deepEqual([facts(run(view, 'tie')), facts(run(view, 'stop_1'))], [5000, 5000].map(end => ['kept', 0, end, ['held', 'settled'], end]));
-  assert.ok(last(view, 'tie').sequence < last(view, 'stop_1').sequence);
+  {
+    const [first, stopped] = await command(tied.account, stop(tied, 'stop_1'), 101);
+    assert.deepEqual([first, rows(stopped)], [[101, [101], [], [2]], waits]);
+    const view = await tied.ask(whole);
+    assert.deepEqual([facts(run(view, 'tie')), facts(run(view, 'stop_1'))], [5000, 5000].map(end => ['kept', 0, end, ['held', 'settled'], end]));
+    assert.ok(last(view, 'tie').sequence < last(view, 'stop_1').sequence);
+  }
   // Then the inventory falls into conflict. The end of a job that has not settled isn't confirmed any more.
-  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1'), 101))[1]), waits);
-  await conflict.control({ conflicting: true });
-  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1')))[1]), [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]);
-  await conflict.control({ conflicting: false });
-  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1')))[1]), [['stop_1', 'kept', 0, 5000, ['held', 'pending', 'settled'], 5000]]);
+  {
+    const [first, stopped] = await command(conflict.account, stop(conflict, 'stop_1'), 101);
+    assert.deepEqual([first, rows(stopped)], [[205, [101], [], [100]], waits]);
+    await conflict.control({ conflicting: true });
+    const [doubt, unsure] = await command(conflict.account, stop(conflict, 'stop_1'));
+    assert.deepEqual([doubt, rows(unsure)], [[6, [], [], []], [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]]);
+    await conflict.control({ conflicting: false });
+    const [sure, kept] = await command(conflict.account, stop(conflict, 'stop_1'));
+    assert.deepEqual([sure, rows(kept)], [[0, [], [], []], [['stop_1', 'kept', 0, 5000, ['held', 'pending', 'settled'], 5000]]]);
+  }
   // Kept machines that have to go settled long ago, so a Stop doesn't wait for them. Here its answer gets lost.
-  const [, pending] = await measured(stop(lost, 'stop_1'), 101);
-  assert.deepEqual([pending.blocked, rows(pending)], [true, [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]]);
-  // The machine can't be stopped twice, and a job whose time is over needs no Stop.
-  for (const id of ['stop_1', most[404]]) assert.equal((await stops.ask('?max_bytes=1', 'again', use('stop', id), 409)).error, 'not_running');
-  // Nothing that spends or deletes goes ahead of the overdue jobs. On a slow runner (gannet-core#32, Actions run
-  // 50768173293) the alarm that these commands set ran before the snapshot.
-  for (const action of [create(), use('fork', 'stay', { seconds: 60, max_fee: ZERO }), use('snapshot', 'stay', { name: 'disk', max_fee: day }), use('remove', most[0])]) {
-    if (action.op === 'snapshot') await idle(stops.account);
-    assert.equal((await stops.ask('?max_bytes=1', 'new', action, 409)).error, 'reconciliation_required');
+  {
+    const [first, pending] = await command(lost.account, stop(lost, 'stop_1'), 101);
+    assert.deepEqual([first, pending.blocked, rows(pending)], [[205, [101], [], [100]], true, [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]]);
   }
 
-  // One alarm follows these commands and settles 100 more. The first Stop is still among the rest.
-  await later(t, [stops.account, 5004], [lost.account, DAY + 120]);
+  // The first Stop still waits when the clock moves on.
+  await moved([stops.account, 5004], [lost.account, DAY + 120]);
   {
     const { account, ask } = stops, machines = "SELECT v FROM gateway_meta WHERE k = 'vm1/attempt/stop_1' AND (SELECT account FROM access_account) = ?";
     assert.ok(!settled(t, account).includes('stop_1'));
     assert.equal(JSON.parse(t.rt.persisted(machines, account)[0].v).stop, 5000);
-    // Little enough is overdue now, so a Stop settles in its own request.
-    assert.deepEqual(rows((await measured(stop(stops, 'stop_2')))[1]), [['stop_2', 'kept', 0, 5004, ['held', 'settled'], 5004]]);
-    assert.deepEqual(rows((await measured(stop(stops, 'stop_1')))[1]), [['stop_1', 'kept', 0, 5000, ['held', 'settled'], 5000]]);
+    // Little enough is overdue now, so a Stop settles in its own request, after the 5 jobs, the first Stop and next.
+    const [second, stopped] = await command(account, stop(stops, 'stop_2'));
+    assert.deepEqual([second, rows(stopped)], [[7, [8], [], []], [['stop_2', 'kept', 0, 5004, ['held', 'settled'], 5004]]]);
+    const [replay, first] = await command(account, stop(stops, 'stop_1'));
+    assert.deepEqual([replay, rows(first)], [[0, [], [], []], [['stop_1', 'kept', 0, 5000, ['held', 'settled'], 5000]]]);
     const view = await ask(whole);
-    // Every job settled once, in the order in which they ended.
+    // Every job settled once, in the order in which they ended, and each for the time that it ran.
     const order = view.runs.filter(r => r.stop !== null).sort((a, b) => last(view, a.id).sequence - last(view, b.id).sequence);
-    assert.deepEqual(order.slice(-3).map(r => r.id), ['stop_1', 'next', 'stop_2']);
+    assert.deepEqual([order.slice(0, -3).map(r => r.id).sort(), order.slice(-3).map(r => r.id)], [most, ['stop_1', 'next', 'stop_2']]);
+    for (const id of most) assert.deepEqual(facts(run(view, id)), ['kept', 0, 100, ['held', 'settled'], 100], id);
+    assert.deepEqual(facts(run(view, 'next')), ['kept', 0, 5003, ['held', 'settled'], 5003]);
     assert.deepEqual(settled(t, account), [...most, 'next', 'stop_1', 'stop_2']);
-    assert.equal(run(await ask(whole, 'new', create()), 'new').state, 'running');
+    const [write, started] = await command(account, () => ask(whole, 'new', create()));
+    assert.deepEqual([write, run(started, 'new').state], [[0, [1], [], []], 'running']);
     t.check('a Stop behind overdue jobs works at once and settles after them', true);
   }
   {
     const { account, ask } = lost;
-    const [, answered] = await measured(stop(lost, 'stop_1'));
-    assert.deepEqual([answered.blocked, rows(answered)], [false, [['stop_1', 'kept', 0, DAY + 105, ['held', 'pending', 'settled'], DAY + 105]]]);
+    const [replay, answered] = await command(account, stop(lost, 'stop_1'));
+    assert.deepEqual([replay, answered.blocked, rows(answered)], [[6, [6], [], []], false, [['stop_1', 'kept', 0, DAY + 105, ['held', 'pending', 'settled'], DAY + 105]]]);
     const [, view] = await finish(ask);
     assert.ok(some.every(id => run(view, id).state === 'removed'));
     assert.deepEqual(settled(t, account), [...some, 'stop_1']);
