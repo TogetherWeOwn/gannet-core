@@ -34,7 +34,7 @@ The jobs leave out the balance, quotes, snapshots, storage and every job that ha
 
 A page, a Stop, the replay of any command and an alarm read only the jobs that they need. Six indexes on the metadata table find those. Core creates them on the first request that uses computers, and SQLite keeps them right under an older Worker too. Each of these jobs is checked against its own supplier record. A new command other than a Stop, a request without `max_bytes`, a control call and the downgrade check still read and check the whole inventory. So one damaged record can't take away the Stop of another job, but it still blocks every start. A request or an alarm brings at most 100 overdue jobs up to date. If more are overdue, the alarm repeats at once, and until then a request with `max_bytes` gets jobs instead of the whole view.
 
-What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts ended jobs and paid days until it is sure that they don't fit in `max_bytes`. A balance adds up the credits since the last receipt, and saves the sum after 100 of them.
+What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts jobs and paid days until it is sure that they don't fit in `max_bytes`, so it counts at most 8,389 of each with 4 MiB. A balance adds up the credits since the last receipt, and saves the sum after 100 of them.
 
 ## Recovery
 

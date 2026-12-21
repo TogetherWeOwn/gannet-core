@@ -74,11 +74,11 @@ pub(super) fn records(member: Option<&Member>, kind: &str, after: String) -> Que
     }
 }
 
-/// How many of these records are closed, counted up to `most`. A running or pending job is not.
-pub(super) fn closed(member: &Member, kind: &str, most: usize) -> Query {
+/// The least that these records take in a reply, in units of `LEAST` bytes. Reads up to `most`.
+pub(super) fn least(member: &Member, kind: &str, most: usize) -> Query {
     let (from, values) = owned(Some(member), kind, format!("vm1/{kind}/"));
     let query = format!(
-        "SELECT CAST(COUNT(*) AS TEXT) AS v FROM (SELECT 1 {from} AND ({LIVE}) IS NOT TRUE LIMIT {most})"
+        "SELECT CAST(SUM(IIF({LIVE},1,2)) AS TEXT) AS v FROM (SELECT v {from} LIMIT {most})"
     );
     (query, values)
 }

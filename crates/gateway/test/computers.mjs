@@ -614,6 +614,12 @@ async function boundedWork(t) {
   // pending job from an older Core doesn't keep the whole view away. Of the paid snapshots only disk39 has time left.
   const lag = Array.from({ length: 205 }, (_, i) => 'lag' + String(i).padStart(3, '0'));
   await Promise.all(lag.map(id => owner('?max_bytes=1', id, create()).then(r => assert.equal(r.status, 200, r.text))));
+  // Every job takes at least 500 bytes, open or not. Core stops counting when that is more than the limit.
+  const [short] = await used(() => owner('?max_bytes=1'));
+  const [long] = await used(() => owner('?max_bytes=120000'));
+  t.check('open jobs count against the limit too', long.read <= short.read + 240 + 8, { short, long });
+  const size = Buffer.byteLength((await owner('')).text);
+  assert.equal((await owner('?max_bytes=' + size)).json.contract, 'gannet.computers.v1', 'a view that just fits is not counted out');
   await ask('?max_bytes=1', 'silent', create());
   assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 900 } } })).status, 200);
   await ask('?max_bytes=1', 'lose-silent', use('stop', 'silent'));

@@ -24,8 +24,9 @@ const DAY: i64 = 86_400;
 /// Jobs in one bounded reply, and overdue jobs that one request or alarm brings up to date.
 /// With the longest IDs and lost stops a reply takes 146 kB.
 const PAGE: usize = 100;
-/// Less than any ended job or paid day takes in a reply. Each has at least two receipts.
-const CLOSED: usize = 1_000;
+/// Less than any open job takes in a reply. An ended job or a paid day takes twice as much,
+/// because it has at least two receipts.
+const LEAST: usize = 500;
 const UNKNOWN: Fail = Fail::Http(404, "unknown_resource");
 const INCONSISTENT: Fail = Fail::Http(503, "computer_evidence_missing");
 
@@ -993,10 +994,10 @@ impl<'a> Book<'a> {
     /// Everything this member can see, or nothing if that takes more than `max_bytes`.
     fn view(&self, member: &access::Member, max_bytes: usize) -> Result<Option<Value>, Fail> {
         // Count first, so a history that is far too long is not built only to be thrown away.
-        let most = max_bytes / CLOSED + 1;
-        let closed =
-            |kind| Ok::<_, Fail>(self.number(find::closed(member, kind, most))?.unwrap_or(0));
-        if closed("run")? + closed("day")? >= most as i64 {
+        let most = max_bytes / LEAST + 1;
+        let least =
+            |kind| Ok::<_, Fail>(self.number(find::least(member, kind, most))?.unwrap_or(0));
+        if least("run")? + least("day")? >= most as i64 {
             return Ok(None);
         }
         let mut left = max_bytes;
