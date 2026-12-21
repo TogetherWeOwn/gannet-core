@@ -196,11 +196,9 @@ struct SumRow {
     #[serde(deserialize_with = "exact::de")]
     monthly: i64,
     #[serde(deserialize_with = "exact::de")]
-    monthly_held: i64,
-    #[serde(deserialize_with = "exact::de")]
     wallet: i64,
     #[serde(deserialize_with = "exact::de")]
-    wallet_held: i64,
+    held: i64,
 }
 
 #[derive(Deserialize)]
@@ -483,24 +481,49 @@ impl Ledger {
         self.record(&entry, head(hold, event), status)
     }
 
+    /// Every receipt holds the balance after its own entry. So only the entries since the
+    /// last receipt are left to add, however long the ledger is.
     pub fn balance(&self) -> Result<Balance, LedgerError> {
-        let row: SumRow = self
+        #[derive(Default, Deserialize)]
+        struct Known {
+            balance: Balance,
+        }
+        let last: Vec<HoldRow> = self
+            .sql
+            .exec(
+                "SELECT CAST(seq AS TEXT) AS seq, receipt FROM entry WHERE receipt IS NOT NULL ORDER BY entry.seq DESC LIMIT 1",
+                None,
+            )?
+            .to_array()?;
+        let (seq, Known { balance }) = match last.first() {
+            Some(row) => (
+                row.seq,
+                serde_json::from_str(&row.receipt).map_err(|_| LedgerError::Invariant)?,
+            ),
+            None => (0, Known::default()),
+        };
+        let later: SumRow = self
             .sql
             .exec(
                 "SELECT CAST(COALESCE(SUM(monthly_available), 0) AS TEXT) AS monthly,
-                        CAST(COALESCE(SUM(monthly_held), 0) AS TEXT) AS monthly_held,
                         CAST(COALESCE(SUM(wallet_available), 0) AS TEXT) AS wallet,
-                        CAST(COALESCE(SUM(wallet_held), 0) AS TEXT) AS wallet_held
-                 FROM entry",
-                None,
+                        CAST(COALESCE(SUM(monthly_held + wallet_held), 0) AS TEXT) AS held
+                 FROM entry WHERE seq > CAST(?1 AS INTEGER)",
+                vec![int(seq)],
             )?
             .one()?;
-        let monthly = unsigned(row.monthly)?;
-        let wallet = unsigned(row.wallet)?;
+        let add = |known: Amount, later: i64| {
+            let sum = signed(known)
+                .checked_add(later)
+                .ok_or(LedgerError::Overflow)?;
+            unsigned(sum)
+        };
+        let monthly = add(balance.monthly, later.monthly)?;
+        let wallet = add(balance.wallet, later.wallet)?;
         Ok(Balance {
             monthly,
             wallet,
-            held: unsigned(row.monthly_held)?.checked_add(unsigned(row.wallet_held)?)?,
+            held: add(balance.held, later.held)?,
             spendable: monthly.checked_add(wallet)?,
         })
     }
