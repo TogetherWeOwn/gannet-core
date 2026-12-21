@@ -31,6 +31,11 @@ pub enum ComputerFee {
 }
 
 pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
+/// Picks the entries `e` of the request that `h` opened. It names each `Kind` that has a hold,
+/// so the partial unique indexes find them. Without the kinds SQLite scans the whole ledger.
+pub(crate) const OF_REQUEST: &str = "(e.seq = h.seq
+  OR (e.hold_seq = h.seq AND e.kind = 'pending')
+  OR (e.hold_seq = h.seq AND e.kind IN ('settle', 'release')))";
 /// The most credits that every balance adds up again.
 const UNSAVED: i64 = 100;
 
@@ -555,8 +560,6 @@ impl Ledger {
         self.receipts_with(request, parse)
     }
 
-    /// Names each `Kind` that has a hold, so the partial unique indexes find its entries.
-    /// Without the kinds SQLite scans the whole ledger for every request.
     pub(crate) fn receipts_with<T>(
         &self,
         request: &RequestKey,
@@ -565,12 +568,10 @@ impl Ledger {
         let rows: Vec<ReceiptRow> = self
             .sql
             .exec(
-                "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
-                 SELECT receipt FROM entry, h
-                 WHERE receipt IS NOT NULL AND (entry.seq = h.seq
-                   OR (entry.hold_seq = h.seq AND entry.kind = 'pending')
-                   OR (entry.hold_seq = h.seq AND entry.kind IN ('settle', 'release')))
-                 ORDER BY entry.seq",
+                &format!(
+                    "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
+                     SELECT e.receipt FROM entry e, h WHERE e.receipt IS NOT NULL AND {OF_REQUEST} ORDER BY e.seq"
+                ),
                 vec![request.as_str().into()],
             )?
             .to_array()?;
