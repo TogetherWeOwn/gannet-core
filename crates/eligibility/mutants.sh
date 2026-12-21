@@ -31,6 +31,27 @@ mutant "missing evidence counts as verified" src/evidence.rs \
 mutant "group loss ignored" src/supply.rs \
 	'if upstream != lost {' \
 	'if true {'
+mutant "limits added up over pools that cannot share them" src/failover.rs \
+	'if pools.len() < 2 {' \
+	'if true {'
+mutant "reserve left out of the split" src/failover.rs \
+	'let reserve_fits = total >= parts;' \
+	'let reserve_fits = true;'
+mutant "booked calls cut between pools" src/failover.rs \
+	'let booked_fits = whole_units(&booked)? >= booked[unit].into();' \
+	'let booked_fits = true;'
+mutant "shares rounded up" src/failover.rs \
+	'Ok(product.ok_or(Overflow)? / (denominator / common))' \
+	'Ok(product.ok_or(Overflow)?.div_ceil(denominator / common))'
+mutant "share overflow wraps instead of holding" src/failover.rs \
+	'u128::from(amount).checked_mul(numerator / common)' \
+	'Some(u128::from(amount).wrapping_mul(numerator / common))'
+mutant "burst headroom adds up limits pools cannot share" src/failover.rs \
+	'limits[r] = limits[r].min(' \
+	'let _ = limits[r].min('
+mutant "a stranded loss leaves burst headroom" src/supply.rs \
+	'let mut limits = Quantities::ZERO;' \
+	'let mut limits = remaining;'
 mutant "shared quota counted per route" src/supply.rs \
 	'eligible.push((upstream, &pool.capacity));' \
 	'for _ in 0..eligible_routes { eligible.push((upstream, &pool.capacity)); }'

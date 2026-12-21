@@ -23,15 +23,16 @@ fn exhaustive_index(reason: &Reason) -> usize {
         Reason::PoolUpstreamUnknown { .. } => 8,
         Reason::PoolCapacityUnknown { .. } => 9,
         Reason::CapacityShortfall { .. } => 10,
-        Reason::CatalogEmpty => 11,
-        Reason::CashShortfall { .. } => 12,
-        Reason::StressMarginInsufficient { .. } => 13,
-        Reason::ProjectionShortOfBook { .. } => 14,
-        Reason::NotAnIncrease { .. } => 15,
-        Reason::ArithmeticOverflow => 16,
-        Reason::EvidenceNotLiveGrade { .. } => 17,
-        Reason::LiveAuthorityAbsent => 18,
-        Reason::Record { problem, .. } => 19 + *problem as usize,
+        Reason::CapacityStranded { .. } => 11,
+        Reason::CatalogEmpty => 12,
+        Reason::CashShortfall { .. } => 13,
+        Reason::StressMarginInsufficient { .. } => 14,
+        Reason::ProjectionShortOfBook { .. } => 15,
+        Reason::NotAnIncrease { .. } => 16,
+        Reason::ArithmeticOverflow => 17,
+        Reason::EvidenceNotLiveGrade { .. } => 18,
+        Reason::LiveAuthorityAbsent => 19,
+        Reason::Record { problem, .. } => 20 + *problem as usize,
     }
 }
 
@@ -109,6 +110,16 @@ fn samples() -> Vec<(Reason, &'static str)> {
                 available: 138,
             },
             "CAPACITY_SHORTFALL service=model:syn-model-a lost=syn-up-a resource=ai_requests_per_minute required=144 available=138",
+        ),
+        (
+            Reason::CapacityStranded {
+                service: Service::Compute,
+                lost: UpstreamId::parse("syn-up-a").unwrap(),
+                resource: Resource::StartsPerDay,
+                required: 715,
+                usable: 38,
+            },
+            "CAPACITY_STRANDED service=compute lost=syn-up-a resource=starts_per_day required=715 usable=38",
         ),
         (Reason::CatalogEmpty, "CATALOG_EMPTY"),
         (

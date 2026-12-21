@@ -34,6 +34,7 @@ mod tests;
 pub mod book;
 pub mod cash;
 pub mod evidence;
+mod failover;
 pub mod launch;
 pub mod money;
 pub mod projection;

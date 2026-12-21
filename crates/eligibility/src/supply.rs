@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::MAX_COST_SHARE_BP;
 use crate::evidence::{self, Basis, Evidence};
+use crate::failover::{self, Failover};
 use crate::money::Overflow;
 use crate::quantity::{Quantities, Resource};
 use crate::reason::Reason;
@@ -25,6 +26,14 @@ impl Service {
         match self {
             Service::Model(_) => &Resource::AI,
             Service::Compute => &Resource::COMPUTE,
+        }
+    }
+
+    /// What one pool takes whole: a call or a machine start.
+    pub(crate) fn unit(&self) -> Resource {
+        match self {
+            Service::Model(_) => Resource::AiRequestsPerMinute,
+            Service::Compute => Resource::StartsPerDay,
         }
     }
 }
@@ -195,10 +204,11 @@ pub struct Supply {
     pools: BTreeMap<PoolId, Pool>,
 }
 
-/// How one service fares against a demand when its largest failure group is lost.
+/// How one service fares against a demand when any one failure group is lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assessment {
-    /// Capacity shortfalls, followed by every exclusion cause when there is a shortfall.
+    /// Capacity that a loss leaves short or stranded, followed by every exclusion cause when there
+    /// is any.
     pub reasons: Vec<Reason>,
     /// The basis of every check on every route counted in an eligible pool.
     pub consulted: Vec<Basis>,
@@ -206,7 +216,8 @@ pub struct Assessment {
     pub claims: Vec<Claim>,
     /// The pools counted. A trusted refutation of any route in one holds the sale.
     pub pools: Vec<PoolId>,
-    /// Capacity left after the worst group loss and the reserved base.
+    /// What the pools left after any one loss can serve together above the reserved base. Zero
+    /// when a loss leaves less than that base.
     pub burst_headroom: Quantities,
 }
 
@@ -329,26 +340,44 @@ impl Supply {
         }
         let mut worst: Option<Quantities> = None;
         for &lost in &groups {
+            let mut left = Vec::new();
             let mut remaining = Quantities::ZERO;
             for &(upstream, capacity) in &eligible {
                 if upstream != lost {
+                    left.push(capacity);
                     remaining = remaining.checked_add(capacity)?;
                 }
             }
-            for &resource in resources {
-                if remaining[resource] < required[resource] {
-                    reasons.push(Reason::CapacityShortfall {
-                        service: service.clone(),
-                        lost: Some(lost.clone()),
-                        resource,
-                        required: required[resource],
-                        available: remaining[resource],
-                    });
+            let short: Vec<Reason> = resources
+                .iter()
+                .filter(|&&resource| remaining[resource] < required[resource])
+                .map(|&resource| Reason::CapacityShortfall {
+                    service: service.clone(),
+                    lost: Some(lost.clone()),
+                    resource,
+                    required: required[resource],
+                    available: remaining[resource],
+                })
+                .collect();
+            let mut limits = Quantities::ZERO;
+            if short.is_empty() {
+                match failover::assess(service, &left, remaining, demand, &required)? {
+                    Failover::Serves(together) => limits = together,
+                    Failover::Stranded { required, usable } => {
+                        reasons.push(Reason::CapacityStranded {
+                            service: service.clone(),
+                            lost: lost.clone(),
+                            resource: service.unit(),
+                            required,
+                            usable,
+                        })
+                    }
                 }
             }
-            let worst = worst.get_or_insert(remaining);
+            reasons.extend(short);
+            let worst = worst.get_or_insert(limits);
             for r in Resource::ALL {
-                worst[r] = worst[r].min(remaining[r]);
+                worst[r] = worst[r].min(limits[r]);
             }
         }
 

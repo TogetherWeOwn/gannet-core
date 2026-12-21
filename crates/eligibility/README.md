@@ -23,6 +23,27 @@ Every id parses only as lowercase ASCII words joined by single hyphens, with no 
 
 `SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection is the decision's approved plan, proven by its record like any other claim. It must cover every tier's seats in the book after the sale, and its stress margin speaks for the plan, not the book. Its seats are never booked, counted against supply or charged to cash. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. Each resource holds the smallest headroom of any service that uses it. A burst on any service spends the pot for all, so bursts never reach the base or the 20% reserve. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
 
+## Capacity after a loss
+
+For every service and every upstream, the crate removes the pools behind that upstream and asks whether the pools left can serve the book and the sale together. A call takes its request, its tokens and its stream from one pool. A machine takes its starts and its slot from one pool. So each pool serves one share of all the work, and its scarcest limit sets that share. A sale needs all of these after each loss:
+
+- Each limit, added up over the pools, covers the demand plus the 20% reserve.
+- The shares of that reserved demand add up to at least the whole. The comparison is exact, with no rounding.
+- The booked calls, or machine starts, each fit whole in one pool.
+
+For example, a book needs 344 requests and 34,375,000 tokens a minute with its reserve. One pool left has 900 requests and 2,000,000 tokens. The other has 12 requests and 90,000,000 tokens. Both totals are large enough, but the pools serve only 20 and 12 calls. The crate reports `CAPACITY_STRANDED` with `required=344 usable=32`.
+
+When one pool is left, its own limits decide. An even split over any number of pools counts in full. Burst headroom uses the same shares, so the pools left can serve the base, the reserve and the whole burst together.
+
+The rule rests on these assumptions and has these limits:
+
+- It proves that a split exists. The router must then send each pool its share of every kind of call. A router that fills the pools in another order can still run out.
+- It treats the book as one mix. Every plan allows 100,000 tokens for each request, but plans differ in streams, machines, starts and slots. A split that works only when chosen plans go to chosen pools is held.
+- Equal calls are counted whole. Rounding calls of different sizes to whole calls can use some of the reserve.
+- No input states the largest call. A call that needs more tokens than any pool left allows in a minute has no pool, whatever the totals are.
+- Minute, hour and day limits on starts are assumed to peak together, which can hold computer pools that would serve staggered starts.
+- A book of millions of customers split over several uneven pools can overflow the exact comparison. That holds the sale with `ARITHMETIC_OVERFLOW`.
+
 The crate has no dependencies, no I/O, no clocks and no randomness. The same inputs always give the same output.
 
 ## Run the checks
@@ -55,6 +76,7 @@ cargo test --offline --locked
 | `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
 | `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
+| `CAPACITY_STRANDED` | After the named upstream is lost, every limit is large enough in total, but the pools left serve only `usable` of `required` calls or machine starts together. |
 | `CATALOG_EMPTY` | No model is offered. |
 | `CASH_SHORTFALL` | Cash cannot cover bills, refunds and the cost of honoring open credit, credit this book already committed and the new credit. Supplier balances offset only that honor cost. |
 | `STRESS_MARGIN_INSUFFICIENT` | The projection's net after a 10% supply price shock is not strictly positive. |
@@ -72,7 +94,7 @@ cargo test --offline --locked
 | `RECORD_WRONG_DECISION` | Withheld. The matching record belongs to another decision. |
 | `RECORD_CONTRADICTED` | Held. A trusted, current record supports other values for the claim's subject, such as another upstream or route list, or places one of the claim's routes in another pool or service under either verdict. |
 
-Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL`.
+Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL` or a `CAPACITY_STRANDED`.
 
 ## Left to integration
 
