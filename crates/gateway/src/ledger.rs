@@ -509,6 +509,8 @@ impl Ledger {
         self.receipts_with(request, parse)
     }
 
+    /// Names each `Kind` that has a hold, so the partial unique indexes find its entries.
+    /// Without the kinds SQLite scans the whole ledger for every request.
     pub(crate) fn receipts_with<T>(
         &self,
         request: &RequestKey,
@@ -519,7 +521,9 @@ impl Ledger {
             .exec(
                 "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
                  SELECT receipt FROM entry, h
-                 WHERE receipt IS NOT NULL AND (entry.seq = h.seq OR entry.hold_seq = h.seq)
+                 WHERE receipt IS NOT NULL AND (entry.seq = h.seq
+                   OR (entry.hold_seq = h.seq AND entry.kind = 'pending')
+                   OR (entry.hold_seq = h.seq AND entry.kind IN ('settle', 'release')))
                  ORDER BY entry.seq",
                 vec![request.as_str().into()],
             )?
