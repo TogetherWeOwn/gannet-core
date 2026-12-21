@@ -25,14 +25,22 @@ GET /v1/computers?max_bytes=4194304
 GET /v1/computers?max_bytes=4194304&after=example
 ```
 
-- `account`, `user`, `as_of` and `blocked` mean the same as in the whole view. `active` counts the running and pending jobs up to 101, so it is never less than the jobs in `runs` and more if there is a next page.
+- `account`, `user`, `as_of` and `blocked` mean the same as in the whole view. `active` counts the running and pending jobs up to 101, so it is never less than the jobs in `runs` and more if there is a next page. It is also more while ended jobs wait for their settlement.
 - `runs` holds up to 100 running or pending jobs in ID order. Each row is the same as in the whole view. The largest page takes 146 kB, whatever `max_bytes` says.
-- `next` is the ID to send as `after` for the next page, or `null`. A request with `after` always gets jobs. The ID only selects rows. Core checks the key and the member again for every page and reads the account as it is then.
-- A `stop` with `max_bytes` always gets this contract. `runs` holds only the job that the Stop named, with its receipts, and `next` is `null`. A replay returns the same row. After any other command `runs` holds the first page.
+- `next` is the ID to send as `after` for the next page, or `null`. A request with `after` always gets jobs. The ID only selects rows. Core checks the key and the member again for every page and reads the account as it is then. A job whose time is over is never listed as running, even if Core has not settled it yet.
+- A `stop` with `max_bytes` always gets this contract. `runs` holds only the job that the Stop named, with its receipts, and `next` is `null`. A replay returns the same row. If this member can't see the job any more, `runs` is empty. After any other command `runs` holds the first page.
 
 The jobs leave out the balance, quotes, snapshots, storage and every job that has ended. They can't show the result of a command other than a Stop. Without `max_bytes` the reply is unchanged. An unreadable `max_bytes` or `after` returns `400 invalid_request` before the command runs. An older Worker ignores both and sends the whole view, so a caller must still limit what it reads.
 
-A page, a Stop, the replay of any command and an alarm read only the jobs that they need. Six indexes on the metadata table find those. Core creates them on the first request that uses computers, and SQLite keeps them right under an older Worker too. Each of these jobs is checked against its own supplier record. A new command other than a Stop, a request without `max_bytes`, a control call and the downgrade check still read and check the whole inventory. So one damaged record can't take away the Stop of another job, but it still blocks every start. A request or an alarm brings at most 100 overdue jobs up to date. If more are overdue, the alarm repeats at once, and until then a request with `max_bytes` gets jobs instead of the whole view.
+A page, a Stop, the replay of any command and an alarm read only the jobs that they need. Six indexes on the metadata table find those. Core creates them on the first request that uses computers, and SQLite keeps them right under an older Worker too. Each of these jobs is checked against its own supplier record. A new command other than a Stop, a request without `max_bytes`, a control call and the downgrade check still read and check the whole inventory. So one damaged record can't take away the Stop of another job, but it still blocks every start.
+
+A request with `max_bytes` or an alarm brings at most 100 overdue jobs and 100 expired snapshots of the account up to date, whatever else it does. If more are overdue, the alarm repeats at once until none is left. Until then a request with `max_bytes` behaves as follows.
+
+- A read returns jobs instead of the whole view. It passes each job that still waits in an index, without its record.
+- A Stop ends the machine at once, and the bill ends there. If older running jobs still wait, its receipt follows theirs, so the ledger keeps the order in which jobs ended. The row then has a `stop` time, but its state is still `running` and it has only the hold. Send the same Stop again for its settlement.
+- Any other new command returns `409 reconciliation_required` and changes nothing.
+
+A request without `max_bytes` still brings every overdue job up to date, because its view shows how each one ended. So does a control call.
 
 What still grows is counted in SQLite and not loaded. The whole view counts the open jobs and the starts of the last day, which the plan limits. It counts jobs and paid days until it is sure that they don't fit in `max_bytes`, so it counts at most 8,389 of each with 4 MiB. A balance adds up the credits since the last receipt, and saves the sum after 100 of them.
 

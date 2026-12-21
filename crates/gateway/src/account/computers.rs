@@ -151,7 +151,9 @@ struct Run {
     expires: i64,
     fee: Amount,
     fresh: bool,
-    /// When the supplier's report is due. Only a pending job has one, and `find` needs it.
+    /// When to look at this job before it expires, and `find` needs it. For a pending job that is
+    /// when the supplier's report is due. For a running one it is the time of a Stop that waits,
+    /// because more jobs ended before it than one request settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_at: Option<i64>,
 }
@@ -159,6 +161,14 @@ struct Run {
 impl Run {
     fn active(&self) -> bool {
         matches!(self.state, State::Running | State::Pending)
+    }
+
+    /// When a running or pending job is due. Of two at the same time, a Stop comes last.
+    fn due(&self) -> (i64, bool) {
+        (
+            self.report_at.unwrap_or(self.expires),
+            self.report_at.is_some(),
+        )
     }
 }
 
@@ -462,7 +472,8 @@ impl<'a> Book<'a> {
         Ok(self.due()?.map(|s| s * 1000))
     }
 
-    /// Brings overdue records up to date, `PAGE` jobs and `PAGE` snapshots at a time. Returns
+    /// Brings up to `PAGE` overdue jobs and `PAGE` snapshots of the whole account up to date. A
+    /// bounded request or an alarm does this once and touches no other overdue job. Returns
     /// whether none is left. If some are, the alarm is due at once and does the rest.
     fn lapse(&mut self) -> Result<bool, Fail> {
         self.hold(find::due(self.now, self.reports()))?;
@@ -476,7 +487,10 @@ impl<'a> Book<'a> {
 
     fn refresh(&mut self) -> Result<(), Fail> {
         let now = self.now;
-        for (id, run) in &mut self.runs {
+        // The ledger takes the receipts in the order in which the jobs ended.
+        let mut runs: Vec<_> = self.runs.iter_mut().collect();
+        runs.sort_by_key(|(_, run)| run.due());
+        for (id, run) in runs {
             let a = self.supply.get_mut(id).ok_or(INCONSISTENT)?;
             match run.state {
                 State::Removed | State::Refused => continue,
@@ -509,6 +523,8 @@ impl<'a> Book<'a> {
                         PendingReason::UsageUnknown,
                     )?;
                     run.state = State::Pending;
+                    // The time of a Stop that waited is not confirmed any more.
+                    run.stop = None;
                 } else if let Some(start) = a.start {
                     if run.start.is_some_and(|known| known != start)
                         || a.stop < start
@@ -841,13 +857,25 @@ impl<'a> Book<'a> {
                 self.runs.insert(id.clone(), run);
             }
             Action::Stop { source } => {
-                if source_run(source)?.state != State::Running {
+                let run = source_run(source)?;
+                if run.state != State::Running || run.due().0 <= now {
                     return Err(Fail::Http(409, "not_running"));
                 }
+                // This job runs, so there is one that ends next.
+                let first = self.number(find::ending())? > Some(now);
                 let attempt = self.supply.get_mut(source).ok_or(INCONSISTENT)?;
                 attempt.stop(now, &std::mem::take(&mut self.sim.fault));
                 save(self.sql, "attempt", source, attempt)?;
-                self.refresh()?;
+                if first {
+                    self.refresh()?;
+                } else {
+                    // The machine has stopped. Its receipt follows those of the jobs that ended
+                    // before it, because a reader of the ledger relies on that order.
+                    let run = self.runs.get_mut(source).ok_or(UNKNOWN)?;
+                    run.report_at = Some(now);
+                    run.stop = (attempt.report_at <= now).then_some(attempt.stop);
+                    save(self.sql, "run", source, run)?;
+                }
             }
             Action::Remove { source } => {
                 if source_run(source)?.state != State::Kept {
@@ -919,13 +947,10 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// Takes one job in hand and brings it up to date, unless it is there already.
+    /// Takes one job in hand, if the member can see it. The jobs that `lapse` had in hand can
+    /// belong to anyone.
     fn take(&mut self, member: &access::Member, id: &RequestKey) -> Result<(), Fail> {
-        if self.runs.contains_key(id) {
-            return Ok(());
-        }
-        self.hold(find::job(member, id))?;
-        self.refresh()
+        self.hold(find::job(member, id))
     }
 
     fn remove(&mut self, id: &RequestKey) -> Result<(), Fail> {
@@ -1038,29 +1063,19 @@ impl<'a> Book<'a> {
         Ok((view.to_string().len() <= max_bytes).then_some(view))
     }
 
-    /// One page of the jobs this member can stop or must wait for. Neither its size nor its
-    /// work depends on the history, the snapshots or the other jobs.
+    /// One page of the jobs this member can stop or must wait for. Neither its size nor what it
+    /// loads depends on the history, the snapshots or the other jobs. A job whose time is over
+    /// isn't listed as running, also while it still waits for `lapse`.
     fn page(&mut self, member: &access::Member, after: Option<RequestKey>) -> Result<Value, Fail> {
-        let mut after = after.map_or_else(String::new, String::from);
-        loop {
-            self.hold(find::live(member, &after))?;
-            let more = self.runs.len() > PAGE;
-            if more {
-                self.runs.pop_last();
-            }
-            self.refresh()?;
-            let open: Vec<_> = self.runs.values().filter(|r| r.active()).collect();
-            if !more || !open.is_empty() {
-                let next = open.last().filter(|_| more).map(|r| &r.id);
-                return self.jobs(member, &open, next);
-            }
-            // Every job of this page was overdue and has just ended.
-            after = self
-                .runs
-                .last_key_value()
-                .map(|(id, _)| id.to_string())
-                .ok_or(INCONSISTENT)?;
+        let after = after.map_or_else(String::new, String::from);
+        self.hold(find::live(member, &after, self.now))?;
+        let more = self.runs.len() > PAGE;
+        if more {
+            self.runs.pop_last();
         }
+        let open: Vec<_> = self.runs.values().collect();
+        let next = open.last().filter(|_| more).map(|r| &r.id);
+        self.jobs(member, &open, next)
     }
 
     fn jobs(
@@ -1141,15 +1156,21 @@ pub(super) fn handle(
                 }) => Some(source.clone()),
                 _ => None,
             };
-            // A bounded page, Stop or replay takes only the jobs that it needs in hand.
-            let few = bound.is_some()
-                && match &cmd {
-                    Some(cmd) => stop.is_some() || owns(sql, &cmd.request)?,
-                    None => true,
-                };
-            let current = if few {
-                book.lapse()?
+            let current = if bound.is_some() {
+                let current = book.lapse()?;
+                // A page, a Stop and a replay take only the jobs that they need in hand.
+                if let Some(cmd) = &cmd
+                    && stop.is_none()
+                    && !owns(sql, &cmd.request)?
+                {
+                    if !current {
+                        return Err(Fail::Http(409, "reconciliation_required"));
+                    }
+                    book.load()?;
+                }
+                current
             } else {
+                // The whole view shows how every job ended.
                 book.load()?;
                 book.refresh()?;
                 true

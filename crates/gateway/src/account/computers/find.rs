@@ -20,16 +20,18 @@ const FRESH: &str = "json_extract(v,'$.fresh')";
 const START: &str = "json_extract(v,'$.start')";
 const PAID: &str = "json_extract(v,'$.paid')";
 const EXPIRES: &str = "json_extract(v,'$.expires')";
+const REPORT: &str = "json_extract(v,'$.report_at')";
 /// When a job next changes by itself. An older Core stores no `report_at`, so look at once.
-const DUE: &str = "CASE json_extract(v,'$.state') WHEN 'running' THEN json_extract(v,'$.expires')
+const DUE: &str = "CASE json_extract(v,'$.state')
+  WHEN 'running' THEN COALESCE(json_extract(v,'$.report_at'),json_extract(v,'$.expires'))
   WHEN 'kept' THEN json_extract(v,'$.stop')+86400 ELSE COALESCE(json_extract(v,'$.report_at'),0) END";
 
 /// Idempotent. The first call on an existing history reads it once for each index.
 pub(super) fn prepare(sql: &SqlStorage) -> Result<()> {
     for index in [
-        format!("vm_live ON gateway_meta(k) WHERE {RUN} AND {LIVE}"),
-        format!("vm_live_actor ON gateway_meta({ACTOR},k) WHERE {RUN} AND {LIVE}"),
-        format!("vm_due ON gateway_meta({STATE},{DUE}) WHERE {RUN} AND {TIMED}"),
+        format!("vm_open ON gateway_meta(k,{STATE},{DUE}) WHERE {RUN} AND {LIVE}"),
+        format!("vm_open_actor ON gateway_meta({ACTOR},k,{STATE},{DUE}) WHERE {RUN} AND {LIVE}"),
+        format!("vm_next ON gateway_meta({STATE},{DUE},{REPORT}) WHERE {RUN} AND {TIMED}"),
         format!("vm_start ON gateway_meta({START}) WHERE {RUN} AND {FRESH}"),
         format!("vm_actor ON gateway_meta({ACTOR},k) WHERE {OWNED}"),
         format!("vm_paid ON gateway_meta({PAID},{EXPIRES}) WHERE {SNAPSHOT}"),
@@ -94,18 +96,20 @@ pub(super) fn job(member: &Member, id: &RequestKey) -> Query {
     supplied((query, values))
 }
 
-/// The next `PAGE` running and pending jobs that the member can see, and one more.
-pub(super) fn live(member: &Member, after: &str) -> Query {
-    let mut values = vec![format!("vm1/run/{after}").into()];
+/// The next `PAGE` running and pending jobs that the member can see, and one more. Passes a
+/// running job that is overdue in the index, without its record.
+pub(super) fn live(member: &Member, after: &str, now: i64) -> Query {
+    let mut values = vec![format!("vm1/run/{after}").into(), int(now)];
     let from = if member.role == Role::Owner {
-        format!("vm_live WHERE {RUN} AND {LIVE}")
+        format!("vm_open WHERE {RUN} AND {LIVE}")
     } else {
         values.push(member.user.as_str().into());
-        format!("vm_live_actor WHERE {RUN} AND {LIVE} AND {ACTOR}=?2")
+        format!("vm_open_actor WHERE {RUN} AND {LIVE} AND {ACTOR}=?3")
     };
     supplied((
         format!(
-            "SELECT k,v FROM gateway_meta INDEXED BY {from} AND k>?1 ORDER BY k LIMIT {PAGE}+1"
+            "SELECT k,v FROM gateway_meta INDEXED BY {from} AND k>?1
+             AND ({STATE}='pending' OR {DUE}>?2+0) ORDER BY k LIMIT {PAGE}+1"
         ),
         values,
     ))
@@ -114,7 +118,7 @@ pub(super) fn live(member: &Member, after: &str) -> Query {
 /// At most `most` running and pending jobs of the whole account.
 pub(super) fn active(most: u64) -> Query {
     let live = format!(
-        "SELECT 1 FROM gateway_meta INDEXED BY vm_live WHERE {RUN} AND {LIVE} LIMIT CAST(?1 AS INTEGER)"
+        "SELECT 1 FROM gateway_meta INDEXED BY vm_open WHERE {RUN} AND {LIVE} LIMIT CAST(?1 AS INTEGER)"
     );
     (
         format!("SELECT CAST(COUNT(*) AS TEXT) AS v FROM ({live})"),
@@ -123,7 +127,7 @@ pub(super) fn active(most: u64) -> Query {
 }
 
 fn timed(state: &str) -> String {
-    format!("FROM gateway_meta INDEXED BY vm_due WHERE {RUN} AND {TIMED} AND {STATE}='{state}'")
+    format!("FROM gateway_meta INDEXED BY vm_next WHERE {RUN} AND {TIMED} AND {STATE}='{state}'")
 }
 
 /// One if a job waits for its supplier's report, or else zero.
@@ -142,13 +146,13 @@ fn states(reports: bool) -> &'static [&'static str] {
     }
 }
 
-/// At most `PAGE` jobs that had to change by `now`.
+/// At most `PAGE` jobs that had to change by `now`. Of the running ones, those that ended first.
 pub(super) fn due(now: i64, reports: bool) -> Query {
     let jobs: Vec<_> = states(reports)
         .iter()
         .map(|state| {
             let from = timed(state);
-            format!("SELECT * FROM (SELECT k,v {from} AND {DUE}<=?1+0 ORDER BY {DUE} LIMIT {PAGE})")
+            format!("SELECT * FROM (SELECT k,v {from} AND {DUE}<=?1+0 ORDER BY {DUE},{REPORT} LIMIT {PAGE})")
         })
         .collect();
     supplied((
@@ -164,6 +168,12 @@ pub(super) fn expired(now: i64) -> Query {
          WHERE {SNAPSHOT} AND {PAID}=1 AND {EXPIRES}<=?1+0 ORDER BY {EXPIRES} LIMIT {PAGE}"
     );
     (query, vec![int(now)])
+}
+
+/// When the next running job ends.
+pub(super) fn ending() -> Query {
+    let query = format!("SELECT CAST(MIN({DUE}) AS TEXT) AS v {}", timed("running"));
+    (query, vec![])
 }
 
 /// When the next job or paid snapshot is due.
