@@ -160,23 +160,28 @@ export const t5_web_work = (t) => metered(t, 'web-work', async (t) => {
 
   // Older requests end between newer ones, so the order of their latest entries differs from the order they began in.
   // Then come credits, which belong to no request, and keys that no longer work.
-  await several(40, async (i) => {
+  await several(100, async (i) => {
     await hold(alice, 'late-' + i);
     if (i % 4 === 0) await release('late-' + i);
     else if (i % 4 === 1) await settle('late-' + i);
     if (i % 5 === 0) await settle('early-' + i / 5);
   });
-  await settle('bob-open');
   for (let i = 0; i < 200; i++) await fund(t, account, 'wallet', '0.000000000001', 'top-up-' + i);
-  await several(40, async () => control('keys/revoke', { by: 'bob', key: (await control('keys/issue', { by: 'bob', scope: 'models' })).id }));
+  await several(120, async () => control('keys/revoke', { by: 'bob', key: (await control('keys/issue', { by: 'bob', scope: 'models' })).id }));
+  const credited = await measure();
+  exact('after many credits', credited);
+  // The next receipt holds the balance, so no credit is added up again.
+  await settle('bob-open');
   const after = await measure();
-  console.log('T5 dashboard rows before and after unrelated growth', JSON.stringify([before, after].map((all) => Object.values(all).map(({ read, loaded }) => [read, loaded]))));
-  for (const name of Object.keys(readers)) {
-    const [was, is] = [before[name], after[name]];
-    // The newest 20 histories have a few more entries by now, and up to 100 credits are added up again.
-    t.check(`${name}: unrelated history costs nothing`, is.read <= was.read + 300 && is.loaded <= was.loaded + 20, [was.read, was.loaded, is.read, is.loaded]);
-  }
   exact('after growth', after);
+  console.log('T5 dashboard rows before and after unrelated growth', JSON.stringify([before, credited, after].map((all) => Object.values(all).map(({ read, loaded }) => [read, loaded]))));
+  // The newest 20 histories have a few more entries by now.
+  for (const [label, all, more] of [['up to 100 credits are added up again', credited, 300], ['unrelated history costs nothing', after, 60]]) {
+    for (const [name, was] of Object.entries(before)) {
+      const is = all[name];
+      t.check(`${name}: ${label}`, is.read <= was.read + more && is.loaded <= was.loaded + 20, [was.read, was.loaded, is.read, is.loaded]);
+    }
+  }
 
   // An account that an earlier Core wrote has none of this. The first dashboard makes it, and gives the same answers.
   await sleep(500);

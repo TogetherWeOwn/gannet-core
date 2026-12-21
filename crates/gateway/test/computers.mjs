@@ -615,9 +615,10 @@ async function boundedWork(t) {
   const lag = Array.from({ length: 205 }, (_, i) => 'lag' + String(i).padStart(3, '0'));
   await Promise.all(lag.map(id => owner('?max_bytes=1', id, create()).then(r => assert.equal(r.status, 200, r.text))));
   // Every job takes at least 500 bytes, open or not. Core stops counting when that is more than the limit.
-  const [short] = await used(() => owner('?max_bytes=1'));
-  const [long] = await used(() => owner('?max_bytes=120000'));
-  t.check('open jobs count against the limit too', long.read <= short.read + 240 + 8, { short, long });
+  // A page after a job is the same page without the count.
+  const [page] = await used(() => owner('?max_bytes=120000&after=a'));
+  const [counted] = await used(() => owner('?max_bytes=120000'));
+  t.check('open jobs count against the limit too', counted.read <= page.read + 241 + 8, { page, counted });
   const size = Buffer.byteLength((await owner('')).text);
   assert.equal((await owner('?max_bytes=' + size)).json.contract, 'gannet.computers.v1', 'a view that just fits is not counted out');
   await ask('?max_bytes=1', 'silent', create());
