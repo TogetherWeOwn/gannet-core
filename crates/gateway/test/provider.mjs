@@ -7,15 +7,36 @@
 // no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
 // routes naming one key share a quota that accepts at most rpm calls per rolling 60 s.
 // stop_evidence: once the gateway closed an unfinished attempt, its evidence confirms the
-// stop (state "stopped") without a final usage record.
+// stop (state "stopped") without a final usage record. redirect: answer 307 to that route.
+//
+// With `keys` ({route: key}) every route demands its own bearer key, as a real supplier
+// would. A request with `messages` gets a reply that quotes its last question, metered by
+// the simulator itself. `received` keeps what arrived in memory only: `log` is written to
+// disk, so no prompt, reply or credential may enter it.
 import http from 'node:http';
 
 export const now = () => performance.timeOrigin + performance.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export function startProvider(port, scenarios = new Map()) {
+const tokens = (text) => Math.ceil(Buffer.byteLength(text) / 4);
+/// The simulated reply. Not a model: it only shows which question this stream answers.
+export const reply = (messages) => `Simulated answer, not a model. You asked: ${messages.at(-1).content}`;
+
+function answer({ messages, max_output_tokens }, chunks) {
+  const bytes = Buffer.from(reply(messages)).subarray(0, max_output_tokens * 4);
+  const points = Array.from(new TextDecoder().decode(bytes, { stream: true }));
+  const cut = (i) => Math.floor((i * points.length) / chunks);
+  return {
+    piece: (seq) => points.slice(cut(seq - 1), cut(seq)).join(''),
+    usage: { input: messages.reduce((n, m) => n + 4 + tokens(m.content), 3), output: tokens(points.join('')), cached: 0 },
+  };
+}
+
+export function startProvider(port, scenarios = new Map(), keys = null) {
   const log = [];
   const attempts = new Map();
+  const received = new Map();
+  const auth = { keys };
   const beforeResponse = new Map();
   const sockets = new WeakSet();
   const record = (ev) => log.push({ t: now(), ...ev });
@@ -36,6 +57,14 @@ export function startProvider(port, scenarios = new Map()) {
     const reused = sockets.has(req.socket);
     sockets.add(req.socket);
     const url = new URL(req.url, 'http://x');
+    const route = url.pathname.split('/')[1];
+    if (auth.keys && (!auth.keys[route] || req.headers.authorization !== `Bearer ${auth.keys[route]}`)) {
+      req.resume();
+      record({ ev: 'unauthorized', route, path: url.pathname });
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'authentication', work_started: false } }));
+      return;
+    }
     if (req.method === 'GET' && url.pathname.endsWith('/evidence')) {
       const id = url.searchParams.get('attempt');
       const a = attempts.get(id);
@@ -45,12 +74,10 @@ export function startProvider(port, scenarios = new Map()) {
       res.end(JSON.stringify({ attempt: id, ...evidence }));
       return;
     }
-    const m = url.pathname.match(/^\/([^/]+)\/v1\/stream$/);
-    if (req.method !== 'POST' || !m) {
+    if (req.method !== 'POST' || url.pathname !== `/${route}/v1/stream`) {
       res.writeHead(404).end();
       return;
     }
-    const route = m[1];
     let body = '';
     for await (const c of req) body += c;
     const input = JSON.parse(body);
@@ -66,6 +93,7 @@ export function startProvider(port, scenarios = new Map()) {
       return;
     }
     record({ ev: 'start', route, attempt, model: input.model, reused });
+    received.set(attempt, { route, headers: req.headers, input });
     // The evidence endpoint can be queried while the first byte is still delayed.
     attempts.set(attempt, { evidence: () => ({ state: 'started' }) });
     const state = { produced: 0, closed: false, done: false };
@@ -88,8 +116,15 @@ export function startProvider(port, scenarios = new Map()) {
       res.end(JSON.stringify({ error: { type: 'capacity', work_started: false } }));
       return;
     }
+    if (s.redirect) {
+      record({ ev: 'redirect', route, attempt });
+      state.ended = true;
+      res.writeHead(307, { location: `/${s.redirect}/v1/stream` }).end();
+      return;
+    }
     const chunks = s.chunks ?? 4;
-    const usage = s.usage ?? { input: input.input_tokens, output: Math.min(chunks * 10, input.max_output_tokens), cached: 0 };
+    const answered = input.messages && answer(input, chunks);
+    const usage = s.usage ?? answered?.usage ?? { input: input.input_tokens, output: Math.min(chunks * 10, input.max_output_tokens), cached: 0 };
     const model = s.model ?? input.model;
     attempts.set(attempt, {
       evidence: () =>
@@ -134,7 +169,7 @@ export function startProvider(port, scenarios = new Map()) {
       const p_ts = now();
       state.produced = seq;
       record({ ev: 'chunk', route, attempt, seq, p_ts });
-      await write({ type: 'chunk', seq, model, p_ts, data: pad });
+      await write({ type: 'chunk', seq, model, p_ts, data: answered ? answered.piece(seq) : pad });
       if (s.tool_call_at === seq) {
         record({ ev: 'tool_call', route, attempt, id: `call-${attempt}-1` });
         await write({ type: 'tool_call', id: `call-${attempt}-1`, model, name: 'lookup', arguments: { q: 'synthetic' } });
@@ -163,6 +198,8 @@ export function startProvider(port, scenarios = new Map()) {
         port: server.address().port,
         log,
         attempts,
+        received,
+        auth,
         scenarios,
         beforeResponse,
         confirmNotStarted(id) {
