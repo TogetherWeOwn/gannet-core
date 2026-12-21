@@ -389,3 +389,119 @@ export async function t9_isolation(t) {
   await clean();
   await foreign.clean();
 }
+
+// gannet-core#32: a caller names the largest reply it can read. Core answers with the whole view if that fits, and
+// otherwise with the jobs that can still be stopped, so a long history never takes Stop away.
+export async function t9_bounded_reply(t) {
+  const account = t.acct('vm_bounded'), other = t.acct('vm_bounded_other');
+  const setup = { kind: 'team', owner: 'ana', name: 'Shared name' };
+  const plan = { seat_price: '2000.000000000000', members: 5, purchased: 5 };
+  const keys = { ana: await provision(t.base(), account, setup) };
+  await provision(t.base(), other, setup);
+  const { control, submit } = await fixture(t, account, plan, '10.000000000000');
+  const foreign = await fixture(t, other, plan);
+  const signed = async (op, data) => {
+    const r = await system(t.base(), op, account, data);
+    assert.equal(r.status, 200, op + ': ' + r.text);
+    return r.json;
+  };
+  await signed('members/add', { by: 'ana', user: 'ben', role: 'member' });
+  await signed('members/jobs', { by: 'ana', user: 'ben', jobs: 9 });
+  const issued = await signed('keys/issue', { by: 'ben', scope: 'machines' });
+  keys.ben = issued.token;
+  const ask = (who, query, body) => user(t.base(), path + query, keys[who], body ?? null, body ? 'POST' : 'GET');
+  const ids = view => view.runs.map(r => r.id);
+  const jobs = async (who, query, body) => {
+    const r = await ask(who, query, body);
+    assert.equal(r.status, 200, r.text);
+    // No balance, fee quote, snapshot or storage record, and no count that the whole view keeps from this member.
+    assert.deepEqual(Object.keys(r.json), ['contract', 'account', 'user', 'as_of', 'active', 'blocked', 'runs', 'next']);
+    assert.deepEqual([r.json.contract, r.json.account, r.json.user], ['gannet.computers.jobs.v1', account, who]);
+    return r.json;
+  };
+
+  await control({ at: 0 });
+  await submit('m_ana', create());
+  await submit('p_ana', create());
+  for (const request of ['b_ben', 'x_ben']) assert.equal((await ask('ben', '', { request, action: create() })).status, 200);
+  for (const name of ['one', 'two']) await submit(name, use('snapshot', 'm_ana', { name, max_fee: ZERO }));
+  await submit('gone', create());
+  await submit('end-gone', use('stop', 'gone'));
+
+  for (const who of ['ana', 'ben']) {
+    const whole = await ask(who, '');
+    assert.equal(whole.json.contract, 'gannet.computers.v1');
+    const size = Buffer.byteLength(whole.text);
+    // The bytes stay the same with no bound, with a page and no bound, and with one that is just enough.
+    for (const query of ['?after=m_ana', '?max_bytes=' + size]) assert.equal((await ask(who, query)).text, whole.text);
+    const short = await jobs(who, '?max_bytes=' + (size - 1));
+    // Each job is the same row as in the whole view.
+    const open = whole.json.runs.filter(r => r.state === 'running');
+    assert.deepEqual([short.runs, short.next, short.active, short.blocked], [open, null, whole.json.active, false]);
+    assert.deepEqual(ids(short), who === 'ana' ? ['b_ben', 'm_ana', 'p_ana', 'x_ben'] : ['b_ben', 'x_ben']);
+  }
+  // A page starts after any ID, also one that this member can't see, and says nothing about it.
+  assert.deepEqual(ids(await jobs('ana', '?max_bytes=1&after=m_ana')), ['p_ana', 'x_ben']);
+  assert.deepEqual(ids(await jobs('ben', '?max_bytes=1&after=m_ana')), ['x_ben']);
+  assert.deepEqual(ids(await jobs('ben', '?max_bytes=1&after=c_nobody')), ['x_ben']);
+
+  // A bound that makes no sense is refused before the command has any effect.
+  for (const query of ['?max_bytes=', '?max_bytes=-1', '?max_bytes=many', '?max_bytes=1&after=', '?max_bytes=1&after=a%20b']) {
+    const refused = await ask('ana', query, { request: 'end-m', action: use('stop', 'm_ana') });
+    assert.deepEqual([refused.status, refused.json.error], [400, 'invalid_request'], query);
+  }
+  assert.equal(run(await submit(), 'm_ana').state, 'running');
+
+  // One Stop, its replay after a lost reply, and the same Stop from an older caller all show one settlement.
+  await control({ at: 10 });
+  const stop = { request: 'end-m', action: use('stop', 'm_ana') };
+  const [stopped, twin] = await Promise.all([jobs('ana', '?max_bytes=1', stop), jobs('ana', '?max_bytes=1', stop)]);
+  assert.deepEqual(stopped, twin);
+  assert.deepEqual([ids(stopped), stopped.runs[0].state, stopped.runs[0].stop, last(stopped, 'm_ana').lines[0].quantity], [['m_ana'], 'kept', 10, 10]);
+  assert.deepEqual(parseReceipts(JSON.stringify(stopped.runs[0].receipts)), stopped.runs[0].receipts);
+  await t.rt.restart();
+  await control({ at: 20 });
+  const replay = await jobs('ana', '?max_bytes=1', stop);
+  assert.deepEqual(replay.runs, stopped.runs);
+  assert.deepEqual(run(await submit('end-m', stop.action), 'm_ana'), stopped.runs[0]);
+  assert.deepEqual((await control()).attempts.filter(a => a.running).length, 3);
+  assert.deepEqual(ids(await jobs('ana', '?max_bytes=1')), ['b_ben', 'p_ana', 'x_ben']);
+  assert.equal((await ask('ana', '?max_bytes=1', { request: 'end-m', action: use('stop', 'p_ana') })).status, 409);
+
+  // Nobody stops or reads a job outside their own view.
+  const taken = { request: 'theirs', action: use('stop', 'p_ana') };
+  assert.equal((await ask('ben', '?max_bytes=1', taken)).status, 404);
+  const outside = await call(t.base(), path + '?max_bytes=1', other, taken);
+  assert.equal(outside.status, 404);
+  assert.deepEqual((await call(t.base(), path + '?max_bytes=1', other, null, 'GET')).json.runs, []);
+  assert.equal((await user(t.base(), path + '?max_bytes=1', null, null, 'GET')).status, 401);
+  const models = (await signed('keys/issue', { by: 'ana', scope: 'models' })).token;
+  assert.equal((await user(t.base(), path + '?max_bytes=1', models, null, 'GET')).status, 403);
+
+  // A lost stop stays listed as pending until Core has evidence for it.
+  await control({ at: 30, fault: { lost_stop: { delay: 5, report_after: 20 } } });
+  const lost = await jobs('ben', '?max_bytes=1', { request: 'end-b', action: use('stop', 'b_ben') });
+  assert.deepEqual([lost.blocked, lost.runs[0].state, lost.runs[0].stop, last(lost, 'b_ben').status], [true, 'pending', null, 'pending']);
+  assert.deepEqual((await jobs('ana', '?max_bytes=1')).runs.map(r => [r.id, r.state]), [['b_ben', 'pending'], ['p_ana', 'running'], ['x_ben', 'running']]);
+  await control({ at: 51 });
+  assert.deepEqual(ids(await jobs('ben', '?max_bytes=1')), ['x_ben']);
+
+  // More jobs than one page holds. A job that starts or stops between two pages never repeats or hides another one.
+  const more = Array.from({ length: 100 }, (_, i) => 'q' + String(i).padStart(3, '0'));
+  for (const [i, id] of more.entries()) {
+    if (i % 25 === 0) await control({ at: 120 + i * 3 });
+    await submit(id, create());
+  }
+  const first = await jobs('ana', '?max_bytes=1');
+  assert.deepEqual([ids(first), first.next], [['p_ana', ...more.slice(0, 99)], 'q098']);
+  await submit('a_new', create());
+  await submit('end-q098', use('stop', 'q098'));
+  const second = await jobs('ana', '?max_bytes=1&after=' + first.next);
+  assert.deepEqual([ids(second), second.next], [['q099', 'x_ben'], null]);
+
+  await signed('keys/revoke', { by: 'ana', key: issued.id });
+  assert.equal((await ask('ben', '?max_bytes=1')).status, 401);
+  assert.equal((await ask('ben', '?max_bytes=1', { request: 'late', action: use('stop', 'x_ben') })).status, 401);
+  assert.equal(run(await submit(), 'x_ben').state, 'running');
+  t.check('bounded reply lists the jobs to stop, one Stop, replay, pages, scopes and unchanged whole view', true);
+}
