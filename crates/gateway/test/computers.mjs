@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { parseReceipts } from '../../../packages/contract/index.js';
 import { MODEL, ZERO, fund, setPlan, state } from './cases.mjs';
-import { call, chat, metered, provision, sleep, system, user } from './runtime.mjs';
+import { call, chat, get, metered, provision, sleep, system, user } from './runtime.mjs';
 
 const path = '/v1/computers';
 const day = '0.080000000000';
@@ -632,7 +632,8 @@ async function boundedWork(t) {
   const first = (await owner('?max_bytes=4194304')).json;
   const running = Array.from({ length: grown }, (_, i) => 'live' + i).sort();
   assert.deepEqual([first.contract, ids(first), first.next], ['gannet.computers.jobs.v1', [...running, 'silent', 'stay2'], null]);
-  const second = (await owner('?max_bytes=4194304')).json;
+  let second;
+  for (let i = 0; i < 5 && second?.contract !== 'gannet.computers.v1'; i++) second = (await owner('?max_bytes=4194304')).json;
   assert.deepEqual([second.contract, second.blocked, run(second, 'silent').state], ['gannet.computers.v1', true, 'pending']);
   assert.deepEqual(second.snapshots.map(s => s.id), ['disk39']);
   for (const id of lag) {
@@ -662,4 +663,282 @@ async function boundedWork(t) {
   assert.deepEqual(t.rt.persisted("SELECT event_key FROM entry WHERE event_key = 'more' OR hold_seq = (SELECT seq FROM entry WHERE event_key = 'live1')"), []);
   assert.equal(t.rt.persisted("SELECT 1 FROM entry WHERE hold_seq = (SELECT seq FROM entry WHERE event_key = 'live2')").length, 1);
   t.check('a damaged record stops only its own reads and Stop, and every start', true);
+}
+
+// Moves the accounts' own clocks while the Worker is down. Whatever ended by then is overdue when it starts again.
+async function later(t, ...moves) {
+  // Each command sets an alarm one second later. Let that one pass, or it runs before the next request.
+  await sleep(1500);
+  t.rt.kill();
+  await sleep(300);
+  let moved = 0;
+  t.rt.edit(db => {
+    const move = db.prepare(`UPDATE gateway_meta SET v = json_set(v, '$.at', CAST(? AS INTEGER), '$.fault', json(?))
+      WHERE k = 'vm1/control' AND (SELECT account FROM access_account) = ?`);
+    for (const [account, at, fault = 'none'] of moves) moved += move.run(at, JSON.stringify(fault), account).changes;
+  });
+  assert.equal(moved, moves.length);
+  await t.rt.start();
+}
+
+// Each job that this account's ledger settled, once for each settlement.
+const settled = (t, account) => t.rt.persisted(`SELECT h.event_key AS id FROM entry e JOIN entry h ON h.seq = e.hold_seq
+  WHERE e.kind = 'settle' AND (SELECT account FROM access_account) = ? ORDER BY id`, account).map(r => r.id);
+const facts = row => [row.state, row.start, row.stop, row.receipts.map(r => r.status), row.receipts.at(-1).lines?.[0].quantity];
+
+// gannet-core#32: a request brings overdue jobs of the whole account up to date. Its reply still holds only what this
+// member can see now, also when it repeats a Stop from the time when they were an owner.
+export async function t9_current_role(t) {
+  const account = t.acct('vm_role');
+  await provision(t.base(), account, { kind: 'team', owner: 'ana' });
+  const { control, submit } = await fixture(t, account, { seat_price: '2000.000000000000', members: 5, purchased: 5 });
+  const signed = async (op, data) => {
+    const r = await system(t.base(), op, account, data);
+    assert.equal(r.status, 200, op + ': ' + r.text);
+    return r.json;
+  };
+  const role = role => signed('members/add', { by: 'ana', user: 'ben', role });
+  await role('owner');
+  const { token } = await signed('keys/issue', { by: 'ben', scope: 'machines' });
+  const ask = (query, request, action) => user(t.base(), path + query, token, request ? { request, action } : null, request ? 'POST' : 'GET');
+  const theirs = ['ana_lost', 'ana_kept', 'ana_runs', 'ana_gone'];
+  // What Ben gets as a member: their own job, and not even the name of another one.
+  const own = async (query, request, action) => {
+    const r = await ask(query, request, action);
+    assert.equal(r.status, 200, r.text);
+    for (const id of theirs) assert.ok(!r.text.includes(id), `${query} ${request ?? 'read'} shows ${id}`);
+    return r.json;
+  };
+  const kept = use('stop', 'ana_kept'), lost = use('stop', 'ana_lost'), gone = use('remove', 'ana_gone');
+
+  await control({ at: 0 });
+  for (const id of theirs) await submit(id, create());
+  assert.equal((await ask('?max_bytes=1', 'ben_own', create(30))).status, 200);
+  await control({ at: 10 });
+  assert.equal((await ask('?max_bytes=1', 'end_kept', kept)).json.runs[0].state, 'kept');
+  assert.equal((await ask('?max_bytes=1', 'end_gone', use('stop', 'ana_gone'))).json.runs[0].state, 'kept');
+  assert.equal(run((await ask('', 'drop_gone', gone)).json, 'ana_gone').state, 'removed');
+  await control({ at: 20, fault: { lost_stop: { delay: 5, report_after: 20 } } });
+  assert.equal((await ask('?max_bytes=1', 'end_lost', lost)).json.runs[0].state, 'pending');
+  await role('member');
+  assert.deepEqual((await own('?max_bytes=1', 'end_lost', lost)).runs, []);
+
+  // The supplier's report on Ana's job is due, and so is the end of Ben's.
+  await later(t, [account, 40]);
+  assert.deepEqual((await own('?max_bytes=1', 'end_lost', lost)).runs, []);
+  for (const query of ['', '?max_bytes=4194304']) {
+    for (const view of [await own(query), await own(query, 'ben_own', create(30)), await own(query, 'drop_gone', gone)]) {
+      assert.deepEqual(view.runs.map(r => [r.id, ...facts(r)]), [['ben_own', 'kept', 0, 30, ['held', 'settled'], 30]]);
+    }
+  }
+  assert.deepEqual(facts(run(await submit(), 'ana_lost')), ['kept', 0, 25, ['held', 'pending', 'settled'], 25]);
+
+  // A day later the machine of the other job goes, and the third job has ended.
+  await later(t, [account, 10 + 86400]);
+  assert.deepEqual((await own('?max_bytes=1', 'end_kept', kept)).runs, []);
+  assert.deepEqual((await own('?max_bytes=1')).runs, []);
+  for (const query of ['', '?max_bytes=1']) for (const id of theirs) assert.equal((await ask(query, 'again_' + id, use('stop', id))).status, 404);
+  const view = await submit();
+  assert.deepEqual(facts(run(view, 'ana_kept')), ['removed', 0, 10, ['held', 'settled'], 10]);
+  assert.deepEqual(facts(run(view, 'ana_runs')), ['kept', 0, 3600, ['held', 'settled'], 3600]);
+  assert.deepEqual(settled(t, account), [...theirs, 'ben_own'].sort());
+
+  // The Stop belongs to Ben, so not even an owner can repeat it. An owner again, Ben gets the same receipts as Ana.
+  assert.equal((await call(t.base(), path + '?max_bytes=1', account, { request: 'end_lost', action: lost })).status, 409);
+  await role('owner');
+  assert.deepEqual((await ask('?max_bytes=1', 'end_lost', lost)).json.runs, [run(view, 'ana_lost')]);
+  await signed('members/remove', { by: 'ana', user: 'ben' });
+  for (const args of [[''], ['?max_bytes=1'], ['?max_bytes=1', 'end_lost', lost]]) assert.equal((await ask(...args)).status, 401);
+  t.check('a former owner gets no job or receipt of another member, also when it settles in the same request', true);
+}
+
+// gannet-core#32: one request or alarm brings at most 100 overdue jobs up to date, however many there are. The rest
+// settle later, once each. Until then no reply shows them as running, and every running job can be found and stopped.
+export const t9_overdue_limit = t => metered(t, 'overdue', overdueLimit);
+
+async function overdueLimit(t) {
+  const DAY = 86400, whole = '?max_bytes=4194304';
+  const names = (prefix, n) => Array.from({ length: n }, (_, i) => prefix + String(i).padStart(3, '0'));
+  const ids = view => view.runs.map(r => r.id);
+  // Starts these jobs, given as their seconds and IDs.
+  const open = async (name, jobs, at = 0) => {
+    const account = t.acct(name);
+    await provision(t.base(), account, { kind: 'team', owner: 'ana' });
+    const { control } = await fixture(t, account, { seat_price: '2000.000000000000', members: 500, purchased: 500 }, '1000.000000000000');
+    const ask = async (query, request, action, status = 200) => {
+      const r = await call(t.base(), path + query, account, request ? { request, action } : null, request ? 'POST' : 'GET');
+      assert.equal(r.status, status, `${request ?? 'read'}: ${r.text}`);
+      return r.json;
+    };
+    await system(t.base(), 'members/add', account, { by: 'ana', user: 'ben', role: 'member' });
+    const { token } = (await system(t.base(), 'keys/issue', account, { by: 'ben', scope: 'machines' })).json;
+    const ben = async (request) => {
+      const r = await user(t.base(), path + '?max_bytes=1', token, request ? { request, action: create(4000) } : null, request ? 'POST' : 'GET');
+      assert.equal(r.status, 200, r.text);
+      return r.json;
+    };
+    if (at !== null) await control({ at });
+    for (const [seconds, list] of jobs) {
+      for (let i = 0; i < list.length; i += 25) await Promise.all(list.slice(i, i + 25).map(id => ask('?max_bytes=1', id, create(seconds))));
+    }
+    return { account, control, ask, ben };
+  };
+  // Under the controlled clock no alarm follows, so this is what one request did. A Stop changes its own job too.
+  const measured = async (work, most = 100) => {
+    const [cost, view] = await t.used(work), saved = cost.jobs[0] ?? 0;
+    assert.ok(cost.jobs.length <= 1 && saved <= most, 'one request saved jobs ' + JSON.stringify(cost.jobs));
+    return [{ ...cost, saved }, view];
+  };
+  const finish = async (ask) => {
+    for (let reads = 1; ; reads++) {
+      const [{ saved }, view] = await measured(() => ask(whole));
+      if (view.contract === 'gannet.computers.v1') return [reads, view];
+      assert.ok(saved === 100 && reads < 10, `read ${reads} saved ${saved}`);
+    }
+  };
+
+  const few = names('a', 105), five = names('b', 5), some = names('a', 205), many = names('a', 305), most = names('a', 405), long = 100_000;
+  const mixed = names('j', 408), live = mixed.filter((_, i) => i % 4 === 3), over = mixed.filter(id => !live.includes(id));
+  const [small, large, pages, stops, tied, conflict, lost, union, alarms] = await Promise.all([
+    open('vm_overdue_105', [[100, few], [long, ['live']]]),
+    open('vm_overdue_305', [[100, many], [long, ['live']]]),
+    open('vm_overdue_pages', [[100, over], [long, live]]),
+    open('vm_overdue_stop', [[100, most], [5003, ['next']], [long, ['stay', 'stop_1', 'stop_2']]]),
+    open('vm_overdue_tied', [[100, few.slice(5)], [5000, ['tie']], [long, ['stop_1']]]),
+    open('vm_overdue_conflict', [[100, few], [long, ['stop_1']]]),
+    open('vm_overdue_lost', [[100, some], [long, ['stop_1']]]),
+    open('vm_overdue_union', [[100, some], [DAY + 50, five]]),
+    open('vm_overdue_alarms', [[3600, some]], null),
+  ]);
+  for (const { control } of [lost, union]) await control({ at: 100 });
+  await pages.ben('ben_ended');
+  await later(t, [small.account, 5000], [large.account, 5000], [pages.account, 5000], [stops.account, 5000], [tied.account, 5000],
+    [conflict.account, 5000], [lost.account, DAY + 100, { lost_stop: { delay: 5, report_after: 20 } }], [union.account, DAY + 100]);
+
+  // A growing backlog in front of one running job.
+  const costs = {};
+  for (const [{ account, ask }, ended] of [[small, few], [large, many]]) {
+    const [cost, page] = await measured(() => ask(whole));
+    assert.deepEqual([page.contract, ids(page), page.next, cost.saved], ['gannet.computers.jobs.v1', ['live'], null, 100]);
+    costs[ended.length] = cost;
+    const [next, same] = await measured(() => ask('?max_bytes=1&after=a'));
+    assert.deepEqual([ids(same), same.next, next.saved], [['live'], null, Math.min(ended.length - 100, 100)]);
+    const [, view] = await finish(ask);
+    assert.deepEqual(ids(view), [...ended, 'live']);
+    for (const id of ended) assert.deepEqual(facts(run(view, id)), ['kept', 0, 100, ['held', 'settled'], 100], id);
+    assert.deepEqual(settled(t, account), ended);
+  }
+  console.log('T9 first page behind overdue jobs', JSON.stringify(costs));
+  t.check('a page loads no more for a longer backlog', costs[305].loaded === costs[105].loaded, costs);
+  // The page passes each job that has to wait in the index, once. The count of active jobs reads up to 101 more.
+  t.check('a page reads one index row for each job that waits', costs[305].read <= costs[105].read + 200 + 101 + 8, costs);
+
+  // Overdue jobs between running ones. The pages list every running job once, in order.
+  {
+    const { ask, ben } = pages;
+    const [, one] = await measured(() => ask('?max_bytes=1'));
+    assert.deepEqual([ids(one), one.next, one.active], [live.slice(0, 100), live[99], 101]);
+    const [, two] = await measured(() => ask('?max_bytes=1&after=' + one.next));
+    assert.deepEqual([ids(two), two.next], [live.slice(100), null]);
+    // A member's only job ended last and still waits.
+    assert.deepEqual(ids((await measured(() => ben()))[1]), []);
+    const [reads, view] = await finish(ask);
+    assert.deepEqual([reads, ids(view), view.active], [1, ['ben_ended', ...mixed], live.length]);
+    t.check('pages between overdue jobs list every running job once', true);
+  }
+
+  // A Stop behind the backlog works at once. Its receipts follow those of the jobs that ended before it, and until
+  // then no page offers the stopped job again.
+  const stop = ({ ask }, id) => () => ask(whole, 'end_' + id, use('stop', id));
+  const rows = view => view.runs.map(r => [r.id, ...facts(r)]);
+  const waits = [['stop_1', 'running', 0, 5000, ['held'], undefined]];
+  const [, stopped] = await measured(stop(stops, 'stop_1'), 101);
+  assert.deepEqual([stopped.contract, stopped.next, rows(stopped)], ['gannet.computers.jobs.v1', null, waits]);
+  assert.deepEqual(ids((await measured(() => stops.ask('?max_bytes=1')))[1]), ['next', 'stay', 'stop_2']);
+  assert.deepEqual(rows((await measured(stop(stops, 'stop_1')))[1]), waits);
+  // A job that ended in the same second still comes first, even if it is the only one that waits.
+  assert.deepEqual(rows((await measured(stop(tied, 'stop_1'), 101))[1]), waits);
+  const view = await tied.ask(whole);
+  assert.deepEqual([facts(run(view, 'tie')), facts(run(view, 'stop_1'))], [5000, 5000].map(end => ['kept', 0, end, ['held', 'settled'], end]));
+  assert.ok(last(view, 'tie').sequence < last(view, 'stop_1').sequence);
+  // Then the inventory falls into conflict. The end of a job that has not settled isn't confirmed any more.
+  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1'), 101))[1]), waits);
+  await conflict.control({ conflicting: true });
+  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1')))[1]), [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]);
+  await conflict.control({ conflicting: false });
+  assert.deepEqual(rows((await measured(stop(conflict, 'stop_1')))[1]), [['stop_1', 'kept', 0, 5000, ['held', 'pending', 'settled'], 5000]]);
+  // Kept machines that have to go settled long ago, so a Stop doesn't wait for them. Here its answer gets lost.
+  const [, pending] = await measured(stop(lost, 'stop_1'), 101);
+  assert.deepEqual([pending.blocked, rows(pending)], [true, [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]]);
+  // The machine can't be stopped twice, and a job whose time is over needs no Stop.
+  for (const id of ['stop_1', most[404]]) assert.equal((await stops.ask('?max_bytes=1', 'again', use('stop', id), 409)).error, 'not_running');
+  // Nothing that spends or deletes goes ahead of the overdue jobs.
+  for (const action of [create(), use('fork', 'stay', { seconds: 60, max_fee: ZERO }), use('snapshot', 'stay', { name: 'disk', max_fee: day }), use('remove', most[0])]) {
+    assert.equal((await stops.ask('?max_bytes=1', 'new', action, 409)).error, 'reconciliation_required');
+  }
+
+  // One alarm follows these commands and settles 100 more. The first Stop is still among the rest.
+  await later(t, [stops.account, 5004], [lost.account, DAY + 120]);
+  {
+    const { account, ask } = stops, machines = "SELECT v FROM gateway_meta WHERE k = 'vm1/attempt/stop_1' AND (SELECT account FROM access_account) = ?";
+    assert.ok(!settled(t, account).includes('stop_1'));
+    assert.equal(JSON.parse(t.rt.persisted(machines, account)[0].v).stop, 5000);
+    // Little enough is overdue now, so a Stop settles in its own request.
+    assert.deepEqual(rows((await measured(stop(stops, 'stop_2')))[1]), [['stop_2', 'kept', 0, 5004, ['held', 'settled'], 5004]]);
+    assert.deepEqual(rows((await measured(stop(stops, 'stop_1')))[1]), [['stop_1', 'kept', 0, 5000, ['held', 'settled'], 5000]]);
+    const view = await ask(whole);
+    // Every job settled once, in the order in which they ended.
+    const order = view.runs.filter(r => r.stop !== null).sort((a, b) => last(view, a.id).sequence - last(view, b.id).sequence);
+    assert.deepEqual(order.slice(-3).map(r => r.id), ['stop_1', 'next', 'stop_2']);
+    assert.deepEqual(settled(t, account), [...most, 'next', 'stop_1', 'stop_2']);
+    assert.equal(run(await ask(whole, 'new', create()), 'new').state, 'running');
+    t.check('a Stop behind overdue jobs works at once and settles after them', true);
+  }
+  {
+    const { account, ask } = lost;
+    const [, answered] = await measured(stop(lost, 'stop_1'));
+    assert.deepEqual([answered.blocked, rows(answered)], [false, [['stop_1', 'kept', 0, DAY + 105, ['held', 'pending', 'settled'], DAY + 105]]]);
+    const [, view] = await finish(ask);
+    assert.ok(some.every(id => run(view, id).state === 'removed'));
+    assert.deepEqual(settled(t, account), [...some, 'stop_1']);
+    t.check('a Stop waits for no kept machine that has to go', true);
+  }
+  // Ended jobs and machines that have to go are due together. Each request takes 100 of them in all.
+  {
+    const { account, ask } = union;
+    const [, view] = await finish(ask);
+    assert.ok(some.every(id => run(view, id).state === 'removed'));
+    for (const id of five) assert.deepEqual(facts(run(view, id)), ['kept', 0, DAY + 50, ['held', 'settled'], DAY + 50], id);
+    assert.deepEqual(settled(t, account), [...some, ...five]);
+    t.check('ended jobs and machines that have to go share one limit', true);
+  }
+
+  // Alarms alone, on the real clock. The last command sets the first alarm, and no request helps.
+  {
+    const { account, ask } = alarms;
+    await ask('?max_bytes=1', 'alive', create());
+    t.rt.kill();
+    await sleep(300);
+    let changed = 0;
+    t.rt.edit(db => {
+      if (db.prepare('SELECT account FROM access_account').get()?.account !== account) return;
+      for (const [kind, end] of [['run', 'expires'], ['attempt', 'stop']]) {
+        changed += db.prepare(`UPDATE gateway_meta SET v = json_set(v, '$.${end}', json_extract(v, '$.start') + 1) WHERE k LIKE 'vm1/${kind}/a%' AND k NOT LIKE '%/alive'`).run().changes;
+      }
+    });
+    assert.equal(changed, 2 * some.length);
+    await sleep(1000);
+    await t.rt.start();
+    for (let i = 0; i < 100 && settled(t, account).length < some.length; i++) await sleep(100);
+    const { jobs } = JSON.parse((await get(t.base() + '/meter')).text);
+    assert.deepEqual(jobs, [100, 100, 5]);
+    const [reads, view] = await finish(ask);
+    assert.deepEqual([reads, view.active], [1, 1]);
+    for (const id of some) {
+      const { state, start, stop, receipts } = run(view, id);
+      assert.deepEqual([state, stop - start, receipts.map(r => r.status), receipts.at(-1).lines[0].quantity], ['kept', 1, ['held', 'settled'], 1], id);
+    }
+    assert.deepEqual(settled(t, account), some);
+    t.check('alarms settle a backlog in batches of 100 without a request', true);
+  }
 }
