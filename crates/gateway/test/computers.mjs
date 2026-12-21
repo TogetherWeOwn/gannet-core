@@ -783,11 +783,19 @@ async function overdueLimit(t) {
     }
     return { account, control, ask, ben };
   };
-  // Under the controlled clock no alarm follows, so this is what one request did. A Stop changes its own job too.
+  // What one request saved, in one transaction, whether it kept the jobs or not. A Stop changes its own job too. An
+  // alarm that ran meanwhile is counted apart, and saved 100 at most.
   const measured = async (work, most = 100) => {
-    const [cost, view] = await t.used(work), saved = cost.jobs[0] ?? 0;
-    assert.ok(cost.jobs.length <= 1 && saved <= most, 'one request saved jobs ' + JSON.stringify(cost.jobs));
+    const [cost, view] = await t.used(work), [saved = 0, ...more] = [...cost.jobs, ...cost.undone];
+    assert.ok(more.length === 0 && saved <= most && cost.alarms.every(([, n]) => n <= 100), 'one request saved jobs ' + JSON.stringify(cost));
     return [{ ...cost, saved }, view];
+  };
+  // Waits until the alarm that the account set has run.
+  const idle = async account => {
+    for (let polls = 0; (await get(`${t.base()}/meter/idle?account=${account}`)).text !== 'true'; polls++) {
+      assert.ok(polls < 1200, account + ' keeps an alarm');
+      await sleep(50);
+    }
   };
   const finish = async (ask) => {
     for (let reads = 1; ; reads++) {
@@ -872,8 +880,10 @@ async function overdueLimit(t) {
   assert.deepEqual([pending.blocked, rows(pending)], [true, [['stop_1', 'pending', 0, null, ['held', 'pending'], undefined]]]);
   // The machine can't be stopped twice, and a job whose time is over needs no Stop.
   for (const id of ['stop_1', most[404]]) assert.equal((await stops.ask('?max_bytes=1', 'again', use('stop', id), 409)).error, 'not_running');
-  // Nothing that spends or deletes goes ahead of the overdue jobs.
+  // Nothing that spends or deletes goes ahead of the overdue jobs. On a slow runner (gannet-core#32, Actions run
+  // 50768173293) the alarm that these commands set ran before the snapshot.
   for (const action of [create(), use('fork', 'stay', { seconds: 60, max_fee: ZERO }), use('snapshot', 'stay', { name: 'disk', max_fee: day }), use('remove', most[0])]) {
+    if (action.op === 'snapshot') await idle(stops.account);
     assert.equal((await stops.ask('?max_bytes=1', 'new', action, 409)).error, 'reconciliation_required');
   }
 
@@ -930,8 +940,8 @@ async function overdueLimit(t) {
     await sleep(1000);
     await t.rt.start();
     for (let i = 0; i < 100 && settled(t, account).length < some.length; i++) await sleep(100);
-    const { jobs } = JSON.parse((await get(t.base() + '/meter')).text);
-    assert.deepEqual(jobs, [100, 100, 5]);
+    const { jobs, undone, alarms: ran } = JSON.parse((await get(t.base() + '/meter')).text);
+    assert.deepEqual([jobs, undone, ran], [[], [], [[account, 100], [account, 100], [account, 5]]]);
     const [reads, view] = await finish(ask);
     assert.deepEqual([reads, view.active], [1, 1]);
     for (const id of some) {
