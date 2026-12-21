@@ -16,24 +16,27 @@ mod capacity;
 mod exact;
 mod ledger;
 pub mod limits;
+pub mod prompt;
 mod relay;
 mod system;
 mod web;
 
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use gannet_core::access::policy::Refusal;
 use gannet_core::access::{AccessError, ApiKey};
 use gannet_core::catalog::{Catalog, Usage};
 use gannet_core::receipt::{AccountId, RequestKey};
 use limits::Band;
+use prompt::Chat;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::{
-    AbortSignal, Context, Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, Stub,
-    Url, event,
+    AbortSignal, Context, Delay, Env, Fetch, Headers, Method, Request, RequestInit,
+    RequestRedirect, Response, Stub, Url, event,
 };
 
 pub use account::Account;
@@ -92,14 +95,6 @@ pub struct Route {
     pub url: String,
     pub terms: String,
     pub tools: String,
-}
-
-#[derive(Deserialize, Serialize)]
-struct ChatIn {
-    request: RequestKey,
-    model: String,
-    input_tokens: u64,
-    max_output_tokens: u64,
 }
 
 /// A supplier's own usage record, as its evidence endpoint reports it.
@@ -455,12 +450,38 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
     Ok(resp)
 }
 
+/// The whole body, or nothing if it passes the read limit.
+async fn read_prompt(req: &mut Request) -> worker::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    if req.inner().body().is_none() {
+        return Ok(Some(bytes));
+    }
+    let mut body = req.stream()?;
+    while let Some(chunk) = body.next().await {
+        bytes.extend_from_slice(&chunk?);
+        if bytes.len() > prompt::MAX_BODY_BYTES {
+            return Ok(None);
+        }
+    }
+    Ok(Some(bytes))
+}
+
 async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Response> {
-    let input: ChatIn = match body(&mut req).await {
-        Ok(v) => v,
-        Err(r) => return r,
+    let parsed = match read_prompt(&mut req).await? {
+        Some(bytes) => prompt::parse(&bytes),
+        None => Err(prompt::Refused::TooLarge),
+    };
+    let input = match parsed {
+        Ok(input) => input,
+        Err(refused) => {
+            let (status, body) = refused.answer();
+            return json(status, &body);
+        }
     };
     let synthetic = synthetic(&gate.env);
+    if input.messages.is_none() && !synthetic {
+        return error(400, "prompt_required");
+    }
     let header = |name: &str| req.headers().get(name).ok().flatten();
     let scenario = header("x-synthetic-scenario").filter(|_| synthetic);
     let faults = header("x-gannet-fault")
@@ -483,16 +504,22 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
     {
         return error(400, "unknown_model");
     }
-    let routes = qualified(routes(&gate.env)?, &input.model);
+    let mut routes = qualified(routes(&gate.env)?, &input.model);
+    if input.messages.is_some() {
+        routes.retain(|route| supplier_key(&gate.env, route).is_some());
+    }
     if routes.is_empty() {
         return error(503, "no_route_for_model");
     }
-    let fingerprint = {
-        let canonical = serde_json::to_vec(&input).expect("serializes");
-        Sha256::digest(&canonical)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
+    // A short prompt can be guessed, and a plain hash would confirm the guess to anyone who
+    // reads the stored row. The account object gets a keyed fingerprint and never the text.
+    let canonical = input.canonical();
+    let fingerprint = if input.messages.is_none() {
+        system::hex(&Sha256::digest(&canonical))
+    } else if let Some(key) = signing_key(&gate.env, "PROMPT_KEY") {
+        system::hex(&system::hmac_sha256(key.as_bytes(), &canonical))
+    } else {
+        return error(503, "prompts_unavailable");
     };
     let reserved: Reserved = match gate
         .call(
@@ -503,6 +530,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
                 model: input.model.clone(),
                 input_tokens: input.input_tokens,
                 max_output_tokens: input.max_output_tokens,
+                measured: input.messages.is_some(),
                 window_now_ms,
             },
         )
@@ -564,6 +592,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
         let controller = web_sys::AbortController::new().map_err(worker::Error::from)?;
         let signal = AbortSignal::from(controller.signal());
         let supplier_req = supplier_request(
+            &gate.env,
             route,
             &supplier_attempt(&gate.account, &attempt),
             &input,
@@ -603,7 +632,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
                 hold,
             });
         }
-        let definitive = (status == 429 || status == 503)
+        let definitive = matches!(status, 401 | 403 | 429 | 503)
             && upstream
                 .text()
                 .await
@@ -655,7 +684,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
 async fn spend_pot(
     gate: &Gate,
     pot: &str,
-    input: &ChatIn,
+    input: &Chat,
     now_ms: Option<i64>,
     epoch: i64,
     band: Band,
@@ -751,30 +780,53 @@ fn supplier_attempt(account: &AccountId, attempt: &str) -> String {
     format!("{account}/{attempt}")
 }
 
+/// Gannet's own credential at a supplier: a Worker secret named after the route, such as
+/// `SUPPLIER_KEY_SYN_A`. It never comes from a user, and a user's key never goes out.
+fn supplier_key(env: &Env, route: &Route) -> Option<String> {
+    let name = route.id.to_uppercase().replace('-', "_");
+    signing_key(env, &format!("SUPPLIER_KEY_{name}"))
+}
+
+/// Every call to a supplier starts here. A redirect is never followed: it would carry the
+/// credential or a prompt to an address no route names.
+fn supplier_init(env: &Env, route: &Route, method: Method) -> worker::Result<RequestInit> {
+    let mut init = RequestInit::new();
+    init.with_method(method)
+        .with_redirect(RequestRedirect::Manual);
+    if let Some(key) = supplier_key(env, route) {
+        init.headers
+            .set("authorization", &format!("Bearer {key}"))?;
+    }
+    Ok(init)
+}
+
+/// PROVISIONAL: this is the simulated supplier's wire. A real supplier needs its own
+/// request shape, stream format, credential header and usage record.
 fn supplier_request(
+    env: &Env,
     route: &Route,
     attempt: &str,
-    input: &ChatIn,
+    input: &Chat,
     scenario: Option<&str>,
 ) -> worker::Result<Request> {
-    let headers = Headers::new();
-    headers.set("content-type", "application/json")?;
-    headers.set("idempotency-key", attempt)?;
+    let mut init = supplier_init(env, route, Method::Post)?;
+    init.headers.set("content-type", "application/json")?;
+    init.headers.set("idempotency-key", attempt)?;
     if let Some(s) = scenario {
-        headers.set("x-synthetic-scenario", s)?;
+        init.headers.set("x-synthetic-scenario", s)?;
     }
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "attempt": attempt,
         "route": route.id,
         "model": route.model,
-        "input_tokens": input.input_tokens,
         "max_output_tokens": input.max_output_tokens,
         "stream": true,
     });
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post)
-        .with_headers(headers)
-        .with_body(Some(body.to_string().into()));
+    match &input.messages {
+        Some(messages) => body["messages"] = serde_json::json!(messages),
+        None => body["input_tokens"] = input.input_tokens.into(),
+    }
+    init.with_body(Some(body.to_string().into()));
     Request::new_with_init(&format!("{}/v1/stream", route.url), &init)
 }
 
@@ -804,7 +856,9 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             let mut url = Url::parse(&format!("{}/evidence", route.url))?;
             let asked = supplier_attempt(&gate.account, &a.attempt);
             url.query_pairs_mut().append_pair("attempt", &asked);
-            let Ok(mut resp) = Fetch::Url(url).send().await else {
+            let init = supplier_init(&gate.env, route, Method::Get)?;
+            let ask = Request::new_with_init(url.as_str(), &init)?;
+            let Ok(mut resp) = Fetch::Request(ask).send().await else {
                 continue;
             };
             if resp.status_code() != 200 {

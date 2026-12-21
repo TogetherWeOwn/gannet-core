@@ -213,6 +213,10 @@ and verify a single active writer before resuming service.
 
 ### Private developer journey
 
+`POST /v1/chat` takes a question, measures it and streams the answer from a
+simulated supplier. See [Prompts in the gateway](crates/gateway/PROMPTS.md) for
+the request, the limits, the credentials and what a real supplier still needs.
+
 The gateway exposes authenticated `GET /v1/receipts/{request}` with the unchanged
 rc.4 history and error formats. Dot keys use the query form above. An owner
 can read all requests. A member can read only their own, including denials
