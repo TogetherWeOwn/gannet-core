@@ -14,6 +14,6 @@ worker-build --release -d build-lossy -- --features lossy-control
 [ -x node_modules/.bin/wrangler ] || npm ci
 # Every program in test/ but the acceptance run, so nothing has to name a new drill. One at a time, because they share
 # ports. A module that only exports passes at once. downgrade.mjs can't run here: its earlier Worker, 6929d85, was never
-# published.
+# published. earlier-limits.mjs replays two of its rules.
 node --test --test-concurrency=1 'test/**/!(run|downgrade).mjs'
 node test/run.mjs "$@"
