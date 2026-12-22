@@ -57,7 +57,7 @@ node test/run.mjs --no-lossy --only prompt_two_questions,prompt_refused_before_h
 
 Each run makes new keys and a new marker for its prompts, then scans every file it wrote for them, SQLite included.
 
-`node test/prompt-rollback.mjs PATH_TO_PREVIOUS_WRANGLER_TOML` switches one account between a built previous Worker and this one while prompts are pending.
+`node test/prompt-rollback.mjs` switches one account between the Worker at `0d4dce4c29ba80c5d961220e3b0674fa7fcb8834` and this one while prompts are pending.
 
 ## Rollback
 
