@@ -314,15 +314,15 @@ export async function t5_entry_points(t) {
     const body = { request: 'x', epoch: 1, nonce: hex(16), op: 'create' };
     const doors = {
       system: system(base, op, account, body), web: web(base, op, account, { by: U.alice, generation: '0' }),
-      key: request('POST', `${base}/v1/${op}`, { authorization: `Bearer ${json.token}` }, text(body)),
+      v1: request('POST', `${base}/v1/${op}`, { authorization: `Bearer ${json.token}` }, text(body)),
     };
     for (const [door, r] of await Promise.all(Object.entries(doors).map(async ([name, reply]) => [name, await reply]))) {
       if (r.status !== 404 || JSON.parse(r.text).error !== 'no_route') reached.push([op, door, r.status]);
     }
   }
-  // The bearer door has its own words for three of them, with other methods or paths.
-  const own = new Set(ENTRIES.filter((e) => e.door === 'key').map((e) => pathOf(e.route)));
-  t.check('no operation of an object is a route', reached.every(([op, door]) => door === 'key' && (own.has('/v1/' + op) || own.has(`/v1/${op}/`))), reached);
+  // Three of them share their name with an entry of the same door, which has its own checks.
+  const paths = new Set(ENTRIES.map((e) => pathOf(e.route)));
+  t.check('no operation of an object is a route', reached.every(([op, door]) => paths.has(`/${door}/${op}`) || paths.has(`/${door}/${op}/`)), reached);
 }
 
 /// Someone who was an owner and came back as a member. An old Stop is still theirs, so it gets its answer again, but
