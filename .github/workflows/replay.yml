@@ -2,10 +2,10 @@ name: replay
 
 on:
   pull_request:
-    paths: ['src/**', 'crates/gateway/**', '.github/workflows/replay.yml']
+    paths: ['src/**', 'crates/gateway/**', '.claude/skills/verify-ledger-order/**', '.github/workflows/replay.yml']
   push:
     branches: [main]
-    paths: ['src/**', 'crates/gateway/**', '.github/workflows/replay.yml']
+    paths: ['src/**', 'crates/gateway/**', '.claude/skills/verify-ledger-order/**', '.github/workflows/replay.yml']
 
 permissions:
   contents: read
@@ -35,6 +35,8 @@ jobs:
       - name: Catch every planted accounting error
         working-directory: crates/gateway
         run: node replay/planted.mjs
+      - name: Check the order of the ledger's steps
+        run: node .claude/skills/verify-ledger-order/check.mjs --stale-ok
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
