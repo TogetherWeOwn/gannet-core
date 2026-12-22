@@ -78,9 +78,7 @@ export function startProvider(port, scenarios = new Map(), keys = null) {
       res.writeHead(404).end();
       return;
     }
-    let body = '';
-    for await (const c of req) body += c;
-    const input = JSON.parse(body);
+    const input = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
     const attempt = input.attempt;
     // Private web runs configure the simulator out of band. Only strip the
     // account prefix and final attempt number. Request IDs may contain / and #.

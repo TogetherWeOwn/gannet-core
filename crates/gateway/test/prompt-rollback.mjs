@@ -107,14 +107,15 @@ try {
   await halt();
   step('this build again: the interrupted prompt settled once, the over-claim still charges nothing');
 
-  await start(false, { PROMPT_KEY: PROMPT_KEY.split('').reverse().join('') });
+  const rotated = PROMPT_KEY.split('').reverse().join('');
+  await start(false, { PROMPT_KEY: rotated });
   assert.equal((await send('settled', {})).status, 409);
   assert.deepEqual(await receipts('settled'), history.settled);
   assert.equal(starts('settled'), 1);
   await halt();
   step('a rotated prompt key: a repeat conflicts, reaches no supplier, and the receipt stays readable');
 
-  const secrets = [CANARY, PROMPT_KEY, SYSTEM_KEY, token, ...Object.values(SUPPLIER_KEYS)];
+  const secrets = [CANARY, PROMPT_KEY, rotated, SYSTEM_KEY, token, ...Object.values(SUPPLIER_KEYS)];
   const files = fs.readdirSync(dir, { recursive: true }).map((f) => path.join(dir, f)).filter((f) => fs.statSync(f).isFile());
   const found = (text) => files.filter((f) => fs.readFileSync(f).includes(text)).length;
   assert.ok(found('counted-again') > 0, 'the scan must be able to see stored rows');

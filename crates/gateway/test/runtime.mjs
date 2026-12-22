@@ -280,9 +280,10 @@ export async function chat(base, account, body, opts = {}) {
       } else {
         res.on('data', (c) => handle(c));
       }
+      const utf8 = new TextDecoder();
       function handle(c) {
         out.bytes += c.length;
-        buf += c.toString('utf8');
+        buf += utf8.decode(c, { stream: true });
         let i;
         while ((i = buf.indexOf('\n')) >= 0) {
           const raw = buf.slice(0, i);
