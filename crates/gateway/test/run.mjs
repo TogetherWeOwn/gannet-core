@@ -237,12 +237,20 @@ fs.writeFileSync(path.join(OUT, 'provider-log.json'), JSON.stringify(provider.lo
 // no prompt may appear in a file this run wrote, the persisted SQLite files included.
 const SECRETS = [SYSTEM_KEY, WEB_KEY, PROMPT_KEY, ...Object.values(SUPPLIER_KEYS), CANARY];
 const TOKEN = /gnt\.[a-z0-9_-]{1,64}\.[0-9a-f]{24}\.[0-9a-f]{64}/;
+const PIECE = 2 ** 26;
 const leaks = [];
 for (const f of fs.readdirSync(OUT, { recursive: true })) {
   const file = path.join(OUT, f);
   if (!fs.statSync(file).isFile()) continue;
-  const bytes = fs.readFileSync(file).toString('latin1');
-  if (SECRETS.some((s) => bytes.includes(s)) || TOKEN.test(bytes)) leaks.push(f);
+  const bytes = fs.readFileSync(file);
+  // A trace store can be longer than the longest string. The pieces overlap by more than one token.
+  for (let at = 0; at < bytes.length; at += PIECE) {
+    const piece = bytes.toString('latin1', at, at + PIECE + 256);
+    if (SECRETS.some((s) => piece.includes(s)) || TOKEN.test(piece)) {
+      leaks.push(f);
+      break;
+    }
+  }
 }
 summary.credential_scan = { files: fs.readdirSync(OUT, { recursive: true }).length, leaks };
 if (leaks.length) summary.failed.push('credential_scan');
