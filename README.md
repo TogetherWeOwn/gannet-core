@@ -237,6 +237,10 @@ checks the current grant inside the account transaction.
 After building the Worker and installing the locked gateway dependencies,
 run `node test/run.mjs --only t5_web --routes direct,proxy --no-lossy --out "$(mktemp -d)/state"`
 from `crates/gateway` for the focused synthetic check. Keep its temporary
-data private. The path must be fresh as the runner clears it. No schema or
-checkpoint changes are needed. Keep deployments, real suppliers and final
-liability for indeterminate usage on hold.
+data private. The path must be fresh as the runner clears it. The first
+dashboard of an account adds the table, triggers and indexes in
+`crates/gateway/src/web.sql`. It reads the account's history once. Later
+dashboards read the same few rows however long the history gets. An older
+Worker keeps the table right, so neither direction needs a migration. Keep
+deployments, real suppliers and final liability for indeterminate usage on
+hold.

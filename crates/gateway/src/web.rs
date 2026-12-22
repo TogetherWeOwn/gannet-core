@@ -13,7 +13,7 @@ use worker::{Response, SqlStorage};
 use crate::access::{self, Member};
 use crate::account::{Fail, event, json as reply};
 use crate::exact;
-use crate::ledger::{Ledger, LedgerError};
+use crate::ledger::{Ledger, LedgerError, OF_REQUEST};
 use crate::limits;
 
 pub const OPS: &[&str] = &[
@@ -198,6 +198,20 @@ struct History {
     events: Vec<Event>,
 }
 
+/// Idempotent. The first dashboard of an existing account reads its history once.
+fn prepare(sql: &SqlStorage) -> Result<(), Fail> {
+    let ready: Vec<serde_json::Value> = sql
+        .exec(
+            "SELECT 1 AS one FROM pragma_table_info('web_history') LIMIT 1",
+            None,
+        )?
+        .to_array()?;
+    if ready.is_empty() {
+        sql.exec(include_str!("web.sql"), None)?;
+    }
+    Ok(())
+}
+
 // Build the manifest from entry identities independently of the stored receipt
 // JSON. Apply M4 visibility before the limit, and include the whole history.
 fn manifest(
@@ -212,21 +226,26 @@ fn manifest(
         sequence: i64,
         event: String,
     }
-    let only_user = (reader.role != Role::Owner).then_some(reader.user.as_str());
+    let (mut only, mut values) = (String::new(), vec![]);
+    if reader.role != Role::Owner {
+        only += " AND user = ?";
+        values.push(reader.user.as_str().into());
+    }
+    if let Some(request) = request {
+        only += " AND opening = (SELECT seq FROM entry WHERE event_key = ? AND kind IN ('hold', 'deny'))";
+        values.push(request.as_str().into());
+    }
     let rows: Vec<Row> = sql
         .exec(
-            "WITH visible AS (
-            SELECT h.seq AS opening, h.event_key AS request, max(e.seq) AS latest
-            FROM entry e JOIN entry h ON h.seq = coalesce(e.hold_seq, e.seq)
-            LEFT JOIN spend s ON s.request = h.event_key
-            WHERE h.kind IN ('hold','deny') AND (?1 IS NULL OR s.user = ?1)
-              AND (?2 IS NULL OR h.event_key = ?2)
-            GROUP BY h.seq ORDER BY latest DESC LIMIT 20
-         )
-         SELECT v.request, CAST(e.seq AS TEXT) AS sequence, e.event_key AS event
-         FROM visible v JOIN entry e ON e.seq = v.opening OR e.hold_seq = v.opening
-         ORDER BY v.latest DESC, e.seq",
-            vec![only_user.into(), request.map(RequestKey::as_str).into()],
+            &format!(
+                "WITH visible AS (
+                   SELECT opening, latest FROM web_history WHERE TRUE{only} ORDER BY latest DESC LIMIT 20
+                 )
+                 SELECT h.event_key AS request, CAST(e.seq AS TEXT) AS sequence, e.event_key AS event
+                 FROM visible JOIN entry h ON h.seq = opening JOIN entry e ON {OF_REQUEST}
+                 ORDER BY latest DESC, e.seq"
+            ),
+            values,
         )?
         .to_array()?;
     let mut histories: Vec<History> = vec![];
@@ -259,6 +278,7 @@ fn dashboard(
         name: String,
         kind: AccountKind,
     }
+    prepare(sql)?;
     let profile: Profile = sql
         .exec("SELECT name, kind FROM access_account", None)?
         .one()?;
