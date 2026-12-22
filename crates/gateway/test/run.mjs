@@ -9,6 +9,7 @@ import * as C from './cases.mjs';
 import * as Computers from './computers.mjs';
 import { t6_cancel_admission } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
+import { t5_entry_points, t5_entry_points_outside_synthetic_mode, t5_former_owner, t5_isolation } from './isolation.mjs';
 import { storageCompatibility } from './compatibility.mjs';
 import * as T5 from './access.mjs';
 import { t5_web, t5_web_work } from './web.mjs';
@@ -161,15 +162,17 @@ try {
     for (const name of PROMPT_CASES.filter(want)) await runCase(exact, route, name, Prompt[name], provider);
     if (route === 'direct') for (const name of ONCE.filter(want)) await runCase(exact, route, name, C[name], provider);
   }
+  for (const fn of [t5_entry_points, t5_former_owner, t5_isolation]) if (want(fn.name)) await runCase(exact, 'direct', fn.name, fn, provider);
   // rr5 outside synthetic mode: the same build and storage, GANNET_MODE no longer "synthetic".
-  if (want('t10_rr5_outside_synthetic_mode')) {
+  if (['t10_rr5_outside_synthetic_mode', 't5_entry_points_outside_synthetic_mode'].some(want)) {
     exact.vars = { ...VARS, GANNET_MODE: 'non-synthetic' };
     await exact.restart();
-    await runCase(exact, 'direct', 't10_rr5_outside_synthetic_mode', T10.t10_rr5_outside_synthetic_mode, provider);
+    if (want('t10_rr5_outside_synthetic_mode')) await runCase(exact, 'direct', 't10_rr5_outside_synthetic_mode', T10.t10_rr5_outside_synthetic_mode, provider);
     await runCase(exact, 'direct', 'web_outside_synthetic_mode', async (t) => {
       const r = await web(t.base(), 'dashboard', t.acct('web'), { by: 'alice', generation: '0' });
       t.check('web routes are synthetic only', r.status === 404 && r.json?.error === 'no_route', r.status);
     }, provider);
+    await runCase(exact, 'direct', 't5_entry_points_outside_synthetic_mode', t5_entry_points_outside_synthetic_mode, provider);
     exact.vars = VARS;
     await exact.restart();
   }
