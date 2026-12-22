@@ -137,6 +137,25 @@ export async function prompt_plan_and_funds(t) {
   const again = await chat(t.base(), poor, ask('enough', ASK[0].replace('France', 'Norway')), { scenario: { '*': {} } });
   t.check('the exact bound is enough', again.status === 200 && last(again, 'receipt'), again.status);
   t.check('neither refusal reached a supplier', events(t, from, small, 'start').length === 0 && events(t, from, poor, 'start').length === 1);
+
+  // A denial is this request's final answer. The $20 plan makes the sixth call of the minute a burst, which needs a
+  // wallet. Neither the price nor the limits of a later moment may change the answer.
+  const busy = t.acct('prompt-denied');
+  await fund(t, busy, 'monthly', '0.000060000000');
+  const clock = 140_000_000;
+  const call = (name, at, more) => chat(t.base(), busy, { ...ask(name, ASK[0]), ...more }, { scenario: { '*': { chunks: 1 } }, clock: clock + at });
+  const original = await call('denied', 0);
+  t.check('a question past the balance is denied', original.status === 402 && original.body?.receipt.status === 'denied', original.status);
+  for (let i = 1; i <= 5; i++) await call(`small-${i}`, i, { max_output_tokens: 1 });
+  const answers = [];
+  answers.push(await call('denied', 6));
+  await setPlan(t, busy, { burst_enabled: true, burst_cap: X });
+  answers.push(await call('denied', 6));
+  await fund(t, busy, 'wallet', '0.000010000000');
+  answers.push(await call('denied', 6));
+  t.check('its repeat in a burst gets the recorded denial', answers.every((r) => r.status === 402 && same(r.body?.receipt, original.body.receipt)), answers.map((r) => [r.status, r.body?.reason ?? r.body?.error]));
+  const changed = await call('denied', 6, { messages: [says(ASK[1])] });
+  t.check('the denied ID with a changed question conflicts', changed.status === 409, changed.status);
 }
 
 /// The money never follows a number the caller or the supplier merely claims.

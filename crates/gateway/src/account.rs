@@ -1507,6 +1507,16 @@ fn reserve(
             receipts: ledger.receipts(&input.request)?,
         });
     }
+    // A denial has no request row. Its hold carries the price of its own moment, so a repeat
+    // must not be priced again or measured against the limits of now.
+    if let Some(fingerprint) = denied_fingerprint(sql, &input.request)? {
+        if fingerprint != input.fingerprint {
+            return Err(Fail::Http(409, "conflict"));
+        }
+        let mut receipts = ledger.receipts(&input.request)?;
+        let receipt = receipts.pop().ok_or(LedgerError::Invariant)?;
+        return Ok(Reserved::Denied { receipt });
+    }
     let plan = plan(sql)?;
     let limits = plan.limits().ok_or(Fail::Http(500, "unknown_plan"))?;
     let refused = |why: Refusal, retry_after_ms, band| {
@@ -1617,6 +1627,13 @@ fn reserve(
         Some(_) => access::sync(sql, now, &input.request, &receipts)?,
     }
     if let Status::Denied { .. } = receipt.status {
+        sql.exec(
+            "INSERT INTO gateway_meta (k, v) VALUES (?1, ?2)",
+            vec![
+                denied_key(&input.request).into(),
+                input.fingerprint.as_str().into(),
+            ],
+        )?;
         return Ok(Reserved::Denied { receipt });
     }
     sql.exec(
@@ -1649,6 +1666,25 @@ fn reserve(
         band,
         receipt,
     })
+}
+
+fn denied_key(request: &RequestKey) -> String {
+    format!("denied/{request}")
+}
+
+/// What a denied chat request asked for, as `request.fingerprint` has it for a held one.
+fn denied_fingerprint(sql: &SqlStorage, request: &RequestKey) -> Result<Option<String>, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        fingerprint: String,
+    }
+    let rows: Vec<Row> = sql
+        .exec(
+            "SELECT v AS fingerprint FROM gateway_meta WHERE k = ?1",
+            vec![denied_key(request).into()],
+        )?
+        .to_array()?;
+    Ok(rows.into_iter().next().map(|row| row.fingerprint))
 }
 
 /// Refuses a supplier's usage past what Gannet measured for this prompt. The hold alone

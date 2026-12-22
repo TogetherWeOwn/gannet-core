@@ -25,6 +25,8 @@
 
 None of these reaches a supplier. A 402 writes a receipt, and so does a 429 for a paid burst that finds no spare capacity.
 
+A 402 is the final answer for its request ID. A repeat gets the same receipt, even after a top-up or when it would now be a burst. To ask again, send a new ID.
+
 The older count-only body, with `input_tokens` and no `messages`, carries no question. It works in synthetic mode only and keeps its stored identity, so earlier synthetic clients and replays are unchanged. Outside synthetic mode it gets 400 `prompt_required`, because a caller's own count would decide what to hold.
 
 ## Money
