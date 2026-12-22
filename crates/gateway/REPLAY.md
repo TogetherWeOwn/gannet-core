@@ -51,6 +51,7 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 - Corrections, which only the native ledger in `src/ledger.rs` has.
 - A crash inside the pot that lends burst capacity.
 - A change of prices. There is one price version.
+- Data from an older Worker. Every account starts empty. `test/denied-rollback.mjs` has denials from before an upgrade.
 
 ## Errors it must catch
 
