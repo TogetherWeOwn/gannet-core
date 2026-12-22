@@ -2,7 +2,7 @@
 // Replays simulated customers against the real Worker and compares every receipt, balance and stored row with the
 // oracle, to the picodollar. Exits 0 only without a difference. See ../REPLAY.md.
 //
-//   node replay/replay.mjs [--requests 4000] [--seed gannet] [--shards N] [--build DIR] [--out DIR]
+//   node replay/replay.mjs [--requests 4000] [--seed gannet] [--shards N] [--lease-ms 3000] [--build DIR] [--out DIR]
 //
 // For the runner's own check, `--first` stops at the first difference, `--tamper` changes one stored picodollar
 // before the audit, and `--plant N` turns on one planted error in a build from planted.mjs.
@@ -40,7 +40,7 @@ const WANTED = {
 
 const { values: opt } = parseArgs({
   options: {
-    requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' },
+    requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
     first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' },
@@ -62,7 +62,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set() });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set() });
   }
 
   differ(difference) {
@@ -90,7 +90,7 @@ class Shard {
     const [config, worker] = ['wrangler.toml', 'worker.js'].map((f) => path.join(this.dir, f));
     fs.writeFileSync(worker, fs.readFileSync(path.join(import.meta.dirname, 'crash.js'), 'utf8').replaceAll('../build/index.js', path.join(path.resolve(opt.build), 'index.js')));
     fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', worker).replaceAll('18788', String(port + 2000)));
-    const vars = { CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, ...SUPPLIER_VARS };
+    const vars = { CLOCK: 'controlled', LEASE_MS: opt['lease-ms'], SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, ...SUPPLIER_VARS };
     this.rt = new Runtime({ name: `replay-${this.index}`, config, persist: path.join(this.dir, 'state'), port, vars, logDir: this.dir });
     Object.defineProperty(vars, 'STARTS', { enumerable: true, get: () => this.rt.starts });
     await this.rt.start();
@@ -253,7 +253,7 @@ async function main() {
   const books = totals.credited === totals.spendable + totals.held + totals.charged;
   const uncovered = Object.entries(WANTED).flatMap(([kind, names]) => names.filter((name) => !count[kind]?.[name]).map((name) => `${kind}: ${name}`));
   const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !(requests >= FULL && uncovered.length);
-  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
+  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);
   if (!opt.state) fs.rmSync(state, { recursive: true, force: true });
