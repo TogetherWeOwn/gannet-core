@@ -2,15 +2,16 @@
 // The previous Worker (6929d85) knows no member grants and no job limits, so before it may
 // serve, every paid burst must be blocked for every account it could see: the ones this
 // build wrote, ones only it wrote, and ones it creates itself. Base calls continue.
+// A deployment has the pools `burst` and `billing`. One of any other name keeps everything closed.
 //
 //   node test/downgrade.mjs --old <previous gateway dir> [--out DIR] [--routes direct,proxy]
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { MODEL, X, last, fund, setPlan, until } from './cases.mjs';
-import { HEADROOM, ledgerCount, ledgerEntries, proofBody, setPot } from './burst.mjs';
+import { ledgerCount, ledgerEntries, proofBody } from './burst.mjs';
 import { guard, scan } from './guard.mjs';
-import { migrate } from './migration.mjs';
+import { adoptAll, listing, migrate } from './migration.mjs';
 import { startProvider } from './provider.mjs';
 import { ROOT, Runtime, SYSTEM_KEY, chat, provision, sleep, system } from './runtime.mjs';
 
@@ -54,7 +55,7 @@ async function serve(build, name, inventory) {
   if (back && stage.stage !== '0-old-era') VARS.WRITER_TERM = String(Number(VARS.WRITER_TERM) + 1);
   cur = instances[build] ??= builds[build]();
   await cur.start();
-  if (back) await migrate(path.join(PERSIST, 'v3', 'do'), registry, [POT, 'billing', ...pots, ...unsized]);
+  if (back) await migrate(path.join(PERSIST, 'v3', 'do'), registry);
   stage = { stage: name, build, mode: cur.mode, checks: [], notes: [] };
   stages.push(stage);
   console.log(`== ${name}: ${build} build, mode ${cur.mode}`);
@@ -71,19 +72,25 @@ const ok = async (p, what) => {
   if (r.status !== 200) throw new Error(`${what}: ${r.status} ${r.text}`);
   return r.json;
 };
-/// Gives every store back to the previous Worker.
+/// Gives every store back to the previous Worker, under a number that has served nobody.
 const release = async () => {
   await ok(system(cur.base('direct'), 'capacity/pause', 'billing', { paused: true }), 'pause billing');
+  const open = await registry('term/release', {});
+  cur.kill();
+  await sleep(400);
+  VARS.WRITER_TERM = String(Number(VARS.WRITER_TERM) + 1);
+  await cur.start();
+  const early = await registry('term/release', {});
+  check('no store goes back while callers are served, or before its books are compared', open.body?.error === 'still_open' && early.body?.error === 'unreconciled', [open, early]);
+  await adoptAll(path.join(PERSIST, 'v3', 'do'), registry);
   const released = await registry('term/release', {});
   if (released.status !== 200) throw new Error(`release: ${JSON.stringify(released.body)}`);
 };
 const name = (route, n) => `acct_dg_${route}_${n}`;
-const pots = ROUTES.map((r) => name(r, 'pot'));
-const unsized = ROUTES.map((r) => name(r, 'pot-unsized'));
 const beforeRollback = (route) => ['team', 'early', 'idle'].map((n) => name(route, n));
 const existing = ROUTES.flatMap(beforeRollback);
-const initial = { accounts: existing, pots };
-const expanded = { accounts: [...existing, ...ROUTES.map((r) => name(r, 'fresh'))], pots };
+const initial = { accounts: existing, pots: [POT] };
+const expanded = { accounts: [...existing, ...ROUTES.map((r) => name(r, 'fresh'))], pots: [POT] };
 
 /// A team: owner olivia; mia, ana and zed granted; max not, with a limit of one job.
 const teams = {};
@@ -107,16 +114,15 @@ const rekey = async (route, who) => {
 
 let clock = 200_000_000;
 /// Five base calls by the owner fill the minute; then `who` asks once, a burst at 1.10.
-async function burst(route, acct, token, who, request, { pot, scenario = TINY, owner } = {}) {
+async function burst(route, acct, token, who, request, { scenario = TINY, owner } = {}) {
   const t0 = (clock += 120_000);
-  const headers = pot ? { 'x-synthetic-pot': pot } : {};
-  const go = (tok, req, at) => chat(base(route), acct, { request: req, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: tok, scenario: TINY, clock: at, headers });
+  const go = (tok, req, at) => chat(base(route), acct, { request: req, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: tok, scenario: TINY, clock: at });
   for (let i = 0; i < 5; i++) {
     const r = await go(owner, `${request}-b${i}`, t0 + i);
     if (r.status !== 200) throw new Error(`base fill ${request}-b${i}: ${r.status} ${r.text}`);
   }
   const from = provider.log.length;
-  const r = await chat(base(route), acct, { request, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token, scenario, clock: t0 + 5, headers });
+  const r = await chat(base(route), acct, { request, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token, scenario, clock: t0 + 5 });
   const known = r.body?.type === 'known' ? r.body.receipts.at(-1) : null;
   const receipt = last(r, 'receipt')?.receipt ?? r.body?.receipt ?? known;
   return {
@@ -177,9 +183,6 @@ try {
   const estimate = (await system(base('direct'), 'capacity/state', POT, {})).json?.headroom;
   check('the deployment pot keeps the estimate it had', estimate?.version === 1 && estimate?.ai_requests_per_minute === 1_000_000, estimate);
   for (const route of ROUTES) {
-    const pot = name(route, 'pot');
-    await ok(setPot({ base: () => base(route) }, pot, 1, HEADROOM), 'size pot');
-    await ok(system(base(route), 'capacity/proof', pot, proofBody({ id: 'syn-proof-dg' })), 'prove pot');
     const c = await team(route);
     for (const m of ['mia', 'ana', 'zed']) await ok(system(base(route), 'members/burst', c.acct, { by: 'olivia', user: m, granted: true }), `grant ${m}`);
     const limited = await system(base(route), 'members/jobs', c.acct, { by: 'olivia', user: 'max', jobs: 1 });
@@ -187,12 +190,12 @@ try {
     const k = c.keys;
     const s0 = await ledger(route, c.acct);
     const pot0 = allocations();
-    const max = await burst(route, c.acct, k.max, 'max', `${route}-n1-max`, { owner: k.olivia, pot });
+    const max = await burst(route, c.acct, k.max, 'max', `${route}-n1-max`, { owner: k.olivia });
     const s1 = await ledger(route, c.acct);
     const potAfterDenial = allocations();
-    const mia = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia, pot });
-    const owner = await burst(route, c.acct, k.olivia, 'olivia', `${route}-n1-owner`, { owner: k.olivia, pot });
-    const retry = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia, pot });
+    const mia = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia });
+    const owner = await burst(route, c.acct, k.olivia, 'olivia', `${route}-n1-owner`, { owner: k.olivia });
+    const retry = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia });
     const beforeTool = provider.log.length;
     const tool = await chat(base(route), c.acct, { request: `${route}-tool`, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: k.mia, scenario: { '*': { chunks: 6, pause_ms: 50, tool_call_at: 2, die_after: 3, usage: { input: 10, output: 10, cached: 0 } } }, clock: (clock += 120_000) });
     const base1 = await baseCall(route, c.acct, k.max, `${route}-base-new1`);
@@ -211,7 +214,7 @@ try {
   }
 
   // ---- 2. The guard. An object this build never loaded was unguarded, and the scan refused.
-  const unguarded = await guard(base('direct'), { accounts: ROUTES.map((r) => name(r, 'team')), pots });
+  const unguarded = await guard(base('direct'), { accounts: ROUTES.map((r) => name(r, 'team')) });
   cur.kill();
   await sleep(400);
   stage = { stage: '2-guard', build: 'none', checks: [], notes: [] };
@@ -265,21 +268,19 @@ try {
     for (const route of ROUTES) {
       const c = teams[route];
       const k = c.keys;
-      const pot = name(route, 'pot');
       const s0 = await ledger(route, c.acct);
       const pot0 = allocations();
       const r = {
-        max: await burst(route, c.acct, k.max, 'max', `${route}-${label}-max`, { owner: k.olivia, pot }),
-        mia: await burst(route, c.acct, k.mia, 'mia', `${route}-${label}-mia`, { owner: k.olivia, pot }),
-        owner: await burst(route, c.acct, k.olivia, 'olivia', `${route}-${label}-owner`, { owner: k.olivia, pot }),
-        deployment: await burst(route, c.acct, k.olivia, 'olivia', `${route}-${label}-deploy`, { owner: k.olivia }),
+        max: await burst(route, c.acct, k.max, 'max', `${route}-${label}-max`, { owner: k.olivia }),
+        mia: await burst(route, c.acct, k.mia, 'mia', `${route}-${label}-mia`, { owner: k.olivia }),
+        owner: await burst(route, c.acct, k.olivia, 'olivia', `${route}-${label}-owner`, { owner: k.olivia }),
         early: await burst(route, name(route, 'early'), teams[`early-${route}`], 'eve', `${route}-${label}-early`, { owner: teams[`early-${route}`] }),
         idle: await burst(route, name(route, 'idle'), teams[`idle-${route}`], 'ivy', `${route}-${label}-idle`, { owner: teams[`idle-${route}`] }),
       };
       const s1 = await ledger(route, c.acct);
       out[route] = r;
-      const bursts = ['max', 'mia', 'owner', 'deployment'].map((w) => r[w].request);
-      check(`${route} ${label}: every paid burst is blocked: ungranted, granted, owner, deployment pot, earlier and idle accounts`, Object.values(r).every(blockedOnOld), r);
+      const bursts = ['max', 'mia', 'owner'].map((w) => r[w].request);
+      check(`${route} ${label}: every paid burst is blocked: ungranted, granted, owner, earlier and idle accounts`, Object.values(r).every(blockedOnOld), r);
       check(`${route} ${label}: no supplier, no debit, no pot use`, Object.values(r).every((b) => b.supplier === 0) && s1.balance.wallet === s0.balance.wallet && bursts.every((q) => ledgerCount(s1, 'settle', q) === 0) && allocations() === pot0, { wallet: [s0.balance.wallet, s1.balance.wallet], allocations: [pot0, allocations()] });
     }
     return out;
@@ -290,19 +291,15 @@ try {
     const k = c.keys;
     // A plan change that re-enables bursts with a larger cap and more seats.
     const plan = await system(base(route), 'plan', c.acct, { seat_price: '20.000000000000', members: 1, purchased: 1, burst_enabled: true, burst_cap: '5.000000000000' });
-    const afterPlan = await burst(route, c.acct, k.mia, 'mia', `${route}-o-plan`, { owner: k.olivia, pot: name(route, 'pot') });
+    const afterPlan = await burst(route, c.acct, k.mia, 'mia', `${route}-o-plan`, { owner: k.olivia });
     check(`${route}: a plan change that re-enables bursts with a larger cap still blocks them`, plan.status === 200 && blockedOnOld(afterPlan), { plan: plan.status, afterPlan });
     // The earlier account's owner turns bursts off: that must carry forward.
     await setPlan({ base: () => base(route) }, name(route, 'early'), { burst_enabled: false, burst_cap: '0.000000000000' });
     // Capacity: the estimate cannot be replaced and a new proof lends nothing.
     const resize = await system(base(route), 'capacity/headroom', POT, { version: 2, burst_headroom: { ai_requests_per_minute: 1_000_000, ai_tokens_per_minute: 1_000_000_000_000 }, pause: [] });
-    const resizePot = await system(base(route), 'capacity/headroom', name(route, 'pot'), { version: 2, burst_headroom: HEADROOM, pause: [] });
     const proof = await system(base(route), 'capacity/proof', POT, proofBody({ id: `syn-proof-old-${route}`, from: 1 + ROUTES.indexOf(route), rpm: 1_000_000, tpm: 1_000_000_000_000 }));
     const afterProof = await burst(route, c.acct, k.olivia, 'olivia', `${route}-o-proof`, { owner: k.olivia });
-    check(`${route}: the previous Worker cannot resize a pinned pot, and a new proof lends nothing`, resize.status === 409 && resizePot.status === 409 && proof.status === 200 && blockedOnOld(afterProof), { resize: resize.status, resizePot: resizePot.status, proof: proof.status, afterProof });
-    // A pot this build never sized lends nothing either.
-    const unsized = await burst(route, c.acct, k.olivia, 'olivia', `${route}-o-unsized`, { owner: k.olivia, pot: name(route, 'pot-unsized') });
-    check(`${route}: an unsized pot lends nothing`, blockedOnOld(unsized), unsized);
+    check(`${route}: the previous Worker cannot resize the pinned pot, and a new proof lends nothing`, resize.status === 409 && proof.status === 200 && blockedOnOld(afterProof), { resize: resize.status, proof: proof.status, afterProof });
     // A new account the previous Worker creates, with bursts enabled.
     const fresh = name(route, 'fresh');
     const ftok = await provision(base(route), fresh, { kind: 'personal', owner: 'fay', name: `Fresh ${route}` });
@@ -316,7 +313,7 @@ try {
     check(`${route}: a new account's burst is refused at the pinned pot, its hold released, nothing debited`, fb.status === 429 && fb.reason === 'burst_capacity' && fb.receipt === 'released' && fb.supplier === 0 && fs1.balance.wallet === fs0.balance.wallet && fs1.balance.held === fs0.balance.held, fb);
     // Retries of this build's requests: the settled burst answers once; the uncertain tool call is not replayed.
     const from = provider.log.length;
-    const retry = await chat(base(route), c.acct, { request: `${route}-p1`, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: k.mia, scenario: TINY, clock: (clock += 120_000), headers: { 'x-synthetic-pot': name(route, 'pot') } });
+    const retry = await chat(base(route), c.acct, { request: `${route}-p1`, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: k.mia, scenario: TINY, clock: (clock += 120_000) });
     const toolRetry = await chat(base(route), c.acct, { request: `${route}-tool`, model: MODEL, input_tokens: 10, max_output_tokens: 10 }, { token: k.mia, scenario: TINY, clock: (clock += 120_000) });
     const s = await ledger(route, c.acct);
     const replays = provider.since(from).filter((e) => e.ev === 'start');
@@ -360,6 +357,40 @@ try {
   results.old.restarted = await attempts('o2');
   const leaving = snapshot();
 
+  // A pool of another name, in a copy of the state. Neither the list nor an adoption with its true books lets it in, and
+  // so nobody is served there.
+  cur.kill();
+  await sleep(400);
+  const odd = path.join(OUT, 'odd-pool'), other = 'acct_dg_other';
+  fs.cpSync(PERSIST, odd, { recursive: true });
+  const older = new OldRuntime({ name: 'old-odd', config: 'wrangler.toml', persist: odd, port: 18797, vars: VARS, logDir: OUT });
+  instances.odd = older;
+  await older.start();
+  await ok(system(older.base('direct'), 'capacity/headroom', other, { version: 1, burst_headroom: { ai_requests_per_minute: 9, ai_tokens_per_minute: 9 }, pause: [] }), 'size another pool');
+  older.kill();
+  await sleep(400);
+  stage = { stage: '3-other-pool', build: 'new', checks: [], notes: [] };
+  stages.push(stage);
+  cur = instances.unsupported = new Runtime({ name: 'new-odd', config: 'wrangler.toml', persist: odd, port: 18797, vars: { ...VARS, WRITER_TERM: '1000' }, logDir: OUT });
+  await cur.start();
+  const kept = path.join(odd, 'v3', 'do'), accounts = await adoptAll(kept, registry);
+  const show = async () => { const found = listing(kept), ids = (binding) => found.filter((o) => o.binding === binding).map((o) => o.id); return registry('term/inventory', { earlier_stopped: true, accounts, objects: { ACCOUNT: ids('ACCOUNT'), CAPACITY: ids('CAPACITY') } }); };
+  const listed = await show();
+  const { body: { books } } = await registry('term/adopt', { binding: 'CAPACITY', name: other, books: null });
+  const adopted = await registry('term/adopt', { binding: 'CAPACITY', name: other, books });
+  const again = await show();
+  const told = await Promise.all(accounts.map((account) => system(cur.base('direct'), 'ledger/state', account, {})));
+  const back = await registry('term/release', {});
+  note({ listed, adopted, again, back });
+  check('a pool of another name keeps the list incomplete', listed.status === 409 && listed.body.phase === 'closed' && listed.body.unexplained.CAPACITY.length === 1 && listed.body.unreconciled.length === 0, listed);
+  check('its own true books do not make it a pool of this deployment', again.status === 409 && again.body.phase === 'closed' && again.body.unnamed.some((s) => s.name === other), [adopted.status, again]);
+  check('no account is served beside it', told.length === accounts.length && told.every((r) => r.status === 503 && r.json?.error === 'not_migrated'), told.map((r) => [r.status, r.json]));
+  cur.kill();
+  await sleep(400);
+  fs.rmSync(odd, { recursive: true, force: true });
+  cur = instances.old;
+  stage = stages.find((s) => s.stage === '3-old');
+
   // ---- 4. This build again: no stale grant, consent only lowered, limits kept.
   await serve('new', '4-new');
   const reguard = await guard(base('direct'), expanded);
@@ -369,20 +400,19 @@ try {
   for (const route of ROUTES) {
     const c = teams[route];
     const k = c.keys;
-    const pot = name(route, 'pot');
     const report = await ok(system(base(route), 'spend', c.acct, { by: 'olivia' }), 'spend');
     const m = Object.fromEntries(report.members.map((x) => [x.user, x]));
     const r = {
-      ana: await burst(route, c.acct, k.ana, 'ana', `${route}-f-ana`, { owner: k.olivia, pot }),
-      zed: await burst(route, c.acct, k.zed, 'zed', `${route}-f-zed`, { owner: k.olivia, pot }),
-      max: await burst(route, c.acct, k.max, 'max', `${route}-f-max`, { owner: k.olivia, pot }),
-      mia: await burst(route, c.acct, k.mia, 'mia', `${route}-f-mia`, { owner: k.olivia, pot }),
+      ana: await burst(route, c.acct, k.ana, 'ana', `${route}-f-ana`, { owner: k.olivia }),
+      zed: await burst(route, c.acct, k.zed, 'zed', `${route}-f-zed`, { owner: k.olivia }),
+      max: await burst(route, c.acct, k.max, 'max', `${route}-f-max`, { owner: k.olivia }),
+      mia: await burst(route, c.acct, k.mia, 'mia', `${route}-f-mia`, { owner: k.olivia }),
       owner: await burst(route, c.acct, k.olivia, 'olivia', `${route}-f-owner`, { owner: k.olivia }),
       early: await burst(route, name(route, 'early'), teams[`early-${route}`], 'eve', `${route}-f-early`, { owner: teams[`early-${route}`] }),
     };
     await ok(system(base(route), 'members/burst', c.acct, { by: 'olivia', user: 'ana', granted: true }), 'regrant ana');
-    r.ana_fresh = await burst(route, c.acct, k.ana, 'ana', `${route}-f-ana2`, { owner: k.olivia, pot });
-    const retry = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia, pot });
+    r.ana_fresh = await burst(route, c.acct, k.ana, 'ana', `${route}-f-ana2`, { owner: k.olivia });
+    const retry = await burst(route, c.acct, k.mia, 'mia', `${route}-p1`, { owner: k.olivia });
     const s = await ledger(route, c.acct);
     results.forward[route] = { ...r, jobs: m.max?.jobs, grants: Object.fromEntries(report.members.map((x) => [x.user, x.may_burst])) };
     const denied = (b) => b.status === 429 && b.reason === 'burst_not_permitted' && b.supplier === 0;
@@ -407,9 +437,8 @@ try {
     for (const route of ROUTES) {
       const c = teams[route];
       const k = c.keys;
-      const pot = name(route, 'pot');
-      const mia = await burst(route, c.acct, k.mia, 'mia', `${route}-m${i}-mia`, { owner: k.olivia, pot });
-      const max = await burst(route, c.acct, k.max, 'max', `${route}-m${i}-max`, { owner: k.olivia, pot });
+      const mia = await burst(route, c.acct, k.mia, 'mia', `${route}-m${i}-mia`, { owner: k.olivia });
+      const max = await burst(route, c.acct, k.max, 'max', `${route}-m${i}-max`, { owner: k.olivia });
       const fresh = await burst(route, name(route, 'fresh'), teams[`fresh-${route}`], 'fay', `${route}-m${i}-fresh`, { owner: teams[`fresh-${route}`] });
       const b = await baseCall(route, c.acct, k.max, `${route}-m${i}-base`);
       if (build === 'old') {
