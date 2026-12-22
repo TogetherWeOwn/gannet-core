@@ -48,6 +48,9 @@ GitHub Actions runs `scripts/check.sh` as the check `gannet-core-check` on every
 merge queue group and push to `main`. It has no path filter, so a change to issue forms alone
 still gets the check.
 
+The check `gannet-replay` runs when the library or the gateway changes. It replays simulated
+customers against an independent ledger. See [the replay](crates/gateway/REPLAY.md).
+
 ## Contract package
 
 `@gannet/contract` is the OpenAPI document, TypeScript types, decoders and fetch client for the

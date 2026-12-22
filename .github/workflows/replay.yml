@@ -1,0 +1,44 @@
+name: replay
+
+on:
+  pull_request:
+    paths: ['src/**', 'crates/gateway/**', '.github/workflows/replay.yml']
+  push:
+    branches: [main]
+    paths: ['src/**', 'crates/gateway/**', '.github/workflows/replay.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  gannet-replay:
+    name: gannet-replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install worker-build 0.8.7
+        working-directory: crates/gateway
+        run: cargo install worker-build --version 0.8.7 --locked
+      - name: Build the Worker
+        working-directory: crates/gateway
+        run: worker-build --release && npm ci
+      # crates/gateway/REPLAY.md has the replay of 1,000,000 requests, which needs a larger machine.
+      - name: Replay 20,000 requests against the independent ledger
+        working-directory: crates/gateway
+        run: node replay/replay.mjs --requests 20000
+      - name: Catch every planted accounting error
+        working-directory: crates/gateway
+        run: node replay/planted.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: replay-reports
+          path: |
+            crates/gateway/target/replay/report.json
+            crates/gateway/target/planted/planted.json
