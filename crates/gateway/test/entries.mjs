@@ -14,8 +14,9 @@ export function published(read = (file) => fs.readFileSync(new URL('../src/' + f
   const unread = [];
   const list = (text, name) => {
     const body = text.match(new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\];`))?.[1];
-    if (body == null) unread.push(`list ${name}`);
-    return [...(body ?? '').replace(/\/\/.*$/gm, '').matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+    const names = [], rest = body?.replace(/\/\/.*$/gm, '').replace(/"([^"]*)"/g, (_, op) => (names.push(op), '')).replace(/[\s,]/g, '');
+    if (rest !== '') unread.push(`list ${name}: ${rest}`);
+    return names;
   };
   for (const op of [...list(lib, 'SYSTEM_OPS'), ...list(lib, 'SYNTHETIC_OPS')]) routes.add('/system/' + op);
   for (const path of list(read('web.rs'), 'OPS')) routes.add(path);

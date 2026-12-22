@@ -13,8 +13,15 @@ const hex = (n) => crypto.randomBytes(n).toString('hex');
 const text = (body) => (body == null ? '' : JSON.stringify(body));
 const U = Object.fromEntries(['alice', 'bob', 'carol', 'olive', 'opal', 'mallory', 'ned', 'nobody'].map((n) => [n, 'usr_' + n]));
 const LATE = 310_000;
+const PLAN = { seat_price: '250.000000000000', members: 1, purchased: 1, burst_enabled: false, burst_cap: ZERO };
 /// Long enough for a try to use its own rate window on the controlled clock.
 let minute = 200_000_000;
+
+const sure = async (call, what) => {
+  const r = await call;
+  if (r.status !== 200) throw new Error(`${what}: ${r.status} ${r.text}`);
+  return r.json;
+};
 
 /// All rows of all objects, read outside the runtime. `read` gives what changed since the last time.
 class Store {
@@ -49,15 +56,9 @@ class Store {
 
 /// Customer A has two people with items, a third member, two who left and a reset sign-in. Customer B is a stranger.
 export async function world(t, base, n) {
-  const w = { base, a: `iso_${n}_a`, b: `iso_${n}_b`, none: `iso_${n}_x`, empty: `iso_${n}_e`, pot: 'burst', name: `Quiet Harbor ${n}`, keys: {}, spoken: new Set(), jobs: 0 };
-  w.plan = { seat_price: '250.000000000000', members: 1, purchased: 1, burst_enabled: false, burst_cap: ZERO };
+  const w = { base, a: `iso_${n}_a`, b: `iso_${n}_b`, none: `iso_${n}_x`, empty: `iso_${n}_e`, pot: 'burst', name: `Quiet Harbor ${n}`, plan: PLAN, keys: {}, spoken: new Set(), jobs: 0 };
   w.prompt = `When does the harbor open? ${CANARY}`;
   w.fresh = (kind) => `${kind}-${n}-${String((w.jobs += 1)).padStart(6, '0')}`;
-  const sure = async (call, what) => {
-    const r = await call;
-    if (r.status !== 200) throw new Error(`${what}: ${r.status} ${r.text}`);
-    return r.json;
-  };
   const on = (account) => (op, body) => sure(system(base, op, account, body), op);
   const A = on(w.a), B = on(w.b);
   const issue = (to, by, scope = 'all') => to('keys/issue', { by: U[by], scope }).then((k) => k.token);
@@ -311,12 +312,47 @@ export async function t5_entry_points(t) {
   const reached = [];
   for (const op of internal) {
     const body = { request: 'x', epoch: 1, nonce: hex(16), op: 'create' };
-    const tries = [system(base, op, account, body), web(base, op, account, { by: U.alice, generation: '0' }), request('POST', `${base}/v1/${op}`, { authorization: `Bearer ${json.token}` }, text(body))];
-    for (const r of await Promise.all(tries)) if (r.status !== 404 || JSON.parse(r.text).error !== 'no_route') reached.push([op, r.status]);
+    const doors = {
+      system: system(base, op, account, body), web: web(base, op, account, { by: U.alice, generation: '0' }),
+      key: request('POST', `${base}/v1/${op}`, { authorization: `Bearer ${json.token}` }, text(body)),
+    };
+    for (const [door, r] of await Promise.all(Object.entries(doors).map(async ([name, reply]) => [name, await reply]))) {
+      if (r.status !== 404 || JSON.parse(r.text).error !== 'no_route') reached.push([op, door, r.status]);
+    }
   }
   // The bearer door has its own words for three of them, with other methods or paths.
   const own = new Set(ENTRIES.filter((e) => e.door === 'key').map((e) => pathOf(e.route)));
-  t.check('no operation of an object is a route', reached.every(([op]) => own.has('/v1/' + op) || own.has(`/v1/${op}/`)), reached);
+  t.check('no operation of an object is a route', reached.every(([op, door]) => door === 'key' && (own.has('/v1/' + op) || own.has(`/v1/${op}/`))), reached);
+}
+
+/// Someone who was an owner and came back as a member. An old Stop is still theirs, so it gets its answer again, but
+/// that answer must not show the other member's job any more.
+export async function t5_former_owner(t) {
+  const base = t.base(), account = t.acct('former');
+  const on = (op, body) => sure(system(base, op, account, body), op);
+  const join = async (user, role) => {
+    await on('members/add', { by: U.alice, user: U[user], role });
+    return (await on('keys/issue', { by: U[user], scope: 'all' })).token;
+  };
+  const call = (token, body, query = '') => request(body ? 'POST' : 'GET', `${base}/v1/computers${query}`, { authorization: `Bearer ${token}` }, text(body));
+  const create = { op: 'create', size: 'default', seconds: 3600, max_fee: ZERO }, stop = { request: 'opal-stop', action: { op: 'stop', source: 'bob-box' } };
+  const jobs = (r) => r.status === 200 && JSON.parse(r.text).runs.map((run) => run.id).join();
+  await on('create', { kind: 'team', owner: U.alice, name: 'Former' });
+  await on('plan', PLAN);
+  await on('ledger/credit', { event: 'grant', credit: { source: 'monthly', amount: '100.000000000000' } });
+  await on('computers/control', { at: 100 });
+  const bob = await join('bob', 'member'), owner = await join('opal', 'owner');
+  await sure(call(bob, { request: 'bob-box', action: create }), 'computers');
+  const bound = '?max_bytes=65536', first = await call(owner, stop, bound);
+  t.check('an owner stops the job of a member and sees it', jobs(first) === 'bob-box', [first.status, first.text]);
+  await on('members/remove', { by: U.alice, user: U.opal });
+  const opal = await join('opal', 'member'), before = (await call(bob)).text;
+  for (const query of ['', bound]) {
+    const again = await call(opal, stop, query);
+    t.check(`the old Stop shows a member no job of another${query}`, jobs(again) === '' && !again.text.includes('bob-box'), [again.status, again.text]);
+  }
+  const after = await call(bob);
+  t.check('the job is as it was', jobs(after) === 'bob-box' && after.text === before, [before, after.text]);
 }
 
 /// The same build outside synthetic mode: the routes of that mode are gone for the right person too, and no other is.
