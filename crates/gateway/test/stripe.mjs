@@ -1043,9 +1043,23 @@ async function abandoned(makeOwner) {
   const row = tag => ({ ...plans[0], tag: 'seat_' + tag });
   const teams = ['unsent', 'unheard', 'uncleaned', 'late', 'stocked', 'next', 'kept', 'away', 'bought', 'buyer'];
   const pass = async () => false;
+  // The pool asks again and again on its own time. So that no time decides here, the relay loses each of its
+  // questions, and no seat becomes free by itself. A case names the account whose answer comes through.
+  // What happens to a question is settled once, on its way there, also if the case goes on meanwhile.
+  const asks = new Map(teams.map(tag => [accountFor(row(tag)), { lose: 'question', question: 0, answer: 0 }])), ask = tag => asks.get(accountFor(row(tag)));
+  const relay = async ({ op, name, when }) => {
+    if (op !== 'billing/close-checkout') return null;
+    const its = asks.get(name);
+    if (when === 'before') its.now = its.lose;
+    const lost = its.now === (when === 'before' ? 'question' : 'answer');
+    if (lost) its[its.now]++;
+    return lost;
+  };
   let interrupt = pass;
-  const seatCheck = 400;
-  const rt = runtime(plans.map(p => p.tier), teams.map(tag => accountFor(row(tag))), { interrupt: call => interrupt(call), seatCheck });
+  const rt = runtime(plans.map(p => p.tier), teams.map(tag => accountFor(row(tag))), { interrupt: async call => await relay(call) ?? interrupt(call), seatCheck: 400 });
+  // The limit only ends a run in which it never happens.
+  const until = async (done, what) => { for (const end = Date.now() + 30_000; !await done(); await sleep(20)) assert(Date.now() < end, what); };
+  const lost = async (tag, kind = 'question', times = 2) => { const its = ask(tag), before = its[kind]; its.lose = kind; await until(() => its[kind] >= before + times, 'the pool stopped asking ' + tag); };
   const purchase = { kind: 'subscribe', tier: plans[0].tier, seats: 1 };
   try {
     await rt.start();
@@ -1057,6 +1071,7 @@ async function abandoned(makeOwner) {
       const action = { op: 'checkout', key: randomUUID(), purchase, ...confirmed(quote) };
       return () => owners[tag].call(action, revision);
     };
+    const pause = async paused => (await rt.system('billing', 'capacity/pause', { paused })).open;
     const orders = async tag => (await owners[tag].call({ op: 'view' })).invoices.map(i => i.state);
     // Loses one call of this account. With `hold`, the call waits for it instead.
     const at = (tag, op, when, { hold, after = 0 } = {}) => {
@@ -1071,7 +1086,7 @@ async function abandoned(makeOwner) {
         };
       });
     };
-    const settled = () => sleep(seatCheck * 3);
+    const freed = async (tag, why) => { ask(tag).lose = null; await until(async () => await pool() === 0, why); };
 
     // The reservation is the last thing that happened.
     for (const [tag, op, when] of [['unsent', 'billing/owner', 'before'], ['stocked', 'inventory/apply', 'after']]) {
@@ -1082,8 +1097,8 @@ async function abandoned(makeOwner) {
       await assert.rejects(next());
       assert.equal(await pool(), 1);
       await rt.reopen();
-      await settled();
-      assert.equal(await pool(), 0, tag + ' still holds the last seat');
+      assert.equal(await pool(), 1);
+      await freed(tag, tag + ' still holds the last seat');
       assert.deepEqual(await orders(tag), []);
       await assert.rejects(checkout());
       assert.equal(await pool(), 0);
@@ -1101,8 +1116,7 @@ async function abandoned(makeOwner) {
     await refused;
     interrupt = pass;
     assert.equal(await pool(), 1);
-    await settled();
-    assert.equal(await pool(), 0, 'a refused checkout still holds the last seat');
+    await freed('uncleaned', 'a refused checkout still holds the last seat');
 
     // No answer from the account is no evidence. The seat stays reserved until there is one.
     const late = await confirm('late'), next = await confirm('next');
@@ -1110,15 +1124,13 @@ async function abandoned(makeOwner) {
     const started = at('late', 'billing/owner', 'before', { hold });
     const overtaken = assert.rejects(late());
     await started;
-    for (const when of ['after', 'before']) {
-      let asked = 0;
-      interrupt = async call => call.op === 'billing/close-checkout' && call.name === accountFor(row('late')) && call.when === when && ++asked > 0;
-      await settled();
-      await assert.rejects(next());
-      assert(asked > 1, 'the pool stopped asking');
-    }
     interrupt = pass;
-    await settled();
+    for (const kind of ['answer', 'question']) {
+      await lost('late', kind);
+      await assert.rejects(next());
+      assert.equal(await pool(), 1);
+    }
+    await freed('late', 'an answered checkout still holds the last seat');
     // Another account takes the seat, and only then does the old request arrive.
     await next();
     go();
@@ -1133,7 +1145,9 @@ async function abandoned(makeOwner) {
     await assert.rejects(kept());
     interrupt = pass;
     await rt.reopen();
-    await settled();
+    // The pool has heard of the order once no checkout is open there.
+    ask('kept').lose = null;
+    await until(async () => await pause(false) === 0, 'a sold seat stays an open checkout');
     await assert.rejects((await confirm('uncleaned'))());
     await kept();
     assert.deepEqual([await orders('kept'), await pool(2)], [['pending'], 2]);
@@ -1142,23 +1156,23 @@ async function abandoned(makeOwner) {
     // A previous Worker cannot finish a checkout. Before one may serve, the pool has to be paused
     // and show that no checkout is open. Two accounts do not answer, and only one of them bought.
     const guard = status => rt.system('billing', 'capacity/guard', {}, status);
-    const pause = async paused => (await rt.system('billing', 'capacity/pause', { paused })).open;
     await pool(5);
     const [away, bought, buyer] = await Promise.all(['away', 'bought', 'buyer'].map(confirm));
     const silent = { [accountFor(row('away'))]: 'before', [accountFor(row('bought'))]: 'after' };
-    interrupt = async ({ op, name, when }) => name in silent && (op === 'billing/close-checkout' || (op === 'billing/owner' && when === silent[name]));
+    interrupt = async ({ op, name, when }) => op === 'billing/owner' && when === silent[name];
     for (const checkout of [away, bought]) await assert.rejects(checkout());
     assert.equal((await guard(409)).error, 'seat_checkouts_not_paused');
     assert.equal(await pause(true), 2);
     for (let n = 0; n < 3; n++) {
-      await settled();
+      await Promise.all(['away', 'bought'].map(tag => lost(tag)));
       assert.equal((await guard(409)).error, 'seat_checkouts_open');
       await rt.reopen();
     }
     await assert.rejects(buyer());
     assert.equal(await pause(true), 2);
     interrupt = pass;
-    await settled();
+    for (const tag of ['away', 'bought']) ask(tag).lose = null;
+    await until(async () => await pause(true) === 0, 'an answered checkout stays open');
     assert.deepEqual([await pause(true), await orders('away'), await orders('bought'), await pool(5)], [0, [], ['pending'], 3]);
     assert.equal((await guard()).guarded, true);
     // An earlier Worker resumes the pool and sells a seat. The pool stays paused and sells none.
