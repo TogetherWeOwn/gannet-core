@@ -1,12 +1,12 @@
 // Private in-process gateway. The only processor binding is a read-only record map.
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { cpSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { listing, migrate as migrateAll } from './migration.mjs';
+import { adoptAll, listing, migrate as migrateAll } from './migration.mjs';
 import { movementsOf } from './stripe-fixtures.mjs';
 
 const build = resolve(import.meta.dirname, '../build');
@@ -201,6 +201,25 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     assert.equal(found, statements.length);
     if (!loaded) await start();
   }
+  // The whole stored object of one account, as a copy. Given back, it takes the place of the present one.
+  async function copy(account, earlier) {
+    await stop();
+    let found;
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite')).map(f => join(storage, f))) {
+      const db = new DatabaseSync(file);
+      try {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'access_account'").get() || db.prepare('SELECT account FROM access_account').get()?.account !== account) continue;
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      } finally { db.close(); }
+      found = readFileSync(file);
+      if (!earlier) continue;
+      for (const rest of ['-wal', '-shm']) rmSync(file + rest, { force: true });
+      writeFileSync(file, earlier);
+    }
+    assert(found, account);
+    await start();
+    return found;
+  }
   // The stored objects that refuse everything an earlier Worker would write. It knows nothing of the claim.
   async function closed() {
     await stop();
@@ -266,8 +285,9 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     return r.json();
   }
   const system = (account, op, data = {}, status = 200) => signed('/system/' + op, systemKey, account, data, status);
-  // The whole first migration of what is stored.
-  const migrate = () => migrateAll(join(storage, 'do'), (op, data) => signed('/system/' + op, systemKey, 'term', data));
+  // The whole migration of what is stored, and only its adoptions.
+  const registry = (op, data) => signed('/system/' + op, systemKey, 'term', data);
+  const migrate = () => migrateAll(join(storage, 'do'), registry), adopt = () => adoptAll(join(storage, 'do'), registry);
   // The operator's listing of what is stored now.
   const inventory = (accounts, status) => {
     const stored = listing(join(storage, 'do')), ids = binding => stored.filter(o => o.binding === binding).map(o => o.id);
@@ -326,5 +346,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, deploy, forget, forge, migrate, inventory, closed, stored, close, system, web, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, deploy, forget, forge, copy, adopt, migrate, inventory, closed, stored, close, system, web, user, owner, publish, send, records };
 }

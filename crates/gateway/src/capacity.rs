@@ -631,7 +631,6 @@ impl Capacity {
                 })?;
                 return Ok(json(200, &verdict)?);
             }
-            "term/stop" => writer::stop(&self.state, serde_json::from_str(body)?)?,
             "term/release" => {
                 writer::release(&self.state, serde_json::from_str(body)?, move |sql| {
                     if !stored(sql)? {

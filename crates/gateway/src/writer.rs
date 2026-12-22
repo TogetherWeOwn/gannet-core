@@ -381,34 +381,6 @@ pub fn verify(
     Ok(Verdict::Differs(books))
 }
 
-/// The end of one term's work, before any store goes back to the Worker from before billing.
-#[derive(Serialize, Deserialize)]
-pub struct Stop {
-    pub term: i64,
-    pub closure: i64,
-}
-
-/// Closes the store under a number that nobody admits. So a grant that is still on its way comes too
-/// late.
-pub fn stop(state: &State, order: Stop) -> Result<(), Fail> {
-    let sql = state.storage().sql();
-    transaction(state, move || {
-        if tenure(&sql)?.is_some_and(|known| known.term > order.term) {
-            return Err(term::ENDED);
-        }
-        schema(&sql)?;
-        sql.exec(
-            "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
-             VALUES (1, ?1, '', 0, ?2, random() >> 11, 0)
-             ON CONFLICT (id) DO UPDATE SET term = excluded.term, granted = 0,
-               closure = excluded.closure, claim = excluded.claim, open = 0
-             WHERE open != 2 AND closure < excluded.closure",
-            vec![int(order.term), int(order.closure)],
-        )?;
-        Ok(())
-    })
-}
-
 /// Ends every earlier term in this store, also one that has never written here. It can come late,
 /// twice or after the store has a writer in this term, and then it changes nothing.
 pub fn fence(state: &State, term: i64) -> Result<(), Fail> {

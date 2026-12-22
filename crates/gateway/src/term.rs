@@ -10,11 +10,12 @@
 //! that stops in the middle leaves the rest to the next call. To go back, the other build gets a
 //! higher number. So the same steps serve both directions and a switch that is called off.
 //!
-//! No earlier Worker asks here, so its stores have no record. `term/adopt` closes one store and
-//! compares what it holds with the books that the operator expects. That admits this one closure of
-//! this one store, and there is no other way to admit stored rows. It serves the first migration and
-//! a store that was missed alike. Until `term/inventory` has explained every object that the
-//! platform lists, nobody gets a grant. Nothing turns that back on for all stores at once.
+//! Every term starts closed, and no admission of an earlier one counts. A store can be wrong and still
+//! agree with itself, for example an older copy of it. Only books from elsewhere show that. So
+//! `term/adopt` closes one store and compares what it holds with the books that the operator expects.
+//! That admits this one closure of this one store, and there is no other way to admit stored rows.
+//! It serves the first migration, a switch, a restore and a store that was missed alike. Until
+//! `term/inventory` has explained every object that the platform lists, nobody gets a grant.
 //!
 //! An admission is kept with the operator's books, and a grant carries them. The store compares them
 //! with its rows once more before it serves anybody. A repeated `term/adopt` and each
@@ -32,14 +33,14 @@ use worker::{Env, Response, SqlStorage, State};
 
 use crate::account::{Fail, controlled_clock, json, remember_nonce, transaction};
 use crate::exact::{self, int};
-use crate::writer::{Admission, Closed, Held, Order, Stop, Verdict};
+use crate::writer::{Admission, Closed, Held, Order, Verdict};
 use crate::{CallError, Gate, capacity, inventory};
 
 /// The name of the registry among the pools.
 pub const REGISTRY: &str = "term";
 /// Two builds must not share a number.
-pub const BUILD: &str = "9cac851+term2";
-/// How many stores one call fences, compares, stops or releases at most. The next call goes on.
+pub const BUILD: &str = "9cac851+term3";
+/// How many stores one call fences, compares or releases at most. The next call goes on.
 const BATCH: usize = 500;
 
 pub const ENDED: Fail = Fail::Http(503, "term_ended");
@@ -76,7 +77,7 @@ const SCHEMA: [&str; 4] = [
 enum Phase {
     /// Stores are adopted, and nobody gets a grant.
     Closed,
-    /// Every store that was there is explained. Each one still needs its own admission.
+    /// Every store that was there is explained. One that turns up later needs its own admission.
     Open,
     /// The stores go back to the Worker from before billing. Only a higher term ends that, and it
     /// starts with a new migration.
@@ -395,24 +396,19 @@ const STANDING: &str =
             (SELECT CAST(COUNT(*) AS TEXT) FROM store WHERE admitted IS NULL) AS unreconciled
      FROM registry";
 
-/// Starts `term` if it is higher than the stored one, and tells where it stands. Call this in a
-/// transaction.
+/// Starts `term` if it is higher than the stored one, and tells where it stands. It starts closed, and
+/// each store needs books of its own again. Call this in a transaction.
 fn enter(sql: &SqlStorage, term: i64, build: &str, first: &str) -> Result<Standing, Fail> {
-    let earlier: Vec<Standing> = sql
-        .exec(&format!("{STANDING} WHERE term < ?1"), vec![int(term)])?
-        .to_array()?;
-    if let Some(earlier) = earlier.first() {
-        // A comparison counts only under the build that made it.
-        sql.exec("DELETE FROM compared", None)?;
-        if earlier.phase == Phase::Released {
-            // The Worker from before billing may have changed every store since.
-            sql.exec("UPDATE store SET admitted = NULL, books = NULL", None)?;
-        }
-    }
+    let higher = "WHERE EXISTS (SELECT 1 FROM registry WHERE term < ?1)";
+    sql.exec(&format!("DELETE FROM compared {higher}"), vec![int(term)])?;
+    sql.exec(
+        &format!("UPDATE store SET admitted = NULL, books = NULL {higher}"),
+        vec![int(term)],
+    )?;
     sql.exec(
         "INSERT INTO registry (id, term, build, ready, phase, closures) VALUES (1, ?1, ?2, 0, ?3, 0)
          ON CONFLICT (id) DO UPDATE SET term = excluded.term, build = excluded.build, ready = 0,
-           phase = CASE phase WHEN 'released' THEN 'closed' ELSE phase END
+           phase = 'closed'
          WHERE term < excluded.term",
         vec![int(term), build.into(), first.into()],
     )?;
@@ -450,13 +446,12 @@ impl Registry<'_> {
         })
     }
 
-    /// Sends one message to each store that `rows` selects, in the order of the key.
-    async fn each<T: serde::de::DeserializeOwned>(
+    /// Sends the term to each store that `rows` selects, in the order of the key.
+    async fn each(
         &self,
         rows: &str,
         op: &str,
-        message: &impl Serialize,
-        mut done: impl FnMut(Store, Result<T, CallError>) -> Result<(), Fail>,
+        mut done: impl FnMut(Store, Result<(), CallError>) -> Result<(), Fail>,
     ) -> Result<(), Fail> {
         let sql = self.state.storage().sql();
         let (mut binding, mut name) = (String::new(), String::new());
@@ -479,7 +474,7 @@ impl Registry<'_> {
             };
             binding.clone_from(&store.binding);
             name.clone_from(&store.name);
-            let reply = gate(self.env, &binding, &name)?.call(op, message).await;
+            let reply = gate(self.env, &binding, &name)?.call(op, &self.term).await;
             done(store, reply)?;
         }
         Ok(())
@@ -493,7 +488,7 @@ impl Registry<'_> {
         }
         let sql = self.state.storage().sql();
         let earlier = "term BETWEEN 1 AND ?1 - 1";
-        self.each::<()>(earlier, "term/fence", &self.term, |store, fenced| {
+        self.each(earlier, "term/fence", |store, fenced| {
             if fenced.is_ok() {
                 sql.exec(
                     "UPDATE store SET term = 0
@@ -752,66 +747,44 @@ impl Registry<'_> {
         })
     }
 
-    /// Gives every store back to the Worker from before billing. No store starts from here on. First
-    /// each one stops, so nobody is served here any more when the first one goes back. None comes back
-    /// without a new migration. A store that this Worker cannot read refuses and stays closed to it.
+    /// Gives every store back to the Worker from before billing. That one compares nothing and serves at
+    /// once. So each store has to hold the books that were compared under this number, and nobody was
+    /// served under it. None comes back without a new migration. A store that the other Worker cannot
+    /// read refuses and stays closed to it.
     async fn release(&self) -> Result<Response, Fail> {
-        let stop = self.turn(|sql, now| {
+        let phase = self.turn(|_, now| {
             now.ready()?;
-            if now.phase != Phase::Released {
-                sql.exec("UPDATE registry SET phase = 'released'", None)?;
-                sql.exec("UPDATE store SET term = ?1", vec![int(now.term)])?;
-            }
-            Ok(Stop {
-                term: now.term,
-                closure: next_closure(sql)?,
-            })
+            Ok(now.phase)
         })?;
-        let mut refused = Vec::new();
-        let still = "admitted IS NOT NULL";
-        self.hand_over(
-            still,
-            "term/stop",
-            &stop,
-            "admitted = NULL, books = NULL",
-            &mut refused,
-        )
-        .await?;
-        if self.count(still)? == 0 {
-            self.hand_over(
-                "term = ?1",
-                "term/release",
-                &self.term,
-                "term = 0",
-                &mut refused,
-            )
-            .await?;
+        let uncompared = match phase {
+            Phase::Closed => self.compare().await?,
+            _ => 0,
+        };
+        let refusal = self.turn(move |sql, now| match now.phase {
+            Phase::Open => Err(Fail::Http(409, "still_open")),
+            Phase::Closed if uncompared + now.unreconciled > 0 => {
+                let report = serde_json::json!({
+                    "error": "unreconciled",
+                    "unreconciled": now.unreconciled,
+                    "uncompared": uncompared,
+                });
+                Ok(Some(json(409, &report)?))
+            }
+            Phase::Closed => {
+                sql.exec("UPDATE registry SET phase = 'released'", None)?;
+                Ok(None)
+            }
+            Phase::Released => Ok(None),
+        })?;
+        if let Some(refusal) = refusal {
+            return Ok(refusal);
         }
-        let left = self.count("term > 0")?;
-        self.turn(move |_, now| {
-            let report =
-                serde_json::json!({ "phase": now.phase, "left": left, "refused": refused });
-            Ok(json(if left == 0 { 200 } else { 409 }, &report)?)
-        })
-    }
-
-    /// One step of a release for each store that `rows` selects. `done` is what the registry then
-    /// notes about it.
-    async fn hand_over(
-        &self,
-        rows: &str,
-        op: &str,
-        message: &impl Serialize,
-        done: &str,
-        refused: &mut Vec<Value>,
-    ) -> Result<(), Fail> {
         let sql = self.state.storage().sql();
-        self.each::<()>(rows, op, message, |store, answer| {
-            let Err(error) = answer else {
+        let mut refused = Vec::new();
+        self.each("term = ?1", "term/release", |store, released| {
+            let Err(error) = released else {
                 sql.exec(
-                    &format!(
-                        "UPDATE store SET {done} WHERE binding = ?2 AND name = ?3 AND term = ?1"
-                    ),
+                    "UPDATE store SET term = 0 WHERE binding = ?2 AND name = ?3 AND term = ?1",
                     vec![int(self.term), store.binding.into(), store.name.into()],
                 )?;
                 return Ok(());
@@ -823,22 +796,22 @@ impl Registry<'_> {
             }));
             Ok(())
         })
-        .await
-    }
-
-    fn count(&self, rows: &str) -> Result<i64, Fail> {
-        #[derive(Deserialize)]
-        struct Count {
-            #[serde(deserialize_with = "exact::de")]
-            n: i64,
-        }
-        let sql = self.state.storage().sql();
-        let count: Count = sql
-            .exec(
-                &format!("SELECT CAST(COUNT(*) AS TEXT) AS n FROM store WHERE {rows}"),
-                None,
-            )?
-            .one()?;
-        Ok(count.n)
+        .await?;
+        self.turn(move |sql, now| {
+            #[derive(Deserialize)]
+            struct Left {
+                #[serde(deserialize_with = "exact::de")]
+                left: i64,
+            }
+            let Left { left } = sql
+                .exec(
+                    "SELECT CAST(COUNT(*) AS TEXT) AS left FROM store WHERE term > 0",
+                    None,
+                )?
+                .one()?;
+            let report =
+                serde_json::json!({ "phase": now.phase, "left": left, "refused": refused });
+            Ok(json(if left == 0 { 200 } else { 409 }, &report)?)
+        })
     }
 }

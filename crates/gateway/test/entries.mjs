@@ -97,7 +97,6 @@ export const SYNTHETIC = new Set([
 ///   writes   the control must change stored data
 ///   status   what the right person gets, if that isn't 200
 ///   pot      the shared object that the call names in place of an account
-///   ends     nobody can write a store of this runtime afterwards, so this one comes last
 const key = (name, route, entry) => ({ name, route, door: 'key', ...entry });
 const get = (path) => ({ method: 'GET', path });
 const post = (path, body) => ({ method: 'POST', path, body });
@@ -248,8 +247,8 @@ const BILLING = [
   registry('open', { body: () => ({}), right: ['alice', (r) => r.json?.phase === 'open'] }),
   registry('adopt', { last: true, fresh: true, item: 'store', body: (w, name) => ({ binding: 'ACCOUNT', name, books: null }), writes: true }),
   registry('inventory', { body: () => ({ earlier_stopped: true, accounts: [], objects: { ACCOUNT: [], CAPACITY: [] } }), status: 409, right: ['alice', (r) => r.json?.unnamed?.length > 2] }),
-  registry('release', { last: true, ends: true, body: () => ({}), status: 409, right: ['alice', (r) => r.json?.phase === 'released'], writes: true }),
+  registry('release', { last: true, body: () => ({}), status: 409, right: ['alice', (r) => r.json?.error === 'still_open'] }),
 ];
 
 export const ENTRIES = [...READS, ...POSTS, ...machines(''), ...machines('?max_bytes=65536'), ...WEB, ...SYSTEM, ...POTS, ...NEW, ...BILLING]
-  .sort((a, b) => !!a.last - !!b.last || !!a.ends - !!b.ends);
+  .sort((a, b) => !!a.last - !!b.last);

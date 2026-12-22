@@ -7,7 +7,7 @@ import path from 'node:path';
 import { body, last, std, usd, pico } from './cases.mjs';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
-import { migrate } from './migration.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { ask, streamed } from './prompt.mjs';
 import { reply, startProvider } from './provider.mjs';
 import { CANARY, PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system, user } from './runtime.mjs';
@@ -32,14 +32,16 @@ const start = async (old, vars) => {
 };
 /// The previous Worker writes no store that this build has closed, and this build none that the other one may have changed.
 const registry = async (op, input) => { const r = await system(base(), op, 'term', input); return { status: r.status, body: r.json }; };
-const adopt = async () => {
+const adopt = async (all = migrate) => {
   term += 1;
   await start(false);
   assert.equal((await user(base(), '/v1/balance', token, null, 'GET')).status, 503);
-  await migrate(path.join(persist, 'v3', 'do'), registry);
+  await all(path.join(persist, 'v3', 'do'), registry);
 };
 const release = async () => {
   assert.equal((await system(base(), 'capacity/pause', 'billing', { paused: true })).status, 200);
+  await halt();
+  await adopt(adoptAll);
   assert.deepEqual(await registry('term/release', {}), { status: 200, body: { phase: 'released', left: 0, refused: [] } });
 };
 const get = async (target) => {

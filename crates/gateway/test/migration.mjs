@@ -19,6 +19,8 @@ export function booksOf(db) {
     const least = limits.map(l => l.cap).sort((a, b) => a < b ? -1 : 1)[0];
     const billing = JSON.parse(rows('gateway_meta').find(r => r.k === 'billing')?.v ?? 'null');
     const orders = Object.values(billing?.orders ?? {}), paid = orders.filter(o => o.payment);
+    // The rows alone do not say what an order under review is about. Take that from the processor's statement.
+    const clear = orders.every(({ invoice, processor_returned: returned, refunds_seen: seen }) => invoice.state !== 'review' && !Object.keys(seen ?? {}).length && pico(returned ?? '0') <= pico(invoice.refund));
     return {
       account: rows('access_account')[0]?.account ?? null, members: String(rows('member').filter(m => m.active).length),
       seats: plan ? String(plan.purchased) : null, burst: limits.length && limits.every(l => l.enabled) ? String(least) : null,
@@ -28,6 +30,7 @@ export function booksOf(db) {
       billing: billing && {
         revision: String(billing.revision), gross: sum(paid, o => pico(o.invoice.due)),
         fees: sum(paid, o => pico(o.payment.fee)), refunds: sum(orders, o => pico(o.invoice.refund)),
+        pending_net: sum(paid.filter(o => !o.invoice.settled), o => pico(o.invoice.due) - pico(o.payment.fee)), suspense: clear ? '0' : null, disputed: clear ? '0' : null,
       },
     };
   }
@@ -66,10 +69,10 @@ export function listing(directory) {
   } finally { rmSync(copy, { recursive: true, force: true }); }
 }
 
-// Adopts every stored account and the pools, then shows the whole listing. `ask(op, body)` sends a
-// signed call to the registry. A pool does not store its name, so its books only have to be among
-// the stored ones.
-export async function migrate(directory, ask, pools = ['billing', 'burst']) {
+// Adopts every stored account and the pools, and gives the names of the accounts. That is all a
+// release needs. `ask(op, body)` sends a signed call to the registry. A pool does not store its name,
+// so its books only have to be among the stored ones.
+export async function adoptAll(directory, ask, pools = ['billing', 'burst']) {
   const stored = listing(directory), adopt = async (binding, name, books) => ask('term/adopt', { binding, name, books });
   const accounts = stored.filter(o => o.binding === 'ACCOUNT').map(o => o.books);
   for (const books of accounts) assert.equal((await adopt('ACCOUNT', books.account, books)).status, 200, books.account);
@@ -80,13 +83,19 @@ export async function migrate(directory, ask, pools = ['billing', 'burst']) {
     if (headroom || seats?.limit) assert(stored.some(o => JSON.stringify(o.books) === JSON.stringify(books)), name);
     assert.equal((await adopt('CAPACITY', name, books)).status, 200, name);
   }
+  return accounts.map(b => b.account);
+}
+
+// The same, and then the whole listing. That opens the stores.
+export async function migrate(directory, ask, pools) {
+  const names = await adoptAll(directory, ask, pools);
   const ids = binding => listing(directory).filter(o => o.binding === binding).map(o => o.id);
-  const names = accounts.map(b => b.account), inventory = known => ask('term/inventory', { earlier_stopped: true, accounts: known, objects: { ACCOUNT: ids('ACCOUNT'), CAPACITY: ids('CAPACITY') } });
+  const inventory = known => ask('term/inventory', { earlier_stopped: true, accounts: known, objects: { ACCOUNT: ids('ACCOUNT'), CAPACITY: ids('CAPACITY') } });
   if (names.length) {
     const short = await inventory(names.slice(1));
     assert.deepEqual([short.status, short.body.unnamed?.map(s => s.name)], [409, [names[0]]]);
   }
   const end = await inventory(names);
   assert.deepEqual([end.status, end.body.phase], [200, 'open'], JSON.stringify(end.body));
-  return accounts.length;
+  return names.length;
 }

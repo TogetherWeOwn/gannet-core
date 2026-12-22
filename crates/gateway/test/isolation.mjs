@@ -385,7 +385,7 @@ export async function t5_entry_points_outside_synthetic_mode(t) {
   const w = { base, a: account, keys: { alice: json.token }, fresh: () => 'outside-1' };
   const wrong = [];
   for (const entry of ENTRIES) {
-    const card = entry.door === 'key' ? { token: json.token } : entry.ends ? { flaw: { nonce: 'short' } } : { by: U.alice, generation: '0' };
+    const card = entry.door === 'key' ? { token: json.token } : { by: U.alice, generation: '0' };
     const { r } = await send(w, { ...entry, right: ['alice'] }, card, 'x');
     if ((r.status === 404 && r.json?.error === 'no_route') !== SYNTHETIC.has(pathOf(entry.route))) wrong.push([entry.name, r.status, r.text]);
   }

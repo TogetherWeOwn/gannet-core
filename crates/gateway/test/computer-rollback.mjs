@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
-import { migrate } from './migration.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user, web } from './runtime.mjs';
 
 const old = earlier('0d4dce4c29ba80c5d961220e3b0674fa7fcb8834');
@@ -119,6 +119,14 @@ try {
   const listed = (await dashboard()).requests;
   assert.deepEqual(listed.map(r => r.request),['c','b','a']);
   assert.equal((await system(base(),'capacity/pause','billing',{paused:true})).status,200);
+  assert.equal((await registry('term/release',{})).body.error,'still_open');
+  await halt();
+  rt.vars.WRITER_TERM = '2';
+  await start('wrangler.toml');
+  await get('/v1/balance',503);
+  assert.deepEqual(await registry('term/release',{}),{status:409,body:{error:'unreconciled',unreconciled:3,uncompared:0}});
+  await adoptAll(path.join(persist,'v3','do'),registry);
+  await get('/v1/balance',503);
   assert.deepEqual(await registry('term/release',{}),{status:200,body:{phase:'released',left:0,refused:[]}});
   await halt();
   assert.equal(scan(persist,inventory).ready,true);
@@ -134,7 +142,7 @@ try {
   for (let i = 0; i < 120; i++) await control('ledger/credit',{event:'many-' + i,credit:{source:'wallet',amount:'0.000000000001'}});
   const after = await control('ledger/credit',{event:'after',credit:{source:'wallet',amount:'1.000000000000'}});
   await halt();
-  rt.vars.WRITER_TERM = '2';
+  rt.vars.WRITER_TERM = '3';
   // Every balance starts at the last receipt. One that the entries don't add up to must not come into service.
   rt.persist = path.join(dir,'differs');
   fs.cpSync(persist,rt.persist,{recursive:true});

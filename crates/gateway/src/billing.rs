@@ -169,8 +169,9 @@ fn ledger(sql: &SqlStorage) -> Result<Option<Ledger>, Fail> {
     Ok(Some(Ledger::open(sql, account, 0)?))
 }
 
-/// What the account holds, as an operator can derive it from the books alone. Amounts are whole
-/// picodollars in decimal text, so a comparison is exact.
+/// What the account holds, as an operator can derive it from the books alone. It covers the balance
+/// and every total of `billing/report`. Amounts are whole picodollars in decimal text, so a comparison
+/// is exact.
 pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
     #[derive(Deserialize)]
     struct Row {
@@ -220,6 +221,9 @@ pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
                 "gross": report.gross.pico().to_string(),
                 "fees": report.fees.pico().to_string(),
                 "refunds": report.refunds.pico().to_string(),
+                "pending_net": report.pending_net.pico().to_string(),
+                "suspense": report.suspense_pico.to_string(),
+                "disputed": report.disputed.pico().to_string(),
             })
         }
     };

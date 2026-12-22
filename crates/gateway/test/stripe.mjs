@@ -1300,29 +1300,40 @@ async function migrated(makeOwner) {
     await rt.inventory(accounts);
     await differs({ rt, adopt, credit, paid, plain, books, accounts });
 
-    // Back to the Worker from before billing. It cannot read the managed account, so that one stays closed.
+    // Back to the Worker from before billing. That one compares nothing, so the stores go back only under
+    // a number that has served nobody, and only if all of them agree under it. It cannot read the
+    // managed account, so that one stays closed.
     await rt.system('billing', 'capacity/pause', { paused: true });
+    assert.equal((await rt.system('term', 'term/release', {}, 409)).error, 'still_open');
     for (const account of accounts) await rt.user(account, '/v1/balance');
+    await rt.deploy(2);
+    const refusal = { error: 'unreconciled', unreconciled: 5, uncompared: 0 };
+    assert.deepEqual(await rt.system('term', 'term/release', {}, 409), refusal);
+    await rt.adopt();
+    await rt.forge(plain, ['UPDATE entry SET wallet_available = wallet_available + 1000000000000 WHERE seq = 1', 'UPDATE tenure SET wallet = wallet + 1000000000000']);
+    assert.deepEqual(await rt.system('term', 'term/release', {}, 409), { ...refusal, unreconciled: 1 });
+    await rt.forge(plain, ['UPDATE entry SET wallet_available = wallet_available - 1000000000000 WHERE seq = 1', 'UPDATE tenure SET wallet = wallet - 1000000000000']);
+    assert.deepEqual([await phase(), await rt.closed()], ['closed', [...accounts, 'billing', 'burst'].sort()]);
+    await adopt(plain, { ...books, entries: '2', wallet: '20000000000000' });
     const { left, refused } = await rt.system('term', 'term/release', {}, 409);
     assert.deepEqual([left, refused], [1, [{ binding: 'ACCOUNT', name: paying, error: 'unsafe_downgrade' }]]);
     // The Worker from before billing has no seats, so their tables keep refusing.
-    // Each account was loaded before the call, and none of them answers now. The refused one is no exception.
     for (const account of accounts) assert.deepEqual([(await rt.user(account, '/v1/balance', undefined, 503)).error, (await rt.system(account, 'ledger/state', {}, 503)).error], ['not_migrated', 'not_migrated']);
     assert.deepEqual(await rt.closed(), ['billing', paying]);
     for (const account of accounts) assert.equal((await rt.user(account, '/v1/balance', undefined, 503)).error, 'not_migrated');
     assert.equal((await credit(plain, 'released', 503)).error, 'not_migrated');
-    await rt.deploy(2);
+    await rt.deploy(3);
     assert.equal((await credit(plain, 'released', 503)).error, 'not_migrated');
     await rt.migrate();
     assert.deepEqual(await rt.closed(), [...accounts, 'billing', 'burst'].sort());
     await credit(plain, 'released');
     await paid.compare('paid', true);
-    console.log('M7 migration closed to everyone until both pools and every account agreed. Two missed accounts opened one by one, and a release closed all of it again');
+    console.log('M7 migration closed to everyone until both pools and every account agreed. Two missed accounts opened one by one. A release took no open number and no wrong dollar, and it closed all of it again');
   } finally { await rt.close(); }
 }
 
-// An account asks for its grant, and a release tells it to stop before the answer arrives.
-// It refuses to go back, so nothing else would end what a late grant starts.
+// An account asks for its grant, and the next number starts and gives the stores back before the answer
+// arrives. The account refuses to go back, so nothing else would end what a late grant starts.
 async function overtaken(makeOwner) {
   const row = { ...wallet, tag: 'overtaken' }, account = accountFor(row), tiers = plans.map(p => p.tier);
   const asked = Promise.withResolvers(), released = Promise.withResolvers();
@@ -1334,17 +1345,125 @@ async function overtaken(makeOwner) {
     await pay(first, await begin(first, row, makeOwner));
     await first.user(account, '/v1/balance');
     await first.system('billing', 'capacity/pause', { paused: true });
+    await first.deploy(2);
+    await first.migrate();
     await rt.deploy(2);
     const late = rt.user(account, '/v1/balance', undefined, 503);
     late.catch(() => {}); // Otherwise its failure would hide an earlier one.
     await asked.promise;
-    const { refused } = await rt.system('term', 'term/release', {}, 409);
+    await first.deploy(3);
+    await first.adopt();
+    const { refused } = await first.system('term', 'term/release', {}, 409);
     assert.deepEqual(refused, [{ binding: 'ACCOUNT', name: account, error: 'unsafe_downgrade' }]);
     released.resolve();
-    assert.equal((await late).error, 'stale_writer');
-    assert.equal((await rt.user(account, '/v1/balance', undefined, 503)).error, 'not_migrated');
-    console.log('M7 release before the answer to a grant: the account answered 503 then and later');
+    assert.equal((await late).error, 'term_ended');
+    for (const [side, error] of [[rt, 'term_ended'], [first, 'not_migrated']]) assert.equal((await side.user(account, '/v1/balance', undefined, 503)).error, error);
+    console.log('M7 next number and release before the answer to a grant: the account answered 503 then and later');
   } finally { released.resolve(); try { await rt.close(); } finally { await first.close(); } }
+}
+
+// A store can be wrong and agree with itself. So a higher number serves nobody before every store was
+// compared with books from elsewhere. Here they are worked out by hand from what this test did.
+async function gated(makeOwner) {
+  const row = { ...wallet, tag: 'gate_paid' }, second = { ...wallet, tag: 'gate_again' }, other = { ...plans[0], tag: 'gate_other' };
+  const [paying, plain] = [row, other].map(accountFor), rt = runtime(plans.map(p => p.tier), [paying, plain]);
+  const adopt = (name, books, status, binding = 'ACCOUNT') => rt.system('term', 'term/adopt', { binding, name, books }, status);
+  const credit = (event, status) => rt.system(plain, 'ledger/credit', { event, credit: { source: 'wallet', amount: usd(1000) } }, status);
+  const hold = (account, request, status) => rt.user(account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, status);
+  // Two top-ups of $200 with a fee of $6.10 and a grant of $204 each. The second one is not settled yet. The
+  // revision counts each order, each registration and each notice about money. That makes 5 for the first
+  // one, which hears of its payment twice and of the settlement once, and 3 for the second.
+  const pool = { headroom: null, proof: null, revoked: '0', allocations: '0', allocated: '0' };
+  const books = { account: paying, members: '1', seats: null, burst: null, requests: '0', entries: '2', monthly: '0', monthly_held: '0', wallet: pico(40800), wallet_held: '0',
+    billing: { revision: '8', gross: pico(40000), fees: pico(1220), refunds: '0', pending_net: pico(19390), suspense: '0', disputed: '0' } };
+  const all = () => [['ACCOUNT', paying, books], ['ACCOUNT', plain, { ...books, account: plain, entries: '1', wallet: pico(1000), billing: null }],
+    ['CAPACITY', 'billing', { ...pool, seats: { limit: null, paused: '0', accounts: '1', attempts: '0', reserved: '0' } }], ['CAPACITY', 'burst', pool]];
+  const send = async (list = all()) => { for (const [binding, name, books] of list) await adopt(name, books, 200, binding); };
+  let paid, again;
+  // Everyone who could read or spend. The processor hears that it has to come back.
+  const nobody = async why => {
+    for (const account of [paying, plain]) {
+      for (const r of [await rt.user(account, '/v1/balance', undefined, 503), await hold(account, 'closed', 503), await rt.system(account, 'billing/report', {}, 503)]) assert.equal(r.error, 'not_migrated', why);
+      await assert.rejects(rt.owner(account, makeOwner)({ op: 'view' }), /503/, why);
+    }
+    assert.equal((await credit('closed', 503)).error, 'not_migrated', why);
+    assert.equal((await rt.system('billing', 'capacity/inventory', { seats: 9 }, 503)).error, 'not_migrated', why);
+    await rt.send(again.sale.event, 503);
+  };
+  const served = async (wallet, pending) => {
+    const report = await rt.system(paying, 'billing/report');
+    assert.deepEqual([(await rt.user(paying, '/v1/balance')).wallet, report.gross, report.fees, report.pending_net], [usd(wallet), usd(40000), usd(1220), usd(pending)]);
+  };
+  try {
+    await rt.deploy(1);
+    await rt.migrate();
+    paid = await begin(rt, row, makeOwner);
+    await pay(rt, paid);
+    await open(rt, other, makeOwner);
+    await credit('seed');
+    for (const account of [paying, plain]) await rt.user(account, '/v1/balance');
+    const older = await rt.copy(paying);
+    // `compare` of `begin` knows accounts with one order only.
+    const purchase = { kind: 'topup', amount: usd(second.cents) }, call = rt.owner(paying, makeOwner), { quote, revision } = await call({ op: 'quote', purchase }), key = randomUUID();
+    await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
+    again = { sale: makeSale({ ...second, account: paying, key }) };
+    rt.publish(again.sale);
+    await rt.system(paying, 'billing/stripe-link', again.sale.link);
+    await rt.send(again.sale.event);
+    await served(40800, 19390);
+    const right = await rt.copy(paying);
+
+    // Each change with the books that it leaves. Every one of them agrees with itself.
+    const dollar = 1000000000000, billing = change => ({ ...books, billing: { ...books.billing, ...change } }), wrong = {
+      'a dollar more in a row and in the sum': [{ ...books, wallet: pico(40900) }, () => rt.forge(paying, [`UPDATE entry SET wallet_available = wallet_available + ${dollar} WHERE seq = 2`, `UPDATE tenure SET wallet = wallet + ${dollar}`])],
+      'an older copy of the whole store': [{ ...billing({ revision: '5', gross: pico(20000), fees: pico(610), pending_net: '0' }), entries: '1', wallet: pico(20400) }, () => rt.copy(paying, older)],
+      'another fee of both payments': [billing({ fees: pico(1420), pending_net: pico(19290) }), () => rt.forge(paying, ["UPDATE gateway_meta SET v = replace(v, '6.100000000000', '7.100000000000') WHERE k = 'billing'"])],
+      'a payment that is called settled': [billing({ pending_net: '0' }), () => rt.forge(paying, ["UPDATE gateway_meta SET v = replace(v, '\"settled\":false', '\"settled\":true') WHERE k = 'billing'"])],
+    };
+    let term = 1;
+    for (const [why, [left, change]] of Object.entries(wrong)) {
+      await change();
+      await rt.deploy(++term);
+      await nobody(why);
+      const { error, books: found } = await adopt(paying, books, 409);
+      assert.deepEqual([error, found], ['books_differ', left], why);
+      await send(all().slice(1));
+      const report = await rt.inventory([paying, plain], 409);
+      assert.deepEqual([report.phase, report.complete, report.unreconciled], ['closed', false, [{ binding: 'ACCOUNT', name: paying }]], why);
+      await nobody(why + ', after the listing');
+      // The higher number comes first, and then the right store.
+      await rt.deploy(++term);
+      await rt.copy(paying, right);
+      await nobody(why + ', put back');
+    }
+    // A stop after each step, an account that the list leaves out, and an adoption that nobody sent.
+    for (const [n, body] of all().entries()) {
+      await send([body]);
+      await nobody('after ' + (n + 1) + ' adoptions');
+      if (n < 3) assert.equal((await rt.inventory([paying, plain], 409)).unreconciled.length, 3 - n);
+      await rt.reopen();
+    }
+    assert.deepEqual((await rt.inventory([paying], 409)).unnamed, [{ binding: 'ACCOUNT', name: plain }]);
+    await nobody('one account left out');
+    await send();
+    assert.equal((await rt.inventory([paying, plain])).phase, 'open');
+    // The first answer of everyone is right, and what comes now counts once.
+    await served(40800, 19390);
+    assert.equal((await rt.user(plain, '/v1/balance')).wallet, usd(1000));
+    again.sale.balance.status = 'available';
+    for (let n = 0; n < 2; n++) await rt.send(again.sale.event);
+    await rt.send(notice(again.sale, 'invoice.paid', 'gate_settled'));
+    await hold(paying, 'later');
+    await credit('later');
+    await served(40700, 0);
+    // The next number starts over, also for the stores that agreed. The bodies of before are too old now.
+    await rt.deploy(++term);
+    await nobody('the next number');
+    assert.equal((await adopt(paying, books, 409)).error, 'books_differ');
+    await rt.migrate();
+    await served(40700, 0);
+    console.log('M7 gate wrong stores=' + Object.keys(wrong).length + ' that agree with themselves served nobody. No step, stop or list with a gap opened anything, and the right store opened with its later entries');
+  } finally { await rt.close(); }
 }
 
 // A replaced Worker still runs, and calls that began before the switch reach its objects. Only the
@@ -1463,6 +1582,7 @@ export async function runPaired(makeOwner) {
   await rollback(makeOwner);
   await migrated(makeOwner);
   await overtaken(makeOwner);
+  await gated(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

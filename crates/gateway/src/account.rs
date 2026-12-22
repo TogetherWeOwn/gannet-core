@@ -680,10 +680,6 @@ impl Account {
                     }
                     "term/close" => self.close(serde_json::from_str(body)?),
                     "term/verify" => self.verify(serde_json::from_str(body)?),
-                    "term/stop" => {
-                        writer::stop(&self.state, serde_json::from_str(body)?)?;
-                        Ok(json(200, &())?)
-                    }
                     "term/release" => self.release(serde_json::from_str(body)?, now),
                     _ => Err(Fail::Http(404, "unknown_op")),
                 });

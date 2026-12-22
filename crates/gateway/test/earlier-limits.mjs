@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MODEL, X, body, fund, setPlan, std } from './cases.mjs';
+import { adoptAll } from './migration.mjs';
 import { startProvider } from './provider.mjs';
 import { PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system } from './runtime.mjs';
 
@@ -30,8 +31,13 @@ try {
   await chat(t.base(), account, body('cut'), { scenario: std({ chunks: 6, tool_call_at: 2, die_after: 3 }) });
   // An earlier Worker may write only to stores that this build has given back.
   assert.equal((await system(t.base(), 'capacity/pause', 'billing', { paused: true })).status, 200);
-  const released = await system(t.base(), 'term/release', 'term', {});
-  assert.deepEqual([released.status, released.json], [200, { phase: 'released', left: 0, refused: [] }]);
+  rt.kill();
+  await sleep(450);
+  rt.vars.WRITER_TERM = '2';
+  await rt.start();
+  const registry = async (op, input) => { const r = await system(t.base(), op, 'term', input); return { status: r.status, body: r.json }; };
+  await adoptAll(path.join(rt.persist, 'v3', 'do'), registry);
+  assert.deepEqual(await registry('term/release', {}), { status: 200, body: { phase: 'released', left: 0, refused: [] } });
   rt.kill();
   await sleep(450);
 
