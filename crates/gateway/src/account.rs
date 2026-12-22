@@ -408,6 +408,7 @@ impl Fail {
                     LedgerError::Overflow => (422, "overflow"),
                     LedgerError::UnsafeInteger => (422, "unsafe_integer"),
                     LedgerError::BillingReconciliation => (409, "billing_reconciliation"),
+                    LedgerError::BooksDiffer => (409, "books_differ"),
                     LedgerError::WrongAccount => (403, "wrong_account"),
                     LedgerError::Invariant | LedgerError::Storage(_) => (500, "storage"),
                     _ => (400, "invalid_request"),
@@ -482,7 +483,11 @@ impl DurableObject for Account {
 
     async fn alarm(&self) -> worker::Result<Response> {
         let next = match self.open(false).await {
-            Ok(true) => self.recover_expired(),
+            Ok(true) => match self.recover_expired() {
+                // Nothing is written from a wrong balance. The alarm waits until the rows agree.
+                Err(Fail::Ledger(LedgerError::BooksDiffer)) => Ok(Some(self.now() + CLOSED_MS)),
+                next => next,
+            },
             Ok(false) => Ok(None),
             // The work waits for the deployment that may write, so the alarm has to stay set.
             Err(_) => Ok(Some(self.now() + CLOSED_MS)),
@@ -521,10 +526,12 @@ impl Account {
     /// Makes this object the writer of its store and tells whether there is one. Only `create` may
     /// start a new one. A call for an unknown account leaves nothing behind.
     async fn open(&self, create: bool) -> Result<bool, Fail> {
+        let sql = self.sql();
         if self.claim.get() != 0 {
+            // A read needs the claim too. Another writer, a closure or a release may have ended it.
+            writer::check(&sql, self.claim.get())?;
             return Ok(true);
         }
-        let sql = self.sql();
         if stored(&sql)? {
             if billing::load(&sql)?.is_some() && !crate::synthetic(&self.env) {
                 return Err(Fail::Http(503, "sandbox_required"));
@@ -535,7 +542,8 @@ impl Account {
         let grant = writer::admit(&self.state, &self.env, "ACCOUNT", stored(&sql)?).await?;
         let claim = transaction(&self.state, move || {
             let stored = stored(&sql)?;
-            writer::claim(&sql, &grant, stored, writer::ACCOUNT, || {
+            let differs = |against: writer::Against| billing::differs(&sql, &against);
+            writer::claim(&sql, &grant, stored, writer::ACCOUNT, differs, || {
                 if !stored {
                     let access_schema = access::schema();
                     for part in [M1_SCHEMA, &access_schema, GATEWAY_SCHEMA] {
@@ -547,6 +555,7 @@ impl Account {
                         "INSERT INTO gateway_meta (k, v) VALUES ('schema', ?1)",
                         vec![SCHEMA_VERSION.into()],
                     )?;
+                    billing::count(&sql)?;
                 }
                 access::upgrade(&sql)
             })
@@ -564,6 +573,7 @@ impl Account {
             let layout = || {
                 if stored {
                     access::upgrade(&sql)?;
+                    billing::count(&sql)?;
                 }
                 Ok(stored)
             };
@@ -571,6 +581,16 @@ impl Account {
             writer::close(&sql, &order, stored, writer::ACCOUNT, layout, books)
         })?;
         Ok(json(200, &closed)?)
+    }
+
+    /// Reads the rows of the account again and closes it if they disagree with its admission.
+    fn verify(&self, admission: writer::Admission) -> Result<Response, Fail> {
+        let sql = self.sql();
+        let verdict = transaction(&self.state, move || {
+            let differs = |against: writer::Against| billing::differs(&sql, &against);
+            writer::verify(&sql, &admission, stored(&sql)?, differs)
+        })?;
+        Ok(json(200, &verdict)?)
     }
 
     /// Gives the account back to the Worker from before billing, if that one can read it.
@@ -652,12 +672,22 @@ impl Account {
         let now = self.now();
         match op {
             // Only the registry of terms calls these. They have no system or bearer route.
-            "term/fence" => {
-                writer::fence(&self.state, serde_json::from_str(body)?)?;
-                return Ok(json(200, &())?);
+            op if op.starts_with("term/") => {
+                return writer::obey(&self.state, &self.claim, || match op {
+                    "term/fence" => {
+                        writer::fence(&self.state, serde_json::from_str(body)?)?;
+                        Ok(json(200, &())?)
+                    }
+                    "term/close" => self.close(serde_json::from_str(body)?),
+                    "term/verify" => self.verify(serde_json::from_str(body)?),
+                    "term/stop" => {
+                        writer::stop(&self.state, serde_json::from_str(body)?)?;
+                        Ok(json(200, &())?)
+                    }
+                    "term/release" => self.release(serde_json::from_str(body)?, now),
+                    _ => Err(Fail::Http(404, "unknown_op")),
+                });
             }
-            "term/close" => return self.close(serde_json::from_str(body)?),
-            "term/release" => return self.release(serde_json::from_str(body)?, now),
             "nonce" => return self.nonce(account, body, now).await,
             "create" => return self.create(account, body, now).await,
             _ => {}

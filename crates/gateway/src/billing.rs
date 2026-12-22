@@ -15,6 +15,7 @@ use worker::{SqlStorage, SqlStorageValue};
 use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
 use crate::ledger::{Ledger, LedgerError};
+use crate::writer::{Against, SUMS};
 
 const VERSION: &str = "2+billing-v1";
 /// A processor purchase is registered. An earlier Worker would take less for proof about a refund,
@@ -153,6 +154,21 @@ pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
+/// The ledger of the account. None if nobody owns it yet.
+fn ledger(sql: &SqlStorage) -> Result<Option<Ledger>, Fail> {
+    #[derive(Deserialize)]
+    struct Owner {
+        account: AccountId,
+    }
+    let owner: Vec<Owner> = sql
+        .exec("SELECT account FROM access_account", None)?
+        .to_array()?;
+    let Some(Owner { account }) = owner.first() else {
+        return Ok(None);
+    };
+    Ok(Some(Ledger::open(sql, account, 0)?))
+}
+
 /// What the account holds, as an operator can derive it from the books alone. Amounts are whole
 /// picodollars in decimal text, so a comparison is exact.
 pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
@@ -182,9 +198,8 @@ pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
     let mut books: Value = serde_json::from_str(&row.books)?;
     // The balance that is served starts at a stored sum. Where the entries add up to another one, the
     // books name it, and no backup agrees with them.
-    if let Some(account) = books["account"].as_str() {
-        let account = AccountId::parse(account).map_err(|_| Fail::Http(503, "schema_mismatch"))?;
-        let served = Ledger::open(sql, &account, 0)?.balance().ok();
+    if let Some(ledger) = ledger(sql)? {
+        let served = ledger.recorded().ok().map(|(balance, _)| balance);
         let entries = [
             books["monthly"].clone(),
             books["wallet"].clone(),
@@ -209,6 +224,94 @@ pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
         }
     };
     Ok(books)
+}
+
+/// Starts the sums that the writers leave in `tenure`. Call this only for an account that begins here,
+/// or in the closure whose books the registry then compares. From then on a trigger adds each entry in
+/// the transaction that stores it. So a row that changed in any other way no longer agrees with them.
+pub fn count(sql: &SqlStorage) -> Result<(), Fail> {
+    sql.exec(
+        "UPDATE tenure SET (entries, monthly, monthly_held, wallet, wallet_held) =
+           (SELECT COUNT(*), COALESCE(SUM(monthly_available), 0), COALESCE(SUM(monthly_held), 0),
+                   COALESCE(SUM(wallet_available), 0), COALESCE(SUM(wallet_held), 0) FROM entry)",
+        None,
+    )?;
+    sql.exec(
+        "CREATE TRIGGER IF NOT EXISTS tenure_sums AFTER INSERT ON entry BEGIN
+           UPDATE tenure SET entries = entries + 1, monthly = monthly + NEW.monthly_available,
+             monthly_held = monthly_held + NEW.monthly_held, wallet = wallet + NEW.wallet_available,
+             wallet_held = wallet_held + NEW.wallet_held;
+         END",
+        None,
+    )?;
+    Ok(())
+}
+
+/// One row of sums, `columns` of `rows`, under the names that the books use.
+fn sums(sql: &SqlStorage, columns: [&str; 5], rows: &str) -> Result<Value, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        sums: String,
+    }
+    let [entries, monthly, monthly_held, wallet, wallet_held] = columns;
+    let row: Row = sql
+        .exec(
+            &format!(
+                "SELECT json_object(
+                   'entries', CAST({entries} AS TEXT), 'monthly', CAST({monthly} AS TEXT),
+                   'monthly_held', CAST({monthly_held} AS TEXT), 'wallet', CAST({wallet} AS TEXT),
+                   'wallet_held', CAST({wallet_held} AS TEXT)
+                 ) AS sums FROM {rows}"
+            ),
+            None,
+        )?
+        .one()?;
+    Ok(serde_json::from_str(&row.sums)?)
+}
+
+/// What the writers left. All of it is null if nobody has counted yet, and then nothing agrees.
+fn left(sql: &SqlStorage) -> Result<Value, Fail> {
+    sums(sql, SUMS, "tenure")
+}
+
+/// The sums of the first entries.
+fn first(sql: &SqlStorage, count: u64) -> Result<Value, Fail> {
+    let columns = [
+        "COUNT(*)",
+        "COALESCE(SUM(monthly_available), 0)",
+        "COALESCE(SUM(monthly_held), 0)",
+        "COALESCE(SUM(wallet_available), 0)",
+        "COALESCE(SUM(wallet_held), 0)",
+    ];
+    let rows = format!("(SELECT * FROM entry ORDER BY seq LIMIT {count})");
+    sums(sql, columns, &rows)
+}
+
+/// The books of the account if its rows disagree with `against`.
+pub fn differs(sql: &SqlStorage, against: &Against) -> Result<Option<Value>, Fail> {
+    let same = |a: &Value, b: &Value| SUMS.iter().all(|sum| a[sum] == b[sum]);
+    let agrees = match against {
+        Against::Books(admitted) => books(sql)? == **admitted,
+        Against::Since(admitted) => {
+            // The admitted entries still come first, whatever was added since.
+            let begins = match admitted["entries"].as_str().map(str::parse) {
+                None => true,
+                Some(Err(_)) => false,
+                Some(Ok(count)) => same(&first(sql, count)?, admitted),
+            };
+            let now = books(sql)?;
+            begins && now.get("served").is_none() && same(&now, &left(sql)?)
+        }
+        Against::Left => match ledger(sql)?.map(|ledger| ledger.balance()) {
+            None | Some(Ok(_)) => true,
+            Some(Err(LedgerError::BooksDiffer)) => false,
+            Some(Err(unreadable)) => return Err(unreadable.into()),
+        },
+    };
+    if agrees {
+        return Ok(None);
+    }
+    books(sql).map(Some)
 }
 
 /// Whether an earlier Worker may serve this account. The one from before billing cannot read a

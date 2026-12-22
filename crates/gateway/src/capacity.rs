@@ -347,6 +347,20 @@ fn books(sql: &SqlStorage, seats: bool) -> Result<Value, Fail> {
     Ok(books)
 }
 
+/// The books of a pool if they are not the ones that were admitted. Once a writer has worked here,
+/// loans and seats move, and a pool has no money of its own to compare.
+fn differs(
+    sql: &SqlStorage,
+    seats: bool,
+    against: &writer::Against,
+) -> Result<Option<Value>, Fail> {
+    let writer::Against::Books(admitted) = against else {
+        return Ok(None);
+    };
+    let found = books(sql, seats)?;
+    Ok((found != **admitted).then_some(found))
+}
+
 /// Whether the Worker from before billing may serve this pool.
 fn check_downgrade(sql: &SqlStorage, seats: bool) -> Result<(), Fail> {
     if !pinned(sql)? {
@@ -592,23 +606,8 @@ impl Capacity {
             return term::serve(&self.state, &self.env, op, body).await;
         }
         // Only the registry of terms calls these. They have no system or bearer route.
-        match op {
-            "term/fence" => {
-                writer::fence(&self.state, serde_json::from_str(body)?)?;
-                return Ok(json(200, &())?);
-            }
-            "term/close" => return self.close(serde_json::from_str(body)?),
-            "term/release" => {
-                let seats = self.seat_pool();
-                writer::release(&self.state, serde_json::from_str(body)?, move |sql| {
-                    if !stored(sql)? {
-                        return Ok(());
-                    }
-                    check_downgrade(sql, seats)
-                })?;
-                return Ok(json(200, &())?);
-            }
-            _ => {}
+        if op.starts_with("term/") {
+            return writer::obey(&self.state, &self.claim, || self.obey(op, body));
         }
         self.open().await?;
         let reply = self.handle(op, subject, body);
@@ -616,6 +615,34 @@ impl Capacity {
             inventory::watch(&self.state, self.claim.get(), &self.env).await?;
         }
         reply
+    }
+
+    fn obey(&self, op: &str, body: &str) -> Result<Response, Fail> {
+        let sql = self.state.storage().sql();
+        let seats = self.seat_pool();
+        match op {
+            "term/fence" => writer::fence(&self.state, serde_json::from_str(body)?)?,
+            "term/close" => return self.close(serde_json::from_str(body)?),
+            "term/verify" => {
+                let admission: writer::Admission = serde_json::from_str(body)?;
+                let verdict = transaction(&self.state, move || {
+                    let differs = |against: writer::Against| differs(&sql, seats, &against);
+                    writer::verify(&sql, &admission, stored(&sql)?, differs)
+                })?;
+                return Ok(json(200, &verdict)?);
+            }
+            "term/stop" => writer::stop(&self.state, serde_json::from_str(body)?)?,
+            "term/release" => {
+                writer::release(&self.state, serde_json::from_str(body)?, move |sql| {
+                    if !stored(sql)? {
+                        return Ok(());
+                    }
+                    check_downgrade(sql, seats)
+                })?;
+            }
+            _ => return Err(Fail::Http(404, "unknown_op")),
+        }
+        Ok(json(200, &())?)
     }
 
     fn named(&self, name: &str) -> bool {
@@ -631,15 +658,19 @@ impl Capacity {
 
     /// Makes this object the writer of its store.
     async fn open(&self) -> Result<(), Fail> {
-        if self.claim.get() != 0 {
-            return Ok(());
-        }
         let sql = self.state.storage().sql();
+        if self.claim.get() != 0 {
+            // A read needs the claim too. Another writer, a closure or a release may have ended it.
+            return writer::check(&sql, self.claim.get());
+        }
         let seats = self.seat_pool();
         let grant = writer::admit(&self.state, &self.env, "CAPACITY", stored(&sql)?).await?;
         let claim = transaction(&self.state, move || {
             let stored = stored(&sql)?;
-            writer::claim(&sql, &grant, stored, writer::POOL, || prepare(&sql, seats))
+            let differs = |against: writer::Against| differs(&sql, seats, &against);
+            writer::claim(&sql, &grant, stored, writer::POOL, differs, || {
+                prepare(&sql, seats)
+            })
         })?;
         self.claim.set(claim);
         Ok(())

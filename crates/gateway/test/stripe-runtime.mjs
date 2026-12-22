@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
-import { migrate as migrateAll } from './migration.mjs';
+import { listing, migrate as migrateAll } from './migration.mjs';
 import { movementsOf } from './stripe-fixtures.mjs';
 
 const build = resolve(import.meta.dirname, '../build');
@@ -184,6 +184,23 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     assert.equal(found, names.length);
     await start();
   }
+  // Changes the rows of one account outside of every Worker. With `loaded`, this Worker goes on meanwhile.
+  async function forge(account, statements, { loaded } = {}) {
+    if (!loaded) await stop();
+    let found = 0;
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(storage, file), { timeout: 5000 });
+      try {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'access_account'").get() || db.prepare('SELECT account FROM access_account').get()?.account !== account) continue;
+        const guards = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ('entry', 'gateway_meta')").all();
+        for (const { name } of guards) db.exec('DROP TRIGGER ' + name);
+        for (const statement of statements) found += Number(db.prepare(statement).run().changes);
+        for (const { sql } of guards) db.exec(sql);
+      } finally { db.close(); }
+    }
+    assert.equal(found, statements.length);
+    if (!loaded) await start();
+  }
   // The stored objects that refuse everything an earlier Worker would write. It knows nothing of the claim.
   async function closed() {
     await stop();
@@ -251,6 +268,11 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
   const system = (account, op, data = {}, status = 200) => signed('/system/' + op, systemKey, account, data, status);
   // The whole first migration of what is stored.
   const migrate = () => migrateAll(join(storage, 'do'), (op, data) => signed('/system/' + op, systemKey, 'term', data));
+  // The operator's listing of what is stored now.
+  const inventory = (accounts, status) => {
+    const stored = listing(join(storage, 'do')), ids = binding => stored.filter(o => o.binding === binding).map(o => o.id);
+    return system('term', 'term/inventory', { earlier_stopped: true, accounts, objects: { ACCOUNT: ids('ACCOUNT'), CAPACITY: ids('CAPACITY') } }, status);
+  };
   const web = (account, op, by = 'owner') => signed('/web/' + op, webKey, account, { by, generation: '0' }, 200);
   // A key of `by`, so a spend takes the same admission path as a user's.
   async function user(account, target, data, status = 200, by = 'owner') {
@@ -304,5 +326,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, deploy, forget, migrate, closed, stored, close, system, web, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, deploy, forget, forge, migrate, inventory, closed, stored, close, system, web, user, owner, publish, send, records };
 }

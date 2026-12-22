@@ -12,6 +12,11 @@
 //! in every pool. A store that such a Worker could write is closed first, and then its books are
 //! compared. Each closure has a number, and the registry admits the one closure whose books agreed.
 //! The Worker from before billing gets a store back only through `release`.
+//!
+//! An admission says what the rows were. So nobody is served from them before they were read again,
+//! in the transaction that makes the claim.
+
+use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,16 +50,28 @@ pub const POOL: Guarded = &[
     ("revocation", "INSERT"),
 ];
 
-/// `granted` says that the registry knows this store as one that the term writes, and then `build`
-/// is the one that it gave the term to. `closure` counts up, and 0 is a store that this protocol
-/// started. `open` is 1 inside a change and 2 while the Worker from before billing may serve.
+/// `granted` says that the registry knows this store as one that the term writes. `build` is the last
+/// one that claimed it, and empty while nobody has since the closure. `closure` counts up, and 0 is a
+/// store that this protocol started. `open` is 1 inside a change and 2 while the Worker from before
+/// billing may serve.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS tenure (
    id INTEGER PRIMARY KEY CHECK (id = 1), term INTEGER NOT NULL CHECK (term > 0), build TEXT NOT NULL,
    granted INTEGER NOT NULL CHECK (granted IN (0, 1)), closure INTEGER NOT NULL CHECK (closure >= 0),
    claim INTEGER NOT NULL, open INTEGER NOT NULL CHECK (open IN (0, 1, 2))
  ) STRICT";
 
+/// The sums of an account's entries, as its writers left them. `billing.rs` keeps them. They are null in
+/// a pool, and in an account that no build with these sums has started or closed.
+pub const SUMS: [&str; 5] = [
+    "entries",
+    "monthly",
+    "monthly_held",
+    "wallet",
+    "wallet_held",
+];
+
 const STALE: Fail = Fail::Http(503, "stale_writer");
+const DIFFER: Fail = Fail::Http(409, "books_differ");
 
 #[derive(Deserialize)]
 struct Tenure {
@@ -79,9 +96,38 @@ pub struct Held {
 }
 
 /// The right to write a store in one term, under the closure that it had when that was asked.
+/// `admitted` are the books of that closure, and None if this term has the store already.
 pub struct Grant {
     term: i64,
     closure: Option<i64>,
+    admitted: Option<Value>,
+}
+
+/// What the rows of a store have to agree with before anybody is served from them.
+pub enum Against<'a> {
+    /// Nobody has written since the closure, so they are the admitted books.
+    Books(&'a Value),
+    /// Writers of this protocol have worked here since. The rows are what they left, and they still
+    /// begin with the admitted books. Null is a store that began empty.
+    Since(&'a Value),
+    /// This term has the store already. What it serves is what the last writer left.
+    Left,
+}
+
+/// The admission that a store is asked about.
+#[derive(Serialize, Deserialize)]
+pub struct Admission {
+    pub term: i64,
+    pub closure: i64,
+    pub books: Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Agrees,
+    /// The store is closed now, and holds these books. Null if it has none under that closure.
+    Differs(Value),
 }
 
 /// One closure, as the registry orders it. `admitted` is the one that it last admitted.
@@ -112,6 +158,19 @@ pub fn exists(sql: &SqlStorage, object: &str) -> Result<bool, Fail> {
         )?
         .to_array()?;
     Ok(!found.is_empty())
+}
+
+fn schema(sql: &SqlStorage) -> Result<(), Fail> {
+    sql.exec(SCHEMA, None)?;
+    if !exists(sql, "name = 'tenure' AND sql GLOB '*wallet_held*'")? {
+        for sum in SUMS {
+            sql.exec(
+                &format!("ALTER TABLE tenure ADD COLUMN {sum} INTEGER"),
+                None,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn tenure(sql: &SqlStorage) -> Result<Option<Tenure>, Fail> {
@@ -154,27 +213,56 @@ pub async fn admit(state: &State, env: &Env, binding: &str, stored: bool) -> Res
         }
         if known.term == term && known.granted == 1 {
             return if known.build == term::BUILD {
-                Ok(Grant { term, closure })
+                Ok(Grant {
+                    term,
+                    closure,
+                    admitted: None,
+                })
             } else {
                 Err(term::TAKEN)
             };
         }
     }
     let name = state.id().name().ok_or(Fail::Http(503, "unnamed_store"))?;
-    term::grant(env, term, binding, name, held).await?;
-    Ok(Grant { term, closure })
+    let admitted = term::grant(env, term, binding, name, held).await?;
+    Ok(Grant {
+        term,
+        closure,
+        admitted: Some(admitted),
+    })
 }
 
-/// Makes the caller the only writer. Call this in a transaction, after `admit`. `layout` prepares
-/// the tables. The grant can come late. Then a later term, a closure, a release or the first row of
-/// an earlier Worker has ended it. The claim is random, so that a restored copy never gives an old
-/// one again. It has 53 bits, because the `lossy-control` build has to find its own claim through a
-/// JS number.
+/// Reads the rows again and gives the books that disagree. A store without rows agrees only if
+/// nothing was admitted either.
+fn disagrees(
+    known: Option<&Tenure>,
+    stored: bool,
+    admitted: Option<&Value>,
+    differs: impl FnOnce(Against) -> Result<Option<Value>, Fail>,
+) -> Result<Option<Value>, Fail> {
+    if !stored {
+        return Ok(admitted
+            .is_some_and(|books| !books.is_null())
+            .then_some(Value::Null));
+    }
+    differs(match admitted {
+        None => Against::Left,
+        Some(books) if known.is_some_and(|known| known.build.is_empty()) => Against::Books(books),
+        Some(books) => Against::Since(books),
+    })
+}
+
+/// Makes the caller the only writer. Call this in a transaction, after `admit`. `differs` reads the
+/// rows, and nothing is claimed if they disagree. `layout` prepares the tables. The grant can come
+/// late. Then a later term, a closure, a release or the first row of an earlier Worker has ended it.
+/// The claim is random, so that a restored copy never gives an old one again. It has 53 bits, because
+/// the `lossy-control` build has to find its own claim through a JS number.
 pub fn claim(
     sql: &SqlStorage,
     grant: &Grant,
     stored: bool,
     guarded: Guarded,
+    differs: impl FnOnce(Against) -> Result<Option<Value>, Fail>,
     layout: impl FnOnce() -> Result<(), Fail>,
 ) -> Result<i64, Fail> {
     let known = tenure(sql)?;
@@ -185,8 +273,11 @@ pub fn claim(
     if now.is_none() || now != grant.closure {
         return Err(STALE);
     }
+    schema(sql)?;
+    if disagrees(known.as_ref(), stored, grant.admitted.as_ref(), differs)?.is_some() {
+        return Err(DIFFER);
+    }
     retire(sql)?;
-    sql.exec(SCHEMA, None)?;
     let claim: Claim = sql
         .exec(
             "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
@@ -235,11 +326,11 @@ pub fn close(
         }
     }
     retire(sql)?;
-    sql.exec(SCHEMA, None)?;
+    schema(sql)?;
     sql.exec(
         "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
          VALUES (1, ?1, '', 0, ?2, random() >> 11, 1)
-         ON CONFLICT (id) DO UPDATE SET term = excluded.term, granted = 0,
+         ON CONFLICT (id) DO UPDATE SET term = excluded.term, build = '', granted = 0,
            closure = excluded.closure, claim = excluded.claim, open = 1",
         vec![int(order.term), int(order.closure)],
     )?;
@@ -253,12 +344,77 @@ pub fn close(
     Ok(Closed::Books(books))
 }
 
+/// Reads the rows of an admitted store again. If they disagree, the store is closed before it answers,
+/// and only another adoption opens it. Call this in a transaction.
+pub fn verify(
+    sql: &SqlStorage,
+    admission: &Admission,
+    stored: bool,
+    differs: impl FnOnce(Against) -> Result<Option<Value>, Fail>,
+) -> Result<Verdict, Fail> {
+    let known = tenure(sql)?;
+    if known.as_ref().is_some_and(|t| t.term > admission.term) {
+        return Err(term::ENDED);
+    }
+    let closure = held(sql, stored, known.as_ref())?.closure;
+    if known.is_some() {
+        schema(sql)?;
+    }
+    let found = if closure == Some(admission.closure) {
+        match disagrees(known.as_ref(), stored, Some(&admission.books), differs) {
+            // Rows that this build refuses to read agree with no books either.
+            Err(Fail::Http(_, why)) => Some(serde_json::json!({ "unreadable": why })),
+            found => found?,
+        }
+    } else {
+        Some(Value::Null)
+    };
+    let Some(books) = found else {
+        return Ok(Verdict::Agrees);
+    };
+    if known.is_some() {
+        sql.exec(
+            "UPDATE tenure SET granted = 0, claim = random() >> 11, open = 0",
+            None,
+        )?;
+    }
+    Ok(Verdict::Differs(books))
+}
+
+/// The end of one term's work, before any store goes back to the Worker from before billing.
+#[derive(Serialize, Deserialize)]
+pub struct Stop {
+    pub term: i64,
+    pub closure: i64,
+}
+
+/// Closes the store under a number that nobody admits. So a grant that is still on its way comes too
+/// late.
+pub fn stop(state: &State, order: Stop) -> Result<(), Fail> {
+    let sql = state.storage().sql();
+    transaction(state, move || {
+        if tenure(&sql)?.is_some_and(|known| known.term > order.term) {
+            return Err(term::ENDED);
+        }
+        schema(&sql)?;
+        sql.exec(
+            "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
+             VALUES (1, ?1, '', 0, ?2, random() >> 11, 0)
+             ON CONFLICT (id) DO UPDATE SET term = excluded.term, granted = 0,
+               closure = excluded.closure, claim = excluded.claim, open = 0
+             WHERE open != 2 AND closure < excluded.closure",
+            vec![int(order.term), int(order.closure)],
+        )?;
+        Ok(())
+    })
+}
+
 /// Ends every earlier term in this store, also one that has never written here. It can come late,
 /// twice or after the store has a writer in this term, and then it changes nothing.
 pub fn fence(state: &State, term: i64) -> Result<(), Fail> {
     let sql = state.storage().sql();
     transaction(state, move || {
-        sql.exec(SCHEMA, None)?;
+        schema(&sql)?;
         sql.exec(
             "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
              VALUES (1, ?1, '', 0, 0, random() >> 11, 0)
@@ -284,7 +440,7 @@ pub fn release(
             return Err(term::ENDED);
         }
         check(&sql)?;
-        sql.exec(SCHEMA, None)?;
+        schema(&sql)?;
         sql.exec(
             "INSERT INTO tenure (id, term, build, granted, closure, claim, open)
              VALUES (1, ?1, '', 0, 0, random() >> 11, 2)
@@ -360,6 +516,19 @@ pub fn check(sql: &SqlStorage, claim: i64) -> Result<(), Fail> {
         return Err(STALE);
     }
     Ok(())
+}
+
+/// Carries out an order of the registry. If it ended the claim of this object, the next call asks for
+/// the store again. An object that another one replaced before stays refused.
+pub fn obey<T>(state: &State, claim: &Cell<i64>, order: impl FnOnce() -> T) -> T {
+    let sql = state.storage().sql();
+    let held = || check(&sql, claim.get()).is_ok();
+    let before = held();
+    let reply = order();
+    if before && !held() {
+        claim.set(0);
+    }
+    reply
 }
 
 /// One change by the holder of `claim`. The triggers let only this transaction pass.
