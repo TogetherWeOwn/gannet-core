@@ -12,7 +12,7 @@ Build the Worker first, as `scripts/check.sh` does.
 
 ```sh
 node replay/replay.mjs                                  # 4,000 requests, about a minute
-node replay/replay.mjs --requests 1000000 --shards 14   # the whole replay, under 10 minutes on 16 cores
+node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
 node replay/planted.mjs                                 # builds the copy, then tries 23 errors
 ```
 
@@ -21,6 +21,8 @@ The last line says `PASS` or `FAIL`. `target/replay/report.json` has the counts,
 A run of 100,000 requests or more also fails if it did not reach every case in `WANTED` at the top of `replay.mjs`.
 
 Set `--state` to a folder in memory, such as `/dev/shm/replay`, for a large run. Each request opens several local connections. If the report has `standstills in ms`, the machine stopped answering, and the differences after that moment prove nothing. The usual cause is a full connection table: look for `nf_conntrack: table full` in `dmesg` and raise `net.netfilter.nf_conntrack_max`.
+
+A machine that shares its cores can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. For a large run, use one shard for every two cores and `--lease-ms 8000`. This changes how long Core waits for a dead request. It changes no check. Keep it below 9,000, because Core gives up on a silent supplier after 10 seconds.
 
 ## Who owns what
 

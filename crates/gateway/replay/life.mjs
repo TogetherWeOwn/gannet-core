@@ -5,7 +5,6 @@ import { call, chat, provision, sleep, system } from '../test/runtime.mjs';
 import { Account, MODELS, eventOf, priceLines, text, usd } from './oracle.mjs';
 
 const ROUTES = { 'deepseek-v4.1-flash-1214': ['syn-a', 'syn-b'], 'qwen3.8-27b': ['syn-qa', 'syn-qb'] };
-const LEASE_MS = 3_000;
 const START_LIMITS = [[60, 2, 3], [3_600, 8, 6], [86_400, 24, 6]]; // The $100 plan: seconds, starts, and how far a paid burst goes.
 const CAUSES = { silent: 'missing_usage', died: 'stream_broken', over: 'stream_broken', error: 'upstream_uncertain', dropped: 'upstream_uncertain',
   wrong_model: 'substitution', gone: 'client_gone', cancel: 'cancelled' };
@@ -153,7 +152,7 @@ export class Life {
       reroute: {}, refuse: { reject: true }, silent: { no_usage: true }, died: { chunks: 2, gaps: { 2: 30 }, die_after: 2 }, error: { status: 500 }, dropped: { drop_before_start: true },
       twice_same: { usage_twice: 'same' }, twice_different: { usage_twice: 'different', usage: { input: i, output: o + 1, cached: c } },
       wrong_model: { model: Object.keys(MODELS).find((m) => m !== model) }, gone: { chunks: 2, gaps: { 2: 6_000 } }, cancel: { chunks: 2, gaps: { 2: 9_000 } },
-      stall: { hang_ms: LEASE_MS + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
+      stall: { hang_ms: this.shard.lease + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
     }[ending];
     const all = { '*': { ...record, ...extra } };
     if (ending === 'reroute') all[ROUTES[model][0]] = { reject: true };
@@ -252,7 +251,7 @@ export class Life {
       this.same('accepted', { type: 'accepted', request: ask.key, attempt: last.attempt, route: last.route, band: verdict.band, hold }, accepted);
     }
     // A healthy stream can lose its lease only when the machine stood still for as long as the lease.
-    if (step.ending !== 'stall' && answer.lines.at(-1)?.reason === 'lease_lost' && answer.ms >= LEASE_MS) {
+    if (step.ending !== 'stall' && answer.lines.at(-1)?.reason === 'lease_lost' && answer.ms >= this.shard.lease) {
       this.tally('answers', 'lease lost on a slow machine');
       return this.orphan(ask, step);
     }
@@ -334,7 +333,7 @@ export class Life {
     }
     this.tally('answers', 'recovered');
     for (let i = 0; i < 6; i++) {
-      await sleep(i ? 500 : LEASE_MS + 150);
+      await sleep(i ? 500 : this.shard.lease + 150);
       await system(this.base, 'leases/recover', this.name);
       if ((await this.status(key)).json?.state !== 'active') break;
     }
