@@ -16,6 +16,14 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /// Ephemeral keys for the two signed surfaces. The runner scans --out for both.
 export const SYSTEM_KEY = crypto.randomBytes(32).toString('hex');
 export const WEB_KEY = crypto.randomBytes(32).toString('hex');
+/// Throwaway keys for the simulated suppliers, one per route, and for prompt fingerprints.
+/// None of them authorizes a user. Every test prompt carries CANARY. Also scanned for.
+const secret = () => crypto.randomBytes(32).toString('hex');
+export const PROMPT_KEY = secret();
+export const SUPPLIER_KEYS = Object.fromEntries(['syn-a', 'syn-x', 'syn-b', 'syn-qa', 'syn-qb'].map((route) => [route, secret()]));
+export const SUPPLIER_VARS = Object.fromEntries(Object.entries(SUPPLIER_KEYS)
+  .map(([route, key]) => [`SUPPLIER_KEY_${route.toUpperCase().replaceAll('-', '_')}`, key]));
+export const CANARY = `canary-${crypto.randomBytes(8).toString('hex')}`;
 
 export class Runtime {
   constructor({ name, config, persist, port, vars, logDir }) {
@@ -272,9 +280,10 @@ export async function chat(base, account, body, opts = {}) {
       } else {
         res.on('data', (c) => handle(c));
       }
+      const utf8 = new TextDecoder();
       function handle(c) {
         out.bytes += c.length;
-        buf += c.toString('utf8');
+        buf += utf8.decode(c, { stream: true });
         let i;
         while ((i = buf.indexOf('\n')) >= 0) {
           const raw = buf.slice(0, i);

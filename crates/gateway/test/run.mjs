@@ -15,8 +15,9 @@ import { t5_web, t5_web_work } from './web.mjs';
 import * as T10 from './burst.mjs';
 import * as T7M from './members.mjs';
 import * as T5O from './owner.mjs';
+import * as Prompt from './prompt.mjs';
 import { startProvider, now } from './provider.mjs';
-import { ROOT, Runtime, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
+import { CANARY, PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
 
 const { values: opt } = parseArgs({
   options: {
@@ -30,7 +31,8 @@ const OUT = path.resolve(opt.out);
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 const PROVIDER_PORT = 18788;
-const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY };
+const BARE = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY };
+const VARS = { ...BARE, PROMPT_KEY, ...SUPPLIER_VARS };
 const only = opt.only ? new Set(opt.only.split(',')) : null;
 const want = (name) => !only || only.has(name);
 
@@ -56,6 +58,9 @@ const T10_CASES = ['t10_burst_pot_loss', 't10_burst_pot_race', 't10_burst_pot_li
 const T7M_CASES = ['t7_member_burst_grant', 't7_member_burst_preconditions', 't7_member_burst_failover_retry'];
 /// Worker T5, owner side: job limits and job slots (M4 aef129d policy::job, confirm_end).
 const T5O_CASES = ['t5_member_jobs', 't5_unknown_stop_keeps_slot'];
+/// Real questions, metered by Gannet and sent with the supplier's own credential.
+const PROMPT_CASES = ['prompt_two_questions', 'prompt_refused_before_hold', 'prompt_plan_and_funds', 'prompt_false_usage',
+  'prompt_same_id', 'prompt_wrong_credentials', 'prompt_failover', 'prompt_interrupted'];
 /// Long sweeps whose subject is pricing, not transport: direct path only.
 const ONCE = ['t7_all_tiers'];
 
@@ -116,7 +121,7 @@ const lossyGateway = async (t) => {
   return inner;
 };
 
-const provider = await startProvider(PROVIDER_PORT);
+const provider = await startProvider(PROVIDER_PORT, undefined, SUPPLIER_KEYS);
 const runtimes = [];
 try {
   const exact = new Runtime({ name: 'exact', config: 'wrangler.toml', persist: path.join(OUT, 'state-exact'), port: 18797, vars: VARS, logDir: OUT });
@@ -153,6 +158,7 @@ try {
     for (const name of T10_CASES.filter(want)) await runCase(exact, route, name, T10[name], provider);
     for (const name of T7M_CASES.filter(want)) await runCase(exact, route, name, T7M[name], provider);
     for (const name of T5O_CASES.filter(want)) await runCase(exact, route, name, T5O[name], provider);
+    for (const name of PROMPT_CASES.filter(want)) await runCase(exact, route, name, Prompt[name], provider);
     if (route === 'direct') for (const name of ONCE.filter(want)) await runCase(exact, route, name, C[name], provider);
   }
   // rr5 outside synthetic mode: the same build and storage, GANNET_MODE no longer "synthetic".
@@ -164,6 +170,16 @@ try {
       const r = await web(t.base(), 'dashboard', t.acct('web'), { by: 'alice', generation: '0' });
       t.check('web routes are synthetic only', r.status === 404 && r.json?.error === 'no_route', r.status);
     }, provider);
+    exact.vars = VARS;
+    await exact.restart();
+  }
+  // Prompts need both kinds of key, and nothing outside synthetic mode may rely on a bare count.
+  for (const [name, vars] of [['prompt_unconfigured', { ...BARE, PROMPT_KEY }], ['prompt_unconfigured', { ...BARE, ...SUPPLIER_VARS }],
+    ['prompt_outside_synthetic_mode', { ...VARS, GANNET_MODE: 'non-synthetic' }]]) {
+    if (!want(name)) continue;
+    exact.vars = vars;
+    await exact.restart();
+    await runCase(exact, 'direct', name, Prompt[name], provider);
     exact.vars = VARS;
     await exact.restart();
   }
@@ -217,15 +233,24 @@ const summary = {
 fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify({ summary, results }, null, 1));
 fs.writeFileSync(path.join(OUT, 'provider-log.json'), JSON.stringify(provider.log));
 
-// Credentials stay out of evidence: neither this run's signing keys nor any API key token
-// may appear in a file this run wrote, the persisted SQLite files included.
+// Credentials and prompts stay out of evidence: no key this run made, no API key token and
+// no prompt may appear in a file this run wrote, the persisted SQLite files included.
+const SECRETS = [SYSTEM_KEY, WEB_KEY, PROMPT_KEY, ...Object.values(SUPPLIER_KEYS), CANARY];
 const TOKEN = /gnt\.[a-z0-9_-]{1,64}\.[0-9a-f]{24}\.[0-9a-f]{64}/;
+const PIECE = 2 ** 26;
 const leaks = [];
 for (const f of fs.readdirSync(OUT, { recursive: true })) {
   const file = path.join(OUT, f);
   if (!fs.statSync(file).isFile()) continue;
-  const bytes = fs.readFileSync(file).toString('latin1');
-  if (bytes.includes(SYSTEM_KEY) || bytes.includes(WEB_KEY) || TOKEN.test(bytes)) leaks.push(f);
+  const bytes = fs.readFileSync(file);
+  // A trace store can be longer than the longest string. The pieces overlap by more than one token.
+  for (let at = 0; at < bytes.length; at += PIECE) {
+    const piece = bytes.toString('latin1', at, at + PIECE + 256);
+    if (SECRETS.some((s) => piece.includes(s)) || TOKEN.test(piece)) {
+      leaks.push(f);
+      break;
+    }
+  }
 }
 summary.credential_scan = { files: fs.readdirSync(OUT, { recursive: true }).length, leaks };
 if (leaks.length) summary.failed.push('credential_scan');
