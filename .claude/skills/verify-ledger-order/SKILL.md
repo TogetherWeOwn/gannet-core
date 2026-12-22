@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of ten mistakes, put into the model one at a time, breaks its property.
+3. Each of eleven mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 
@@ -35,7 +35,7 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `ChargedForWork` | A charge is exactly the usage that a supplier completed. | A customer pays for work nobody did. |
 | `ReleasedMeansNoWork` | A returned hold means that no supplier worked and none still can. | Gannet pays the supplier and the customer pays nothing. |
 | `RowsAgree` | The request row and the ledger say the same. | A charged request looks open and is resolved again. |
-| `AnswerNeverChanges` | After a final answer, every repeat gets the same one. | A client reads a denial as a rate limit or a conflict and acts on it. |
+| `AnswerNeverChanges` | After a final answer, every repeat gets the same one. For a denial from an older Worker this holds at the same price. | A client reads a denial as a rate limit or a conflict and acts on it. |
 | `NothingIsStranded` | A request whose Worker died does not stay active for ever. | A hold blocks the customer's money and stream slot. |
 
 ## What the model covers
@@ -54,6 +54,8 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `reconcile` |
 | One action is one step | `account.rs`: `transaction` |
 
+The model starts with any of the requests already denied by an older Worker, which stored no question for the ID. Another question may then ask for the same ID.
+
 Bounds: two requests, a credit of 3, prices of 1 and 2, usage from 0 to 3, two attempts for each request. `NothingIsStranded` uses one request.
 
 Assumptions:
@@ -62,7 +64,7 @@ Assumptions:
 - A supplier that answers `not_started` never starts that attempt later. The simulated supplier keeps this promise. A real one must be asked.
 - An alarm that is due runs at some time.
 
-Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, a cancel, computers, `/v1/ledger/*`, members and caps, two objects for one account, and the native ledger in `src/ledger.rs`.
+Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, a cancel, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
 
 ## When the check fails
 

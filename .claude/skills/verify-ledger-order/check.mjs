@@ -26,6 +26,7 @@ const BREAKS = {
   'no record counts as not started': 'ReleasedMeansNoWork',
   'a settlement is two writes': 'RowsAgree',
   'a denial is forgotten': 'AnswerNeverChanges',
+  'a repeat claims an older denial': 'AnswerNeverChanges',
   'there is no alarm': 'NothingIsStranded',
 };
 

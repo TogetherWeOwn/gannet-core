@@ -12,7 +12,8 @@ VARIABLES
   charged,   \* what its settlement took
   resolved,  \* how many settle or release entries point at its hold
   row,       \* request.state, or "denied" for the deny entry
-  known,     \* whether gateway_meta remembers the denied request
+  known,     \* whose question gateway_meta has for a denied ID: "first", "other", "none", or "older" for a denial
+             \* from before it was stored
   lease,     \* "live" or "expired"
   outcome,   \* attempt.outcome for attempt 1 and 2
   worker,    \* the next step of the Worker invocation that runs the request
@@ -30,11 +31,14 @@ Max == CHOOSE p \in Prices : \A q \in Prices : q <= p
 RECURSIVE Sum(_, _)
 Sum(f, S) == IF S = {} THEN 0 ELSE LET r == CHOOSE r \in S : TRUE IN f[r] + Sum(f, S \ {r})
 
+\* An older Worker may have denied any of the IDs, at any price.
 Init ==
   /\ available = Credit
-  /\ hold = [r \in Requests |-> 0] /\ charged = hold /\ resolved = hold /\ used = hold
-  /\ row = [r \in Requests |-> "none"] /\ first = row /\ last = row /\ evidence = row
-  /\ known = [r \in Requests |-> FALSE]
+  /\ hold \in [Requests -> Prices \cup {0}]
+  /\ charged = [r \in Requests |-> 0] /\ resolved = charged /\ used = charged
+  /\ row = [r \in Requests |-> IF hold[r] = 0 THEN "none" ELSE "denied"] /\ first = row /\ last = row
+  /\ evidence = [r \in Requests |-> "none"]
+  /\ known = [r \in Requests |-> IF hold[r] = 0 THEN "none" ELSE "older"]
   /\ lease = [r \in Requests |-> "expired"]
   /\ worker = [r \in Requests |-> "idle"]
   /\ outcome = [r \in Requests |-> [n \in Attempts |-> "none"]]
@@ -56,14 +60,19 @@ Resolve(r, cost, state) ==
   /\ row' = [row EXCEPT ![r] = state]
 
 \* reserve: the first request, a retry, or a copy. The price is of this moment, because the band moves.
-Reserve(r, price) ==
-  \/ /\ row[r] \notin {"none", "denied"}
+\* `first` and `last` follow the customer who asked first. Another question under the same ID matters only for an older
+\* denial, which the ledger returns to anyone at the same price. Its answer at another price was never fixed.
+Reserve(r, price, question) ==
+  \/ /\ row[r] \notin {"none", "denied"} /\ question = "first"
      /\ Answer(r, row[r])
      /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence>>
   \/ /\ row[r] = "denied"
-     /\ Answer(r, IF known[r] \/ price = hold[r] THEN "denied" ELSE "conflict")
-     /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence>>
-  \/ /\ row[r] = "none"
+     /\ IF question = "first" /\ (known[r] # "older" \/ price = hold[r])
+        THEN Answer(r, IF known[r] = "first" \/ (known[r] # "other" /\ price = hold[r]) THEN "denied" ELSE "conflict")
+        ELSE UNCHANGED <<first, last>>
+     /\ known' = [known EXCEPT ![r] = IF Break = "a repeat claims an older denial" /\ @ = "older" /\ price = hold[r] THEN question ELSE @]
+     /\ UNCHANGED <<available, hold, charged, resolved, row, lease, outcome, worker, supplier, used, evidence>>
+  \/ /\ row[r] = "none" /\ question = "first"
      /\ hold' = [hold EXCEPT ![r] = price]
      /\ IF price <= available \/ Break = "a hold ignores the balance"
         THEN /\ available' = available - price
@@ -72,7 +81,7 @@ Reserve(r, price) ==
              /\ worker' = [worker EXCEPT ![r] = "reserved"]
              /\ UNCHANGED <<known, first, last>>
         ELSE /\ row' = [row EXCEPT ![r] = "denied"]
-             /\ known' = [known EXCEPT ![r] = Break # "a denial is forgotten"]
+             /\ known' = [known EXCEPT ![r] = IF Break = "a denial is forgotten" THEN @ ELSE "first"]
              /\ Answer(r, "denied")
              /\ UNCHANGED <<available, lease, worker>>
      /\ UNCHANGED <<charged, resolved, outcome, supplier, used, evidence>>
@@ -205,7 +214,7 @@ Apply(r) ==
   /\ UNCHANGED <<hold, known, lease, worker, supplier, used, first, last>>
 
 Next == \E r \in Requests :
-  \/ \E price \in Prices : Reserve(r, price)
+  \/ \E price \in Prices, question \in {"first", "other"} : Reserve(r, price, question)
   \/ Attempt(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
   \/ Settle(r) \/ SecondWrite(r) \/ Abandon(r) \/ Crash(r) \/ Expire(r) \/ Recover(r) \/ AskSupplier(r) \/ Apply(r)
 
