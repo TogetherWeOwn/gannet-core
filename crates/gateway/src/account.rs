@@ -1604,6 +1604,7 @@ fn reserve(
     if prior.is_none() {
         access::caps(sql, now, &holder, max)?;
     }
+    let recorded = !ledger.receipts(&input.request)?.is_empty();
     let receipt = ledger.hold(
         &input.request,
         &Hold {
@@ -1627,13 +1628,17 @@ fn reserve(
         Some(_) => access::sync(sql, now, &input.request, &receipts)?,
     }
     if let Status::Denied { .. } = receipt.status {
-        sql.exec(
-            "INSERT INTO gateway_meta (k, v) VALUES (?1, ?2)",
-            vec![
-                denied_key(&input.request).into(),
-                input.fingerprint.as_str().into(),
-            ],
-        )?;
+        // Only a new denial is known to be this request's. The ledger returns an earlier one for any
+        // request at the same price, and its first question was never stored.
+        if !recorded {
+            sql.exec(
+                "INSERT INTO gateway_meta (k, v) VALUES (?1, ?2)",
+                vec![
+                    denied_key(&input.request).into(),
+                    input.fingerprint.as_str().into(),
+                ],
+            )?;
+        }
         return Ok(Reserved::Denied { receipt });
     }
     sql.exec(
@@ -1672,7 +1677,8 @@ fn denied_key(request: &RequestKey) -> String {
     format!("denied/{request}")
 }
 
-/// What a denied chat request asked for, as `request.fingerprint` has it for a held one.
+/// What a denied chat request asked for, as `request.fingerprint` has it for a held one. `None` for a denial from
+/// before this was stored, or from `/v1/ledger/hold`.
 fn denied_fingerprint(sql: &SqlStorage, request: &RequestKey) -> Result<Option<String>, Fail> {
     #[derive(Deserialize)]
     struct Row {
