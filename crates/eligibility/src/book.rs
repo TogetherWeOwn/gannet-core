@@ -6,7 +6,7 @@ use crate::evidence::{self, Basis, Evidence, Gap};
 use crate::launch::LaunchCheck;
 use crate::money::{Overflow, Usd};
 use crate::projection::Projection;
-use crate::quantity::{Quantities, Resource};
+use crate::quantity::Quantities;
 use crate::reason::Reason;
 use crate::record::{Authority, Claim, RecordProblem};
 use crate::supply::{ModelId, PoolId, Service, Supply};
@@ -92,7 +92,9 @@ impl SalesBook {
     }
 
     pub fn demand(&self) -> Result<Quantities, Overflow> {
-        demand(self.contracts.values())
+        entitlements(self.contracts.values())?
+            .iter()
+            .try_fold(Quantities::ZERO, |sum, customer| sum.checked_add(customer))
     }
 
     /// Evaluates every gate without short circuit. Pure. Only `Authority` can authorize, and
@@ -148,7 +150,7 @@ impl SalesBook {
             .map(|(_, c)| c)
             .chain([&contract])
             .collect();
-        gate.assess_services_at_full_demand(snapshot, demand(post_sale.iter().copied()));
+        gate.assess_supply(snapshot, entitlements(post_sale.iter().copied()));
 
         gate.hold(
             added_credit(&contract, replaced)
@@ -211,20 +213,14 @@ impl SalesBook {
     /// Assesses the existing book only. Any pause reason drops the burst headroom to zero.
     pub fn status(&self, snapshot: &Snapshot) -> SupplyStatus {
         let mut gate = Gate::default();
-        let headroom = gate.assess_services_at_full_demand(snapshot, self.demand());
+        let headroom = gate.assess_supply(snapshot, entitlements(self.contracts.values()));
         gate.reasons.sort();
         gate.reasons.dedup();
-        let mut burst_headroom = Quantities::ZERO;
-        if gate.reasons.is_empty() {
-            for resource in Resource::ALL {
-                burst_headroom[resource] = headroom
-                    .iter()
-                    .filter(|(service, _)| service.resources().contains(&resource))
-                    .map(|(_, room)| room[resource])
-                    .min()
-                    .unwrap_or(0);
-            }
-        }
+        let burst_headroom = if gate.reasons.is_empty() {
+            headroom
+        } else {
+            Quantities::ZERO
+        };
         SupplyStatus {
             pause: gate.reasons,
             burst_headroom,
@@ -232,12 +228,11 @@ impl SalesBook {
     }
 }
 
-fn demand<'a>(contracts: impl IntoIterator<Item = &'a Contract>) -> Result<Quantities, Overflow> {
-    contracts
-        .into_iter()
-        .try_fold(Quantities::ZERO, |sum, contract| {
-            sum.checked_add(&contract.entitlement()?)
-        })
+/// What each customer may use at once.
+fn entitlements<'a>(
+    contracts: impl IntoIterator<Item = &'a Contract>,
+) -> Result<Vec<Quantities>, Overflow> {
+    contracts.into_iter().map(Contract::entitlement).collect()
 }
 
 fn is_increase(old: &Contract, new: &Contract) -> bool {
@@ -283,41 +278,40 @@ impl Gate {
         }
     }
 
-    fn assess_services_at_full_demand(
+    /// Assesses every model together and compute on its own, and returns the burst headroom of
+    /// both. They use no common resource.
+    fn assess_supply(
         &mut self,
         snapshot: &Snapshot,
-        demand: Result<Quantities, Overflow>,
-    ) -> BTreeMap<Service, Quantities> {
+        customers: Result<Vec<Quantities>, Overflow>,
+    ) -> Quantities {
         if snapshot.catalog.is_empty() {
             self.reasons.push(Reason::CatalogEmpty);
         }
-        let services = snapshot
+        let models: Vec<Service> = snapshot
             .catalog
             .iter()
             .cloned()
             .map(Service::Model)
-            .chain([Service::Compute]);
-        let mut headroom = BTreeMap::new();
-        for service in services {
-            let room = match demand.and_then(|d| snapshot.supply.assess(&service, &d)) {
+            .collect();
+        let mut headroom = Quantities::ZERO;
+        for services in [models.as_slice(), &[Service::Compute]] {
+            let assessed = match &customers {
+                Ok(customers) => snapshot.supply.assess(services, customers),
+                Err(overflow) => Err(*overflow),
+            };
+            match assessed {
                 Ok(assessment) => {
                     self.reasons.extend(assessment.reasons);
                     self.consulted.extend(assessment.consulted);
                     self.claims.extend(assessment.claims);
-                    self.counted.extend(
-                        assessment
-                            .pools
-                            .into_iter()
-                            .map(|pool| (pool, service.clone())),
-                    );
-                    assessment.burst_headroom
+                    self.counted.extend(assessment.pools);
+                    for resource in services.iter().flat_map(Service::resources) {
+                        headroom[*resource] = assessment.burst_headroom[*resource];
+                    }
                 }
-                Err(overflow) => {
-                    self.reasons.push(overflow.into());
-                    Quantities::ZERO
-                }
-            };
-            headroom.insert(service, room);
+                Err(overflow) => self.reasons.push(overflow.into()),
+            }
         }
         headroom
     }
