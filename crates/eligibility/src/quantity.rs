@@ -68,6 +68,15 @@ impl Quantities {
         Ok(out)
     }
 
+    /// The smaller amount of each resource.
+    pub(crate) fn least(&self, other: &Quantities) -> Quantities {
+        let mut out = *self;
+        for r in Resource::ALL {
+            out[r] = out[r].min(other[r]);
+        }
+        out
+    }
+
     /// Per resource `ceil(q * 10_000 / (10_000 - RESERVE_BP))`.
     pub fn required_with_reserve(&self) -> Result<Quantities, Overflow> {
         let mut out = Quantities::ZERO;

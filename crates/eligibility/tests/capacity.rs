@@ -152,25 +152,36 @@ fn t10_the_decision_names_the_group_whose_loss_causes_the_shortfall() {
     }
 }
 
+/// Any two of the groups have enough in total. The plan allows one call of 500,000 tokens, so two
+/// groups must also be able to take the whole plan.
 #[test]
 fn t10_three_groups_with_room_for_any_loss_qualify() {
-    let mut pools: Vec<_> = (1..=3)
-        .map(|n| {
-            model_pool(
-                &format!("syn-pool-{n}"),
-                &format!("syn-up-{n}"),
-                ai(4, 400_000, 2),
-                SYN,
-            )
-        })
-        .collect();
-    pools.extend(compute_pools(SYN));
-    let decision = SalesBook::default().preview(
-        &sale("syn-buyer-1", Tier::Usd20, 1),
-        &world(pools, SYN),
-        None,
-    );
+    let decide = |capacity| {
+        let mut pools: Vec<_> = (1..=3)
+            .map(|n| {
+                model_pool(
+                    &format!("syn-pool-{n}"),
+                    &format!("syn-up-{n}"),
+                    capacity,
+                    SYN,
+                )
+            })
+            .collect();
+        pools.extend(compute_pools(SYN));
+        let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
+        SalesBook::default().preview(&buyer, &world(pools, SYN), None)
+    };
+    let decision = decide(ai(5, 500_000, 2));
     assert!(matches!(decision, Decision::Qualified { .. }), "{decision}");
+
+    assert_eq!(
+        held_reasons(&decide(ai(4, 400_000, 2))),
+        [Reason::CapacityStranded {
+            service: model(MODEL_A),
+            customers: 1,
+            placed: 0,
+        }]
+    );
 }
 
 #[test]

@@ -1,11 +1,13 @@
 //! After each upstream loss, the pools that remain must serve the book and the sale together.
 //!
-//! Expected amounts are worked out by hand or found by trying every split, never by the crate.
+//! Expected results are worked out by hand or found by trying every choice, never by the crate.
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::{
-    MODEL_A, MODEL_B, ai, ample, book, codes, compute_pools, contract, held_reasons, model,
-    model_pool, pool, route, sale, singles, world,
+    MODEL_A, MODEL_B, ai, ample, book, codes, compute_pools, every_customer_fits, held_reasons,
+    holds, model, model_pool, pool, route, sale, singles, world,
 };
 use gannet_eligibility::book::{Decision, SalesBook, Snapshot, SupplyStatus};
 use gannet_eligibility::evidence::Basis;
@@ -37,6 +39,29 @@ fn needed_with(tier: Tier) -> Quantities {
         .unwrap()
         .required_with_reserve()
         .unwrap()
+}
+
+/// What `customers` need together, reserve included.
+fn required(customers: &[Quantities]) -> Quantities {
+    customers
+        .iter()
+        .fold(Quantities::ZERO, |sum, c| sum.checked_add(c).unwrap())
+        .required_with_reserve()
+        .unwrap()
+}
+
+/// `every_customer_fits` with each pool behind its own upstream.
+fn all_fit(
+    service: &Service,
+    capacities: &[Quantities],
+    customers: &[Quantities],
+    extra: &Quantities,
+) -> bool {
+    let pools: Vec<_> = ('a'..)
+        .zip(capacities)
+        .map(|(x, &capacity)| (x.to_string(), capacity))
+        .collect();
+    every_customer_fits(service.resources(), &pools, customers, extra)
 }
 
 fn compute(machines: u64, minute: u64, hour: u64, day: u64, slots: u64) -> Quantities {
@@ -72,16 +97,11 @@ fn sell(tier: Tier, snapshot: &Snapshot) -> Decision {
     one_of_each().preview(&sale("syn-buyer-1", tier, 1), snapshot, None)
 }
 
-fn stranded(service: &Service, lost: &str, required: u64, usable: u64) -> Reason {
+fn stranded(service: &Service, customers: u64, placed: u64) -> Reason {
     Reason::CapacityStranded {
         service: service.clone(),
-        lost: UpstreamId::parse(lost).unwrap(),
-        resource: match service {
-            Service::Model(_) => RPM,
-            Service::Compute => Resource::StartsPerDay,
-        },
-        required,
-        usable,
+        customers,
+        placed,
     }
 }
 
@@ -93,13 +113,12 @@ fn assert_qualified(decision: &Decision, case: &str) {
 }
 
 /// Pool a is ample. Without it, b has the requests and c has the tokens, or b has the machines
-/// and c has the starts.
-fn lopsided() -> [(Service, [Quantities; 3], [u64; 6]); 2] {
+/// and c has the starts. Neither has room for the largest plan.
+fn lopsided() -> [(Service, [Quantities; 3]); 2] {
     [
         (
             model(MODEL_A),
             [ample(), ai(900, 2_000_000, 300), ai(12, 90_000_000, 300)],
-            [32; 6],
         ),
         (
             Service::Compute,
@@ -108,61 +127,65 @@ fn lopsided() -> [(Service, [Quantities; 3], [u64; 6]); 2] {
                 compute(400, 3, 20, 60, 400),
                 compute(5, 200, 1_000, 5_000, 400),
             ],
-            [107, 107, 106, 107, 108, 108],
         ),
     ]
 }
 
 #[test]
 fn failover_limits_no_remaining_pool_can_use_together_hold_every_tier() {
-    for (service, capacities, usable) in lopsided() {
+    for (service, capacities) in lopsided() {
         let snapshot = world_of(&service, &capacities);
         let status = one_of_each().status(&snapshot);
-        assert_eq!(status.pause.len(), 1, "{service}: {:?}", status.pause);
+        assert_eq!(status.pause, [stranded(&service, 6, 0)]);
         assert_eq!(status.burst_headroom, Quantities::ZERO, "{service}");
-
-        let calls = match service {
-            Service::Model(_) => [350, 363, 382, 407, 438, 469],
-            Service::Compute => [725, 745, 778, 828, 915, 1_015],
-        };
-        for (tier, (required, usable)) in Tier::ALL.into_iter().zip(calls.into_iter().zip(usable)) {
+        for tier in Tier::ALL {
             assert_eq!(
                 held_reasons(&sell(tier, &snapshot)),
-                [stranded(&service, "syn-up-a", required, usable)],
+                [stranded(&service, 7, 0)],
                 "{service} {tier}"
             );
         }
     }
 }
 
-/// Without pool a, pool b is short of one limit and pool c of another. Together they serve exactly
-/// the reserved work, so one token or one machine less leaves work without a pool.
+/// Without pool a, pool b is short of one limit and pool c of another. The smallest amount in c
+/// that leaves room for every customer and the reserve qualifies, and one less holds the sale.
 #[test]
 fn failover_different_limits_that_fit_exactly_qualify_and_one_less_holds() {
+    let plan = Tier::Usd500.single_seat();
+    let accepted = book(vec![
+        singles("syn-base-a", Tier::Usd100, 1),
+        singles("syn-base-b", Tier::Usd500, 1),
+    ]);
     for (service, first, second) in [
-        (model(MODEL_A), (RPM, 200), TPM),
-        (
-            Service::Compute,
-            (Resource::StartsPerDay, 300),
-            Resource::Machines,
-        ),
+        (model(MODEL_A), RPM, TPM),
+        (Service::Compute, Resource::StartsPerDay, Resource::Machines),
     ] {
         for tier in Tier::ALL {
-            let needed = needed_with(tier);
-            let (unit, in_b) = first;
-            let exact = ((needed[unit] - in_b) * needed[second]).div_ceil(needed[unit]);
+            let customers = [Tier::Usd100, Tier::Usd500, tier].map(Tier::single_seat);
+            let needed = required(&customers)[second];
             let with = |in_c| {
                 let [mut b, mut c] = [ample(), ample()];
-                b[unit] = in_b;
+                b[first] = plan[first];
                 c[second] = in_c;
-                world_of(&service, &[ample(), b, c])
+                [ample(), b, c]
             };
-            let usable = in_b + (exact - 1) * needed[unit] / needed[second];
-            assert!(usable < needed[unit]);
-            assert_qualified(&sell(tier, &with(exact)), &format!("{service} {tier}"));
+            let fits = |in_c| all_fit(&service, &with(in_c), &customers, &Quantities::ZERO);
+            let exact = match service {
+                // The requests that b has left carry no more tokens than the $500 plan.
+                Service::Model(_) => needed - plan[second],
+                Service::Compute => (1..=needed).find(|&n| fits(n)).unwrap(),
+            };
+            assert!(fits(exact) && !fits(exact - 1), "{service} {tier}");
+
+            let decide = |in_c| {
+                let buyer = sale("syn-buyer-1", tier, 1);
+                accepted.preview(&buyer, &world_of(&service, &with(in_c)), None)
+            };
+            assert_qualified(&decide(exact), &format!("{service} {tier}"));
             assert_eq!(
-                held_reasons(&sell(tier, &with(exact - 1))),
-                [stranded(&service, "syn-up-a", needed[unit], usable)],
+                codes(&decide(exact - 1)),
+                ["CAPACITY_STRANDED"].into(),
                 "{service} {tier}"
             );
         }
@@ -202,16 +225,17 @@ fn failover_one_limit_split_unevenly_still_counts_in_full() {
     }
 }
 
-/// Three suppliers of half the need each are valid: any two carry all of it.
+/// Any two of three equal suppliers carry the book when each has a little more than half the
+/// need. Exact halves can cut through a customer.
 #[test]
 fn failover_three_even_suppliers_qualify_every_tier_until_one_is_lost_or_downgraded() {
     for tier in Tier::ALL {
-        let half = Quantities(needed_with(tier).0.map(|q| q.div_ceil(2)));
+        let bit_over_half = Quantities(needed_with(tier).0.map(|q| (q * 53).div_ceil(100)));
         for service in [model(MODEL_A), Service::Compute] {
             let case = format!("{service} {tier}");
-            assert_qualified(&sell(tier, &world_of(&service, &[half; 3])), &case);
+            assert_qualified(&sell(tier, &world_of(&service, &[bit_over_half; 3])), &case);
 
-            let after_loss = sell(tier, &world_of(&service, &[half; 2]));
+            let after_loss = sell(tier, &world_of(&service, &[bit_over_half; 2]));
             assert!(
                 held_reasons(&after_loss)
                     .iter()
@@ -222,62 +246,131 @@ fn failover_three_even_suppliers_qualify_every_tier_until_one_is_lost_or_downgra
     }
 
     let accepted = one_of_each();
+    let service = model(MODEL_A);
     let roomy = ai(210, 21_000_000, 70);
-    let status = accepted.status(&world_of(&model(MODEL_A), &[roomy; 3]));
-    assert_eq!(status.pause, []);
-    assert_eq!(status.burst_headroom[RPM], 2 * 210 - 344);
+    assert_eq!(accepted.status(&world_of(&service, &[roomy; 3])).pause, []);
 
-    // Two different downgrades leave 354 requests and 36 million tokens after losing a.
+    // Two different downgrades leave 354 requests and 36 million tokens after losing a. The book
+    // and its reserve need 344 and 34,375,000. But b carries only 144 requests and c the tokens of
+    // 150. Beside the reserve of 69, that is the 225 requests of the three largest plans.
     let downgraded = [roomy, ai(144, 21_000_000, 70), ai(210, 15_000_000, 70)];
-    let status = accepted.status(&world_of(&model(MODEL_A), &downgraded));
-    assert_eq!(
-        status.pause,
-        [stranded(&model(MODEL_A), "syn-up-a", 344, 144 + 150)]
-    );
+    let status = accepted.status(&world_of(&service, &downgraded));
+    assert_eq!(status.pause, [stranded(&service, 6, 3)]);
     assert_eq!(status.burst_headroom, Quantities::ZERO);
     assert_eq!(accepted.contracts().len(), 6);
 }
 
+/// Two contracts of one plan on four equal suppliers. One supplier is lost, then one limit of
+/// another is cut to about a third. The sale of a third contract, the pause, the reserve and the
+/// burst must match a search through every choice at each step, on every plan and limit.
 #[test]
-fn failover_pools_behind_one_upstream_are_lost_and_split_as_one_group() {
+fn failover_every_tier_and_limit_matches_every_choice_after_a_loss_and_a_downgrade() {
+    let mut outcomes: BTreeMap<&str, u32> = BTreeMap::new();
+    for tier in Tier::ALL {
+        let plan = tier.single_seat();
+        let accepted = book(vec![singles("syn-base", tier, 2)]);
+        let each = Quantities(plan.0.map(|q| (q * 19).div_ceil(10).max(1)));
+        for service in [model(MODEL_A), Service::Compute] {
+            for &limit in service.resources() {
+                let mut cut = each;
+                cut[limit] = (each[limit] * 7 / 19).max(1);
+                for (step, capacities) in [
+                    ("before", vec![each; 4]),
+                    ("lost", vec![each; 3]),
+                    ("cut", vec![each, each, cut]),
+                ] {
+                    let case = format!("{service} {tier} {} {step}", limit.name());
+                    let snapshot = world_of(&service, &capacities);
+                    let fits = |customers: &[_], extra: &_| {
+                        all_fit(&service, &capacities, customers, extra)
+                    };
+
+                    let buyer = sale("syn-buyer-1", tier, 1);
+                    let sold = match accepted.preview(&buyer, &snapshot, None) {
+                        Decision::Held { .. } => "held",
+                        _ => "sold",
+                    };
+                    let expected = fits(&[plan; 3], &Quantities::ZERO);
+                    assert_eq!(sold == "sold", expected, "{case}");
+
+                    let status = accepted.status(&snapshot);
+                    let paused = !status.pause.is_empty();
+                    assert_eq!(paused, !fits(&[plan; 2], &Quantities::ZERO), "{case}");
+                    let burst = status.burst_headroom;
+                    let mut one_service = Quantities::ZERO;
+                    for &r in service.resources() {
+                        one_service[r] = burst[r];
+                    }
+                    if paused {
+                        assert_eq!(burst, Quantities::ZERO, "{case}");
+                    } else {
+                        assert!(fits(&[plan; 2], &one_service), "{case}: {burst:?}");
+                    }
+                    for outcome in [
+                        sold,
+                        if paused { "paused" } else { "open" },
+                        if one_service == Quantities::ZERO {
+                            "no burst"
+                        } else {
+                            "burst"
+                        },
+                    ] {
+                        *outcomes.entry(outcome).or_default() += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Every outcome was reached.
+    assert!(
+        outcomes.len() == 6 && outcomes.values().all(|&n| n > 40),
+        "{outcomes:?}"
+    );
+}
+
+#[test]
+fn failover_pools_behind_one_upstream_are_lost_as_one_group() {
     let service = model(MODEL_A);
-    let whole = Quantities(needed_with(Tier::Usd2000).0);
-    let behind_b = |b1, b2, c| {
-        let mut all = pools(&service, &[b1, b2, c]);
-        all[1].upstream = all[0].upstream.clone();
+    let sold = |ups: [&str; 4], capacities: [Quantities; 4]| {
+        let mut all = pools(&service, &capacities);
+        for (pool, up) in all.iter_mut().zip(ups) {
+            pool.upstream = UpstreamId::parse(up).ok();
+        }
         all.extend(compute_pools(SYN));
-        world(all, SYN)
+        let buyer = sale("syn-buyer-1", Tier::Usd20, 1);
+        SalesBook::default().preview(&buyer, &world(all, SYN), None)
     };
-    let half = Quantities(whole.0.map(|q| q.div_ceil(2)));
+    let two_groups = ["syn-up-a", "syn-up-a", "syn-up-b", "syn-up-b"];
+    let [whole, half] = [ai(7, 625_000, 3), ai(4, 400_000, 2)];
     assert_qualified(
-        &sell(Tier::Usd2000, &behind_b(half, half, whole)),
-        "one quota in two even pools",
+        &sold(two_groups, [whole, half, half, whole]),
+        "one whole pool each",
     );
-
-    // Losing c leaves both pools of the first upstream. One has the requests, one the tokens.
-    let decision = sell(
-        Tier::Usd2000,
-        &behind_b(ai(469, 1_000_000, 152), ai(19, 46_875_000, 152), whole),
+    assert_qualified(
+        &sold(
+            ["syn-up-a", "syn-up-b", "syn-up-c", "syn-up-d"],
+            [whole, whole, half, half],
+        ),
+        "two whole pools behind different upstreams",
     );
+    // Both whole pools go at once, and neither half takes a call of the whole plan.
     assert_eq!(
-        held_reasons(&decision),
-        [stranded(&service, "syn-up-c", 469, 10 + 19)]
+        held_reasons(&sold(two_groups, [whole, whole, half, half])),
+        [stranded(&service, 1, 0)]
     );
-
-    // Losing the first upstream takes both of its pools, so c alone must carry everything.
-    let mut short = whole;
-    short[RPM] -= 1;
-    let decision = sell(Tier::Usd2000, &behind_b(whole, whole, short));
     assert!(matches!(
-        held_reasons(&decision),
-        [Reason::CapacityShortfall { resource: RPM, required: 469, available: 468, lost: Some(up), .. }]
-            if up.as_str() == "syn-up-a"
+        held_reasons(&sold(two_groups, [whole, whole, ai(1, 1, 1), ai(5, 624_998, 1)])),
+        [
+            Reason::CapacityShortfall { resource: RPM, required: 7, available: 6, lost: Some(up), .. },
+            Reason::CapacityShortfall { resource: TPM, required: 625_000, available: 624_999, .. },
+            Reason::CapacityShortfall { resource: Resource::AiStreams, required: 3, available: 2, .. },
+        ] if up.as_str() == "syn-up-a"
     ));
 }
 
 #[test]
 fn failover_every_model_needs_pools_that_work_together() {
-    let [(_, capacities, _), _] = lopsided();
+    let [(_, capacities), _] = lopsided();
     let mut snapshot = world_of(&model(MODEL_A), &[ample(), ample()]);
     let mut all: Vec<Pool> = pools(&model(MODEL_A), &[ample(), ample()]);
     all.extend(compute_pools(SYN));
@@ -295,225 +388,340 @@ fn failover_every_model_needs_pools_that_work_together() {
     snapshot.catalog.insert(ModelId::parse(MODEL_B).unwrap());
     assert_eq!(
         held_reasons(&sell(Tier::Usd20, &snapshot)),
-        [stranded(&model(MODEL_B), "syn-up-x", 350, 32)]
+        [stranded(&model(MODEL_B), 7, 0)]
     );
 }
 
-/// One $20 contract makes five calls of 100,000 tokens a minute. The three pools left hold the
-/// reserved 625,000 tokens either way, but a call cannot be cut in two.
+/// Once pool z is lost, pool a takes only customer x, for model a, and pool b takes only customer
+/// y, for model b. The pool that serves both models must then take x for model b, so y has no pool
+/// for model a. Each model has room on its own.
 #[test]
-fn failover_booked_calls_are_never_cut_between_pools() {
-    let with = |tokens: [u64; 3]| {
-        let left = tokens.map(|t| ai(900, t, 300));
-        let snapshot = world_of(&model(MODEL_A), &[ample(), left[0], left[1], left[2]]);
-        SalesBook::default().preview(&sale("syn-buyer-1", Tier::Usd20, 1), &snapshot, None)
+fn failover_two_models_cannot_both_count_on_one_shared_pool() {
+    let [x, y] = [ai(10, 1_000_000, 2), ai(5, 500_000, 6)];
+    let assessed = |services: &[Service], shared: Quantities| {
+        let pool_for = |name: &str, capacity, models: &[&str]| {
+            let routes = models
+                .iter()
+                .map(|m| route(&format!("syn-route-{name}-{m}"), model(m), SYN))
+                .collect();
+            pool(
+                &format!("syn-pool-{name}"),
+                &format!("syn-up-{name}"),
+                capacity,
+                routes,
+            )
+        };
+        Supply::new(vec![
+            pool_for("a", ai(14, 1_375_000, 4), &[MODEL_A]),
+            pool_for("b", ai(9, 875_000, 8), &[MODEL_B]),
+            pool_for("shared", shared, &[MODEL_A, MODEL_B]),
+            pool_for("z", ample(), &[MODEL_A, MODEL_B]),
+        ])
+        .unwrap()
+        .assess(services, &[x, y])
+        .unwrap()
+        .reasons
     };
-    assert_qualified(&with([200_000, 200_000, 225_000]), "2 + 2 + 2 calls");
-    assert_eq!(
-        held_reasons(&with([190_000, 190_000, 245_000])),
-        [stranded(&model(MODEL_A), "syn-up-a", 5, 1 + 1 + 2)]
-    );
+    let either = ai(10, 1_000_000, 6);
+    let both = ai(15, 1_500_000, 8);
+    let models = [model(MODEL_A), model(MODEL_B)];
+    assert_eq!(assessed(&models[..1], either), []);
+    assert_eq!(assessed(&models[1..], either), []);
+    assert_eq!(assessed(&models, either), [stranded(&models[0], 2, 1)]);
+    assert_eq!(assessed(&models, both), []);
 }
 
-fn assess(service: &Service, capacities: &[Quantities], demand: &Quantities) -> Assessment {
+/// The assessment of a book with these customers.
+fn assess_book(
+    service: &Service,
+    capacities: &[Quantities],
+    customers: &[Quantities],
+) -> Assessment {
     Supply::new(pools(service, capacities))
         .unwrap()
-        .assess(service, demand)
+        .assess(std::slice::from_ref(service), customers)
         .unwrap()
 }
 
-/// The most of `parts` equal parts of `work` that `pool` can take, found by adding one at a time.
-fn most(service: &Service, pool: &Quantities, work: &Quantities, parts: u64) -> u64 {
-    let fits = |n: &u64| {
-        service.resources().iter().all(|&r| {
-            u128::from(*n) * u128::from(work[r]) <= u128::from(pool[r]) * u128::from(parts)
-        })
-    };
-    (1..=parts).take_while(fits).last().unwrap_or(0)
+/// The assessment of a book with one customer.
+fn assess(service: &Service, capacities: &[Quantities], customer: &Quantities) -> Assessment {
+    assess_book(service, capacities, &[*customer])
 }
 
-fn split(service: &Service, left: &[Quantities], work: &Quantities, parts: u64) -> u64 {
-    left.iter().map(|p| most(service, p, work, parts)).sum()
-}
-
+/// A $20 customer needs 5 requests, 500,000 tokens and 2 streams. Its reserve is 2, 125,000 and 1.
+/// After losing pool a, only pool b has room for the customer.
 #[test]
-fn failover_burst_room_is_room_the_remaining_pools_can_use_together() {
-    let booked = one_of_each().demand().unwrap();
-    let required = booked.required_with_reserve().unwrap();
-    for (service, left, burst, unusable) in [
+fn failover_burst_room_is_one_pool_beside_the_customer_and_the_reserve_it_must_keep() {
+    let plan = Tier::Usd20.single_seat();
+    for (left, burst) in [
+        // Pool c keeps the reserve, so b offers all it has left.
+        (
+            vec![ai(20, 900_000, 8), ai(20, 190_000, 8)],
+            ai(15, 400_000, 6),
+        ),
+        // Pool c keeps half of the reserve. Half a request and half a stream in b count as one.
+        (
+            vec![ai(20, 900_000, 8), ai(20, 62_500, 8)],
+            ai(14, 337_500, 5),
+        ),
+        // The reserve takes the last request, so tokens alone are no room for a call.
+        (vec![ai(7, 9_000_000, 9)], Quantities::ZERO),
+    ] {
+        let capacities = [&[ample()], left.as_slice()].concat();
+        let assessment = assess(&model(MODEL_A), &capacities, &plan);
+        assert_eq!(assessment.reasons, [], "{left:?}");
+        assert_eq!(assessment.burst_headroom, burst, "{left:?}");
+        assert!(all_fit(&model(MODEL_A), &capacities, &[plan], &burst));
+    }
+}
+
+/// The whole burst fits in one pool as a seventh customer does, beside one contract on every plan
+/// and their reserve.
+#[test]
+fn failover_the_whole_burst_fits_beside_a_book_split_between_pools() {
+    let plans = Tier::ALL.map(Tier::single_seat);
+    let needed = required(&plans);
+    for (service, capacities) in [
         (
             model(MODEL_A),
-            [ai(700, 30_000_000, 200), ai(250, 45_000_000, 90)],
-            ai(206, 20_606_831, 86),
-            RPM,
+            [ample(), ai(300, 30_000_000, 200), ai(250, 45_000_000, 90)],
         ),
+        (model(MODEL_A), [ai(300, 30_000_000, 100); 3]),
         (
             Service::Compute,
-            [compute(90, 20, 150, 500, 60), compute(40, 35, 120, 700, 25)],
-            compute(15, 6, 81, 185, 17),
-            Resource::Machines,
+            [
+                ample(),
+                compute(90, 20, 150, 500, 60),
+                compute(40, 35, 120, 700, 25),
+            ],
         ),
     ] {
-        let assessment = assess(&service, &[ample(), left[0], left[1]], &booked);
+        let limits = service.resources();
+        let covers = |pool: &Quantities| limits.iter().all(|&r| pool[r] >= needed[r]);
+        assert!(
+            !capacities[1..].iter().any(covers),
+            "no pool left has it all"
+        );
+        let assessment = assess_book(&service, &capacities, &plans);
         assert_eq!(assessment.reasons, [], "{service}");
-        assert_eq!(assessment.burst_headroom, burst, "{service}");
+        let burst = assessment.burst_headroom;
+        assert!(limits.iter().all(|&r| burst[r] > 0), "{service} {burst:?}");
+        assert!(all_fit(&service, &capacities, &plans, &burst), "{service}");
+    }
+}
 
-        let parts = 100_000;
-        let with_burst = required.checked_add(&burst).unwrap();
-        assert!(split(&service, &left, &with_burst, parts) + 2 >= parts);
-        // The totals promise room for a burst that these pools could never serve.
-        let mut totals = left[0].checked_add(&left[1]).unwrap();
-        assert!(totals[unusable] - required[unusable] > 2 * burst[unusable]);
-        for r in Resource::ALL {
-            totals[r] = totals[r].max(required[r]);
+/// Every mix of whole calls that uses up `tokens` steps in at most `calls` calls, largest first.
+fn mixes(tokens: u64, calls: u64, largest: u64) -> Vec<Vec<u64>> {
+    if tokens == 0 {
+        return vec![vec![]];
+    }
+    if calls == 0 {
+        return vec![];
+    }
+    let mut all = Vec::new();
+    for first in 1..=largest.min(tokens) {
+        for rest in mixes(tokens - first, calls - 1, first) {
+            all.push([vec![first], rest].concat());
         }
-        assert!(split(&service, &left, &totals, parts) < parts * 9 / 10);
     }
-
-    let even = assess(&model(MODEL_A), &[ai(300, 30_000_000, 100); 3], &booked);
-    assert_eq!(even.burst_headroom, ai(256, 25_625_000, 88));
-
-    // No burst room at all while a loss leaves less than the base and its reserve.
-    let [(service, capacities, _), _] = lopsided();
-    let held = assess(&service, &capacities, &booked);
-    assert_eq!(held.burst_headroom, Quantities::ZERO);
+    all
 }
 
-/// A peak may mix short and long calls. Every whole call must have a pool after the loss.
-#[test]
-fn failover_a_peak_of_short_and_long_calls_fits_what_qualifies() {
-    /// Calls of one kind: how many, the tokens of each, and thousandths of a stream of each.
-    type Calls = (u64, u64, u64);
-    fn fits(left: &[Quantities; 2], short: Calls, long: Calls) -> bool {
-        let within = |pool: &Quantities, s: u64, l: u64| {
-            s + l <= pool[RPM]
-                && s * short.1 + l * long.1 <= pool[TPM]
-                && s * short.2 + l * long.2 <= pool[Resource::AiStreams] * 1_000
-        };
-        (0..=short.0).any(|s| {
-            (0..=long.0)
-                .any(|l| within(&left[0], s, l) && within(&left[1], short.0 - s, long.0 - l))
-        })
-    }
-    // 275 calls, 27.5 million tokens and at most 89 streams: the full booked limits of six plans.
-    let peaks: [(Calls, Calls); 3] = [
-        ((200, 5_000, 100), (75, 353_000, 900)),
-        ((140, 20_000, 200), (135, 182_000, 450)),
-        ((275, 100_000, 323), (0, 0, 0)),
-    ];
-    let booked = one_of_each().demand().unwrap();
-    let enough = [ai(200, 90_000_000, 66), ai(900, 14_500_000, 100)];
-    assert_eq!(
-        assess(&model(MODEL_A), &[ample(), enough[0], enough[1]], &booked).reasons,
-        []
-    );
-    let [(_, [_, b, c], _), _] = lopsided();
-    for (short, long) in peaks {
-        assert_eq!(short.0 + long.0, booked[RPM]);
-        assert!(short.0 * short.1 + long.0 * long.1 <= booked[TPM]);
-        assert!(fits(&enough, short, long), "{short:?} {long:?}");
-        assert!(!fits(&[b, c], short, long), "{short:?} {long:?}");
-    }
+/// Whether each call can go whole to one of the pools `left` with room for `reserve` to spare.
+fn mix_fits(calls: &[u64], left: &mut [Quantities], reserve: &Quantities) -> bool {
+    let Some((&tokens, rest)) = calls.split_first() else {
+        let room: Vec<_> = left.iter().copied().map(Some).collect();
+        return holds(&Resource::AI, &room, reserve);
+    };
+    (0..left.len()).any(|i| {
+        if left[i][RPM] == 0 || left[i][TPM] < tokens {
+            return false;
+        }
+        left[i][RPM] -= 1;
+        left[i][TPM] -= tokens;
+        let fits = mix_fits(rest, left, reserve);
+        left[i][RPM] += 1;
+        left[i][TPM] += tokens;
+        fits
+    })
 }
 
-/// Every two or three small pools that can remain for one $20 contract. The decision must agree
-/// with trying every split: the five booked calls whole, and the reserved work in 525 parts, which
-/// cut its 7 requests, 25 token steps and 3 streams without a remainder.
+/// Four rules on every two or three small pools that can remain for one $20 contract. A world can
+/// serve the contract when every mix of its calls has a pool for each whole call and room for the
+/// reserve, chosen with every size known in advance. Only the rule of this crate never sells a
+/// world that cannot. Tokens count in steps of 50,000.
 #[test]
-fn failover_the_decision_matches_every_split_of_small_pools() {
-    const STEP: u64 = 25_000;
+fn failover_only_whole_customers_never_oversell_small_pools() {
+    const STEP: u64 = 50_000;
     let service = model(MODEL_A);
     let booked = Tier::Usd20.single_seat();
-    let required = booked.required_with_reserve().unwrap();
-    assert_eq!(Resource::AI.map(|r| required[r]), [7, 25 * STEP, 3]);
-    let in_steps = |q: &Quantities| ai(q[RPM], q[TPM] / STEP, q[Resource::AiStreams]);
-    let covers = |pool: &Quantities| Resource::AI.iter().all(|&r| pool[r] >= required[r]);
-
-    let sizes = |requests: &[u64], steps: &[u64], streams: &[u64]| -> Vec<Quantities> {
-        let mut sizes = Vec::new();
-        for &rpm in requests {
-            for &tokens in steps {
-                sizes.extend(streams.iter().map(|&s| ai(rpm, tokens * STEP, s)));
-            }
-        }
-        sizes
-    };
-    let two = sizes(&[1, 2, 3, 4, 7], &[4, 7, 8, 11, 12, 13, 17, 25], &[1, 2, 3]);
-    let three = sizes(&[1, 2, 7], &[4, 7, 8, 11, 13], &[1, 3]);
-    let mut pairs = Vec::new();
-    for (i, &b) in two.iter().enumerate() {
-        pairs.extend(two[i..].iter().map(|&c| vec![b, c]));
-    }
-    let mut triples = Vec::new();
-    for (i, &b) in three.iter().enumerate() {
-        for (j, &c) in three.iter().enumerate().skip(i) {
-            triples.extend(three[j..].iter().map(|&d| vec![b, c, d]));
-        }
-    }
-
-    // How many worlds there are, how many can serve the book, how many of the others adding up
-    // each limit would oversell, and how many good ones asking for one full pool would refuse.
-    for (worlds, expected) in [
-        (pairs, [7_260, 382, 920, 262]),
-        (triples, [4_960, 308, 1_708, 308]),
-    ] {
-        let mut counts = [0; 4];
-        for left in worlds {
-            let steps: Vec<Quantities> = left.iter().map(in_steps).collect();
-            let serves = split(&service, &steps, &in_steps(&required), 525) >= 525
-                && split(&service, &steps, &in_steps(&booked), 5) >= 5;
-
-            let decided = assess(&service, &[&[ample()], left.as_slice()].concat(), &booked);
-            assert_eq!(decided.reasons.is_empty(), serves, "{left:?}");
-
-            let total = left
+    let required = required(&[booked]);
+    let reserve = Quantities(std::array::from_fn(|r| required.0[r] - booked.0[r]));
+    assert_eq!(Resource::AI.map(|r| reserve[r]), [2, 125_000, 1]);
+    let peaks = mixes(booked[TPM] / STEP, booked[RPM], booked[TPM] / STEP);
+    assert_eq!(peaks.len(), 30);
+    let serves = |left: &[Quantities], burst: &[u64]| {
+        peaks.iter().all(|mix| {
+            let calls: Vec<u64> = mix
                 .iter()
-                .fold(Quantities::ZERO, |sum, pool| sum.checked_add(pool).unwrap());
-            for (count, hit) in counts.iter_mut().zip([
-                true,
-                serves,
-                covers(&total) && !serves,
-                !left.iter().any(covers) && serves,
-            ]) {
-                *count += u32::from(hit);
+                .map(|steps| steps * STEP)
+                .chain(burst.iter().copied())
+                .collect();
+            mix_fits(&calls, &mut left.to_vec(), &reserve)
+        })
+    };
+
+    let mut sizes = Vec::new();
+    for requests in [2, 3, 5, 7] {
+        sizes.extend([3, 5, 6, 8, 10, 13, 20].map(|steps| ai(requests, steps * STEP, 3)));
+    }
+    let mut pairs = Vec::new();
+    let mut triples = Vec::new();
+    for (i, &b) in sizes.iter().enumerate() {
+        for (j, &c) in sizes.iter().enumerate().skip(i) {
+            pairs.push(vec![b, c]);
+            triples.extend(sizes[j..].iter().map(|&d| vec![b, c, d]));
+        }
+    }
+
+    for (worlds, expected) in [
+        (
+            pairs,
+            Counts {
+                worlds: 406,
+                good: 159,
+                totals_oversell: 73,
+                shares_oversell: 17,
+                one_pool: 55,
+                sold: 153,
+                burst: 125,
+            },
+        ),
+        (
+            triples,
+            Counts {
+                worlds: 4_060,
+                good: 3_042,
+                totals_oversell: 837,
+                shares_oversell: 584,
+                one_pool: 784,
+                sold: 2_036,
+                burst: 2_036,
+            },
+        ),
+    ] {
+        let mut counts = Counts::default();
+        for left in worlds {
+            let good = serves(&left, &[]);
+            let sum = left
+                .iter()
+                .fold(Quantities::ZERO, |sum, p| sum.checked_add(p).unwrap());
+            let covers = |pool: &Quantities| Resource::AI.iter().all(|&r| pool[r] >= required[r]);
+            let room: Vec<_> = left.iter().copied().map(Some).collect();
+            let equal_calls: u64 = left.iter().map(|p| p[RPM].min(p[TPM] / 100_000)).sum();
+            let shares = holds(&Resource::AI, &room, &required) && equal_calls >= booked[RPM];
+
+            let capacities = [&[ample()], left.as_slice()].concat();
+            let assessment = assess(&service, &capacities, &booked);
+            let sold = assessment.reasons.is_empty();
+            assert!(good || !sold, "{left:?}");
+            assert_eq!(
+                sold,
+                all_fit(&service, &capacities, &[booked], &Quantities::ZERO),
+                "{left:?}"
+            );
+            let burst = assessment.burst_headroom;
+            if burst[TPM] > 0 {
+                assert!(sold && serves(&left, &[burst[TPM]]), "{burst:?} {left:?}");
+                assert!(
+                    all_fit(&service, &capacities, &[booked], &burst),
+                    "{burst:?} {left:?}"
+                );
             }
+
+            counts.worlds += 1;
+            counts.good += u32::from(good);
+            counts.totals_oversell += u32::from(covers(&sum) && !good);
+            counts.shares_oversell += u32::from(shares && !good);
+            counts.one_pool += u32::from(left.iter().any(covers));
+            counts.sold += u32::from(sold);
+            counts.burst += u32::from(burst[TPM] > 0);
         }
         assert_eq!(counts, expected);
     }
 }
 
+#[derive(Debug, Default, PartialEq)]
+struct Counts {
+    worlds: u32,
+    /// Worlds that can serve the contract.
+    good: u32,
+    /// Worlds that cannot, but have enough of each limit in total.
+    totals_oversell: u32,
+    /// Worlds that cannot, but whose shares and equal calls add up.
+    shares_oversell: u32,
+    /// Worlds with one pool that has everything, reserve included.
+    one_pool: u32,
+    /// Worlds that this crate sells.
+    sold: u32,
+    /// Worlds that this crate sells and offers a burst in.
+    burst: u32,
+}
+
 #[test]
-fn failover_amounts_too_large_to_compare_hold_and_one_large_pool_still_counts() {
-    // Three requirements near 2^62 with no common factor.
-    let demand = ai((1 << 61) + 1, (1 << 61) + 3, (1 << 61) + 9);
-    let required = demand.required_with_reserve().unwrap();
+fn failover_huge_amounts_and_large_books_are_decided_exactly_or_held() {
     let service = model(MODEL_A);
-    let supply = |capacities: &[Quantities]| {
+    let supply = |capacities: &[Quantities], customers: &[Quantities]| {
         Supply::new(pools(&service, capacities))
             .unwrap()
-            .assess(&service, &demand)
+            .assess(std::slice::from_ref(&service), customers)
     };
-    let half = Quantities(required.0.map(|q| q.div_ceil(2)));
-    assert_eq!(supply(&[half; 3]), Err(Overflow));
-    assert_eq!(supply(&[required; 2]).unwrap().reasons, []);
+    // Requirements near 2^62 with no common factor.
+    let huge = ai((1 << 61) + 1, (1 << 61) + 3, (1 << 61) + 9);
+    let whole = required(&[huge]);
+    let mut short = whole;
+    short[TPM] -= 1;
+    assert_eq!(supply(&[whole; 2], &[huge]).unwrap().reasons, []);
+    assert_eq!(
+        supply(&[whole, short, ai(1, 1, 1)], &[huge])
+            .unwrap()
+            .reasons,
+        []
+    );
+    assert_eq!(
+        supply(&[whole, short], &[huge]).unwrap().reasons.len(),
+        1,
+        "one token short"
+    );
+    assert_eq!(supply(&[whole; 2], &[huge; 8]), Err(Overflow));
+    assert_eq!(
+        supply(&[Quantities([u64::MAX; 8]); 3], &[huge]),
+        Err(Overflow)
+    );
 
-    // 65,536 contracts on every plan, with every pool short of a different limit.
-    let demand = Quantities(one_of_each().demand().unwrap().0.map(|q| q * 65_537))
-        .checked_add(&contract(Tier::Usd20, 8).entitlement().unwrap())
-        .unwrap();
-    let required = demand.required_with_reserve().unwrap();
+    // Five limits near 10^8 with no common factor. Two of the three pools carry two customers.
+    let each = compute(
+        100_000_007,
+        100_000_037,
+        100_000_039,
+        100_000_049,
+        100_000_073,
+    );
+    let roomy = Quantities(each.0.map(|q| q + q / 4 + 1));
+    let large = assess_book(&Service::Compute, &[roomy; 3], &[each; 2]);
+    assert_eq!(large.reasons, []);
+
+    // 5,000 contracts on every plan, with every pool short of a different limit.
+    let customers = Tier::ALL.map(Tier::single_seat).repeat(5_000);
+    let needed = required(&customers);
     let short_of = |limit: Resource| {
-        let mut capacity = Quantities(required.0.map(|q| q * 2));
-        capacity[limit] = required[limit] / 2 + 7;
+        let mut capacity = Quantities(needed.0.map(|q| q * 2));
+        capacity[limit] = needed[limit] / 2 + needed[limit] / 1_000;
         capacity
     };
     let [rpm, tpm, streams] = Resource::AI.map(short_of);
-    let large = assess(&service, &[ample(), rpm, tpm, streams, rpm, tpm], &demand);
+    let large = supply(&[ample(), rpm, tpm, streams, rpm, tpm], &customers).unwrap();
     assert_eq!(large.reasons, []);
-    assert_eq!(
-        large.burst_headroom,
-        ai(22_538_372, 2_253_837_175_002, 7_294_241)
-    );
 }
 
 /// How many ways there are to give each call, by its tokens, to one of the pools `left` without
@@ -552,6 +760,7 @@ fn failover_booked_calls_with_no_whole_split_hold_the_sale() {
             [215_000; 3],
             [120_000, 120_000, 120_000, 120_000, 20_000].as_slice(),
         ),
+        ([200_000, 200_000, 225_000], &[250_000, 250_000]),
         ([190_000, 190_000, 390_000], &[250_000, 250_000]),
         ([400_000; 3], &[500_000]),
     ] {
@@ -561,8 +770,9 @@ fn failover_booked_calls_with_no_whole_split_hold_the_sale() {
         assert_eq!(whole_splits(calls, &left), 0, "{calls:?} in {tokens:?}");
 
         let (decision, status) = one_customer(&left);
-        assert_eq!(codes(&decision), ["CAPACITY_STRANDED"].into(), "{tokens:?}");
-        assert_eq!(status.pause.len(), 1, "{tokens:?}");
+        let reasons = [stranded(&model(MODEL_A), 1, 0)];
+        assert_eq!(held_reasons(&decision), reasons, "{tokens:?}");
+        assert_eq!(status.pause, reasons, "{tokens:?}");
         assert_eq!(status.burst_headroom, Quantities::ZERO, "{tokens:?}");
     }
 }

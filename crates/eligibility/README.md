@@ -21,28 +21,33 @@ Records about other route ids in pools the sale does not count or for models it 
 
 Every id parses only as lowercase ASCII words joined by single hyphens, with no placeholder word such as `tbd`. Case, spacing, punctuation and invisible variants of a name are rejected rather than counted as a second supplier, failure group, record or decision. A caller maps an upstream that does not parse to unknown, which holds its pool.
 
-`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection is the decision's approved plan, proven by its record like any other claim. It must cover every tier's seats in the book after the sale, and its stress margin speaks for the plan, not the book. Its seats are never booked, counted against supply or charged to cash. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. Each resource holds the smallest headroom of any service that uses it. A burst on any service spends the pot for all, so bursts never reach the base or the 20% reserve. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
+`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection is the decision's approved plan, proven by its record like any other claim. It must cover every tier's seats in the book after the sale, and its stress margin speaks for the plan, not the book. Its seats are never booked, counted against supply or charged to cash. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. After any one loss, one pool of each service has room for the whole pot, even as a single call, beside the base and the 20% reserve. A burst on any service spends the pot for all. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
 
 ## Capacity after a loss
 
-For every service and every upstream, the crate removes the pools behind that upstream and asks whether the pools left can serve the book and the sale together. A call takes its request, its tokens and its stream from one pool. A machine takes its starts and its slot from one pool. So each pool serves one share of all the work, and its scarcest limit sets that share. A sale needs all of these after each loss:
+Every sale must survive the loss of any one upstream, with all the pools behind it. A sale needs all of these after each loss:
 
-- Each limit, added up over the pools, covers the demand plus the 20% reserve.
-- The shares of that reserved demand add up to at least the whole. The comparison is exact, with no rounding.
-- The booked calls, or machine starts, each fit whole in one pool.
+- Each limit, added up over the pools left, covers the demand plus the 20% reserve. Otherwise the reason is `CAPACITY_SHORTFALL`.
+- Each customer still has a pool. Every contract gets a home pool and a backup pool behind another upstream. Both have room for everything the contract allows, beside the other customers there.
+- The pools left hold the whole reserve in the room beside the customers. They may share it, each with the same part of every limit.
 
-For example, a book needs 344 requests and 34,375,000 tokens a minute with its reserve. One pool left has 900 requests and 2,000,000 tokens. The other has 12 requests and 90,000,000 tokens. Both totals are large enough, but the pools serve only 20 and 12 calls. The crate reports `CAPACITY_STRANDED` with `required=344 usable=32`.
+If the last two fail, the reason is `CAPACITY_STRANDED`. It says how many customers, largest first, found both pools beside the reserve.
 
-When one pool is left, its own limits decide. An even split over any number of pools counts in full. Burst headroom uses the same shares, so the pools left can serve the base, the reserve and the whole burst together.
+A customer is never split between pools, because no input limits a single call. A $20 plan allows 500,000 tokens a minute, and all of them may be one call. The crate does not invent a smaller limit. It holds the sale when no pool can take the whole plan.
+
+Totals and shares do not show this. Say three pools of 215,000 tokens are left for one $20 customer, who needs 625,000 with the reserve. The plan allows four calls of 120,000 tokens and one of 20,000. No pool takes two of the large calls, so one of them has no pool. The crate reports `CAPACITY_STRANDED` with `customers=1 placed=0`.
+
+The same holds for computers. A customer may keep every machine in one pool running and restart the machines of another all day, so starts in a full pool are worth nothing.
 
 The rule rests on these assumptions and has these limits:
 
-- It proves that a split exists. The router must then send each pool its share of every kind of call. A router that fills the pools in another order can still run out.
-- It treats the book as one mix. Every plan allows 100,000 tokens for each request, but plans differ in streams, machines, starts and slots. A split that works only when chosen plans go to chosen pools is held.
-- Equal calls are counted whole. Rounding calls of different sizes to whole calls can use some of the reserve.
-- No input states the largest call. A call that needs more tokens than any pool left allows in a minute has no pool, whatever the totals are.
-- Minute, hour and day limits on starts are assumed to peak together, which can hold computer pools that would serve staggered starts.
-- A book of millions of customers split over several uneven pools can overflow the exact comparison. That holds the sale with `ARITHMETIC_OVERFLOW`.
+- The router must follow the plan. It keeps each customer in one pool and moves it to its backup only when its upstream is lost. It gives a burst one pool. The crate proves that these places exist but does not return them, and each decision finds them afresh.
+- A new sale may need a customer to move. Calls can move at the next minute. Saved and running computers must be moved before the router relies on the new places.
+- It refuses some worlds that a router could serve if it knew the size of every call in advance.
+- A contract with many $2,000 seats is one customer and needs one pool for all of them.
+- The reserve is an amount of capacity. The rule does not promise that one call as large as the whole reserve fits.
+- A pool must have every limit free at once. Minute, hour and day limits on starts are assumed to peak together.
+- The search for places stops after 1,000 extra steps. A book it cannot prove by then is held.
 
 The crate has no dependencies, no I/O, no clocks and no randomness. The same inputs always give the same output.
 
@@ -75,8 +80,8 @@ cargo test --offline --locked
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
 | `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
-| `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
-| `CAPACITY_STRANDED` | After the named upstream is lost, every limit is large enough in total, but the pools left serve only `usable` of `required` calls or machine starts together. |
+| `CAPACITY_SHORTFALL` | After the named upstream is lost, a limit adds up to less than the demand plus the 20% reserve. |
+| `CAPACITY_STRANDED` | After any loss every limit is large enough in total, but only `placed` of `customers` customers have a home and a backup pool beside the reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
 | `CASH_SHORTFALL` | Cash cannot cover bills, refunds and the cost of honoring open credit, credit this book already committed and the new credit. Supplier balances offset only that honor cost. |
 | `STRESS_MARGIN_INSUFFICIENT` | The projection's net after a 10% supply price shock is not strictly positive. |

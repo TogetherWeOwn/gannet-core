@@ -114,12 +114,10 @@ fn samples() -> Vec<(Reason, &'static str)> {
         (
             Reason::CapacityStranded {
                 service: Service::Compute,
-                lost: UpstreamId::parse("syn-up-a").unwrap(),
-                resource: Resource::StartsPerDay,
-                required: 715,
-                usable: 38,
+                customers: 7,
+                placed: 5,
             },
-            "CAPACITY_STRANDED service=compute lost=syn-up-a resource=starts_per_day required=715 usable=38",
+            "CAPACITY_STRANDED service=compute customers=7 placed=5",
         ),
         (Reason::CatalogEmpty, "CATALOG_EMPTY"),
         (

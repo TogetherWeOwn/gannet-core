@@ -54,14 +54,13 @@ pub enum Reason {
         required: u64,
         available: u64,
     },
-    /// Losing `lost` leaves enough of every resource in total, but the pools that remain can serve
-    /// only `usable` of `required` equal calls or starts, counted whole in `resource`.
+    /// Any loss leaves enough of every resource in total. But only `placed` of `customers`
+    /// customers, largest first, found a home pool and a backup pool behind another upstream
+    /// beside the reserve.
     CapacityStranded {
         service: Service,
-        lost: UpstreamId,
-        resource: Resource,
-        required: u64,
-        usable: u64,
+        customers: u64,
+        placed: u64,
     },
     CatalogEmpty,
     CashShortfall {
@@ -217,14 +216,11 @@ impl fmt::Display for Reason {
             }
             Reason::CapacityStranded {
                 service,
-                lost,
-                resource,
-                required,
-                usable,
+                customers,
+                placed,
             } => write!(
                 f,
-                " service={service} lost={lost} resource={} required={required} usable={usable}",
-                resource.name()
+                " service={service} customers={customers} placed={placed}"
             ),
             Reason::CashShortfall { shortfall } => write!(f, " shortfall={shortfall}"),
             Reason::StressMarginInsufficient { deficit } => write!(f, " deficit={deficit}"),
