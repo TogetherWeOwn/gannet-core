@@ -146,13 +146,20 @@ export async function prompt_plan_and_funds(t) {
   const call = (name, at, more) => chat(t.base(), busy, { ...ask(name, ASK[0]), ...more }, { scenario: { '*': { chunks: 1 } }, clock: clock + at });
   const original = await call('denied', 0);
   t.check('a question past the balance is denied', original.status === 402 && original.body?.receipt.status === 'denied', original.status);
-  for (let i = 1; i <= 5; i++) await call(`small-${i}`, i, { max_output_tokens: 1 });
+  const fills = [];
+  for (let i = 1; i <= 5; i++) fills.push(await call(`small-${i}`, i, { max_output_tokens: 1 }));
+  t.check('five small calls fill the minute', fills.every((r) => r.status === 200 && last(r, 'receipt')), fills.map((r) => r.status));
   const answers = [];
   answers.push(await call('denied', 6));
   await setPlan(t, busy, { burst_enabled: true, burst_cap: X });
   answers.push(await call('denied', 6));
   await fund(t, busy, 'wallet', '0.000010000000');
   answers.push(await call('denied', 6));
+  // The denied ID gets this 402 in a quiet minute too. Only a new ID shows that its repeats came in a full minute, with a
+  // burst that was allowed and funded.
+  const fresh = await call('fresh', 6);
+  const burst = usd(pico(holdFor(body)) * 11n / 10n);
+  t.check('a new call at that moment needs the burst price', fresh.status === 402 && fresh.body?.receipt.required === burst, [fresh.status, fresh.body?.reason ?? fresh.body?.receipt?.required]);
   t.check('its repeat in a burst gets the recorded denial', answers.every((r) => r.status === 402 && same(r.body?.receipt, original.body.receipt)), answers.map((r) => [r.status, r.body?.reason ?? r.body?.error]));
   const changed = await call('denied', 6, { messages: [says(ASK[1])] });
   t.check('the denied ID with a changed question conflicts', changed.status === 409, changed.status);
