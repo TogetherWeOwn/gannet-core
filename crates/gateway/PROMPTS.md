@@ -27,6 +27,8 @@ None of these reaches a supplier. A 402 writes a receipt, and so does a 429 for 
 
 A 402 is the final answer for its request ID. A repeat gets the same receipt, even after a top-up or when it would now be a burst. To ask again, send a new ID.
 
+A 402 from before Core stored the question of a denial keeps its old rule. The ledger compares a repeat by price alone. The same price gets the recorded 402, also for a changed question. Another price gets 409, and the limits of the moment can answer 429. No repeat changes that receipt or stores its own question for that ID.
+
 The older count-only body, with `input_tokens` and no `messages`, carries no question. It works in synthetic mode only and keeps its stored identity, so earlier synthetic clients and replays are unchanged. Outside synthetic mode it gets 400 `prompt_required`, because a caller's own count would decide what to hold.
 
 ## Money
