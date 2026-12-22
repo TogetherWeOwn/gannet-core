@@ -57,3 +57,5 @@ jobs:
         run: worker-build --release
       - name: Verify the previous reader and restore computer state
         run: node crates/gateway/test/computer-rollback.mjs target/pre-computer/crates/gateway/wrangler.toml
+      - name: Switch Workers while prompts are pending
+        run: node crates/gateway/test/prompt-rollback.mjs target/pre-computer/crates/gateway/wrangler.toml
