@@ -1,4 +1,4 @@
-// Pass the wrangler.toml of the built previous Core. Use just one local workerd process group at a time.
+// Switches to the previous Core and back. Use just one local workerd process group at a time.
 //
 // A Stop that waits behind overdue jobs settles after them. A previous Core settles by ID, so it writes the receipt of
 // a job that ended later first, and Web can't verify the account any more. The procedure in COMPUTERS.md stops new
@@ -9,11 +9,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
 import { migrate } from './migration.mjs';
 import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user } from './runtime.mjs';
 
-const previous = path.resolve(process.argv[2]);
+const previous = earlier('01eedd5d383cca43dbb04fd3a28e44da8adfaf90');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-switch-'));
 const persist = path.join(dir, 'working');
 const accounts = ['acct_switch_a', 'acct_switch_b'];
