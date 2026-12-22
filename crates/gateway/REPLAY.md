@@ -12,7 +12,7 @@ Build the Worker first, as `scripts/check.sh` does.
 
 ```sh
 node replay/replay.mjs                                  # 4,000 requests, about a minute
-node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, about 20 minutes on 16 cores
+node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
 node replay/planted.mjs                                 # builds the copy, then tries 23 errors
 ```
 
