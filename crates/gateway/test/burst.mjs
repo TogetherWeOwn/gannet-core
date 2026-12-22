@@ -39,9 +39,10 @@ async function seat(t, name, plan = {}, wallet = '1.000000000000') {
   return acct;
 }
 
-async function ask(t, acct, request, clock, { pot, model = MODEL, scenario = healthy, input = 10, output = 10, fault } = {}) {
+async function ask(t, acct, request, clock, { pot, model = MODEL, scenario = healthy, input = 10, output = 10, question, fault } = {}) {
   const headers = pot ? { 'x-synthetic-pot': pot } : {};
-  const r = await chat(t.base(), acct, { request, model, input_tokens: input, max_output_tokens: output }, { scenario, clock, headers, fault });
+  const sent = question ? { messages: [{ role: 'user', content: question }] } : { input_tokens: input };
+  const r = await chat(t.base(), acct, { request, model, ...sent, max_output_tokens: output }, { scenario, clock, headers, fault });
   const receipt = last(r, 'receipt')?.receipt;
   const ok = r.status === 200 && receipt?.status === 'settled';
   const failure = r.headers?.['x-synthetic-failure'];
@@ -635,8 +636,10 @@ export async function t10_rr5_outside_synthetic_mode(t) {
   const estimate = await setPot(t, 'burst', 2, { ai_requests_per_minute: 1_000_000, ai_tokens_per_minute: 1_000_000_000_000 });
   const a = await seat(t, 'outside');
   const from = t.provider.log.length;
-  const base = await series(t, a, 'b', 5, T);
-  const burst = await ask(t, a, 'rr5-outside-burst', T + 5, { pot: t.acct('pot-proof') });
+  // Only a prompt is accepted here: a bare count authorizes spend in synthetic mode alone.
+  const question = 'Hello?';
+  const base = await series(t, a, 'b', 5, T, { question });
+  const burst = await ask(t, a, 'rr5-outside-burst', T + 5, { pot: t.acct('pot-proof'), question });
   const events = supplierEvents(t, from, a, [burst.request]);
   const settled = t.rt.persisted('SELECT kind FROM entry WHERE event_key = ?', eventKey('settle', burst.request)).length;
   const rows = persisted(t, [a]).length;

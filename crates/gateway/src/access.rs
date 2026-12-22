@@ -86,6 +86,14 @@ pub fn upgrade(sql: &SqlStorage) -> Result<(), Fail> {
             ],
         )?;
     }
+    // What Gannet measured before it sent a prompt. A previous Worker ignores this table and
+    // still caps each charge at the hold.
+    sql.exec(
+        "CREATE TABLE IF NOT EXISTS prompt_limit (
+           request TEXT PRIMARY KEY, input_max INTEGER NOT NULL, output_max INTEGER NOT NULL
+         ) STRICT",
+        None,
+    )?;
     if has_table(sql, "member_burst")? {
         sql.exec(
             "UPDATE member SET burst = 1 WHERE EXISTS (

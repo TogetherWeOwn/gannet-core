@@ -185,6 +185,9 @@ pub struct ReserveIn {
     pub model: String,
     pub input_tokens: u64,
     pub max_output_tokens: u64,
+    /// Both limits are Gannet's own for a prompt, so usage past either is never charged.
+    #[serde(default)]
+    pub measured: bool,
     pub window_now_ms: Option<i64>,
 }
 
@@ -1299,6 +1302,7 @@ impl Account {
                         row.state == ReqState::Settled.as_str() && row.lease_epoch == input.epoch;
                     if !replay {
                         live(&sql, &input.request, input.epoch, now)?;
+                        within_limit(&sql, &input.request, &input.usage)?;
                     }
                     let expected = if replay { "completed" } else { "dispatched" };
                     if !attempts(&sql, &input.request)?
@@ -1790,11 +1794,59 @@ fn reserve(
             int(lease_expires),
         ],
     )?;
+    if input.measured {
+        sql.exec(
+            "INSERT INTO prompt_limit (request, input_max, output_max) VALUES (?1, ?2, ?3)",
+            vec![
+                input.request.as_str().into(),
+                int(to_i64(input.input_tokens)?),
+                int(to_i64(input.max_output_tokens)?),
+            ],
+        )?;
+    }
     Ok(Reserved::Held {
         epoch: 1,
         band,
         receipt,
     })
+}
+
+/// Refuses a supplier's usage past what Gannet measured for this prompt. The hold alone
+/// would still pay for input that was never sent whenever the answer is short.
+fn within_limit(sql: &SqlStorage, request: &RequestKey, usage: &Usage) -> Result<(), Fail> {
+    #[derive(Deserialize)]
+    struct Limit {
+        #[serde(deserialize_with = "exact::de")]
+        input_max: i64,
+        #[serde(deserialize_with = "exact::de")]
+        output_max: i64,
+    }
+    let limits: Vec<Limit> = sql
+        .exec(
+            "SELECT CAST(input_max AS TEXT) AS input_max, CAST(output_max AS TEXT) AS output_max
+             FROM prompt_limit WHERE request = ?1",
+            vec![request.as_str().into()],
+        )?
+        .to_array()?;
+    let Some(limit) = limits.first() else {
+        return Ok(());
+    };
+    let within = match usage {
+        Usage::Tokens {
+            input,
+            output,
+            cached,
+        } => {
+            to_i64(input.saturating_add(*cached))? <= limit.input_max
+                && to_i64(*output)? <= limit.output_max
+        }
+        _ => false,
+    };
+    if within {
+        Ok(())
+    } else {
+        Err(Fail::Http(422, "usage_exceeds_limit"))
+    }
 }
 
 fn reconcile(
@@ -1833,6 +1885,7 @@ fn reconcile(
             if !known {
                 return Err(Fail::Http(409, "unknown_attempt"));
             }
+            within_limit(sql, &input.request, &usage)?;
             let receipt = ledger.settle(&input.request, &key, &usage, band_of(&row)?)?;
             set_outcome(sql, &attempt, "completed")?;
             set_state(sql, &input.request, ReqState::Settled, None)?;
