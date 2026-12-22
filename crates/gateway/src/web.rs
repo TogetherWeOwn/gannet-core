@@ -276,7 +276,7 @@ fn dashboard(
         &json!({
             "account": account, "name": profile.name, "kind": profile.kind,
             "user": reader.user, "role": reader.role,
-            "balance": crate::billing::usable(sql, ledger, now)?,
+            "balance": crate::billing::shown(sql, ledger, now, reader.role)?,
             "keys": model_keys(sql, &reader.user, generation)?,
             "requests": manifest(sql, reader, request)?,
         }),

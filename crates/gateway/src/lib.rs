@@ -22,6 +22,7 @@ pub mod limits;
 mod relay;
 mod stripe;
 mod system;
+mod term;
 mod web;
 mod writer;
 
@@ -71,6 +72,12 @@ const SYSTEM_OPS: &[&str] = &[
     // The downgrade guard, confirmed per account and per pot before a previous Worker serves.
     "downgrade/check",
     "capacity/guard",
+    // The term of this deployment, the migration from an earlier Worker store by store, and the way
+    // back to the one from before billing.
+    "term/open",
+    "term/adopt",
+    "term/inventory",
+    "term/release",
 ];
 /// Signed test operations, served only in synthetic mode.
 const SYNTHETIC_OPS: &[&str] = &[
@@ -438,11 +445,18 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
     }
     // Capacity operations name the pot where the other operations name the account.
     let pot = op.starts_with("capacity/");
-    if pot && !synthetic(&env) && account.as_str() != capacity::POT {
+    let registry = op.starts_with("term/");
+    if (pot && !synthetic(&env) && account.as_str() != capacity::POT)
+        || (registry && account.as_str() != term::REGISTRY)
+    {
         return error(404, "no_route");
     }
     let stub = env
-        .durable_object(if pot { "CAPACITY" } else { "ACCOUNT" })?
+        .durable_object(if pot || registry {
+            "CAPACITY"
+        } else {
+            "ACCOUNT"
+        })?
         .get_by_name(account.as_str())?;
     let gate = Gate {
         env,

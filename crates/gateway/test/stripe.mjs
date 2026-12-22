@@ -773,8 +773,9 @@ async function watch(rt, row, makeOwner) {
   const check = async (stopped, suspense = 0) => {
     const v = await c.call({ op: 'view' }), cash = await rt.system(c.account, 'billing/report'), { entries } = await rt.system(c.account, 'ledger/state');
     // The owner sees the amount under review, and nobody is told that stopped credit is spendable.
-    const pages = [await rt.web(c.account, 'dashboard'), await rt.user(c.account, '/v1/computers')].map(page => page.balance.spendable), spendable = stopped ? 0 : orders * wallet.grant;
-    assert.deepEqual([v.invoices.map(i => i.disputed).filter(Boolean), cash.disputed, pages], [stopped ? [usd(wallet.cents)] : [], usd(stopped ? wallet.cents : 0), Array(2).fill(usd(spendable))]);
+    const shown = [(await rt.web(c.account, 'dashboard')).balance, (await rt.user(c.account, '/v1/computers')).balance, await rt.user(c.account, '/v1/balance')].map(b => [b.spendable, b.disputed]);
+    assert.deepEqual([v.invoices.map(i => i.disputed).filter(Boolean), cash.disputed, shown],
+      [stopped ? [usd(wallet.cents)] : [], usd(stopped ? wallet.cents : 0), Array(3).fill(stopped ? [usd(0), usd(wallet.cents)] : [usd(orders * wallet.grant), undefined])]);
     assert.deepEqual([v.review, cash.suspense_pico, v.wallet, cash.gross, cash.fees, cash.refunds, entries.filter(e => e.event_key.startsWith('billing ')).length],
       [stopped, pico(suspense), usd(orders * wallet.grant), usd(orders * wallet.cents), usd(orders * wallet.fee), usd(0), orders]);
     const request = row.tag + '-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);
@@ -1200,7 +1201,7 @@ async function rollback(makeOwner) {
       for (const account of managed) assert.equal((await rt.system(account, 'downgrade/check', {}, 409)).error, 'unsafe_downgrade');
       await rt.system(plain.account, 'downgrade/check');
       for (const pot of ['billing', 'burst']) await rt.system(pot, 'capacity/guard');
-      assert.deepEqual(await rt.closed(), [...managed, plain.account, 'billing'].sort());
+      assert.deepEqual(await rt.closed(), [...managed, plain.account, 'billing', 'burst'].sort());
       assert.deepEqual(await rt.stored(), before);
     }
     // Nothing was handed over, so everything goes on here, once.
@@ -1216,6 +1217,56 @@ async function rollback(makeOwner) {
     await begin(rt, row('new'), makeOwner);
     assert.equal(await seats(), 3);
     console.log('M7 rollback accounts=4 managed=3 pools=2 open refunds=1 stayed closed to 5e3aa46 before, during and after the checks');
+  } finally { await rt.close(); }
+}
+
+// The first deployment with a number serves nobody until the stores are compared. Later two accounts
+// turn up that an earlier Worker left. Each one opens only with its own books.
+async function migrated(makeOwner) {
+  const row = tag => ({ ...(tag === 'paid' ? wallet : plans[0]), tag: 'moved_' + tag }), accounts = ['paid', 'plain', 'empty'].map(row).map(accountFor), [paying, plain, empty] = accounts;
+  const rt = runtime(plans.map(p => p.tier), accounts), credit = (account, event, status) => rt.system(account, 'ledger/credit', { event, credit: { source: 'wallet', amount: usd(1000) } }, status);
+  const adopt = (name, books, status) => rt.system('term', 'term/adopt', { binding: 'ACCOUNT', name, books }, status), phase = async () => (await rt.system('term', 'term/open')).phase;
+  try {
+    await rt.deploy(1);
+    const create = status => rt.system(plain, 'create', { kind: 'team', owner: 'owner', name: 'Fictional test team' }, status);
+    assert.equal((await create(503)).error, 'not_migrated');
+    assert.equal((await rt.system('billing', 'capacity/inventory', { seats: 1 }, 503)).error, 'not_migrated');
+    assert.equal((await rt.system('term', 'term/inventory', { earlier_stopped: false, accounts: [], objects: { ACCOUNT: [], CAPACITY: [] } }, 409)).error, 'earlier_not_stopped');
+    const missing = await rt.system('term', 'term/inventory', { earlier_stopped: true, accounts: [plain], objects: { ACCOUNT: [], CAPACITY: [] } }, 409);
+    assert.deepEqual([missing.phase, missing.unreconciled.map(s => s.name)], ['closed', [plain, 'billing', 'burst']]);
+    await rt.migrate();
+    const paid = await begin(rt, row('paid'), makeOwner);
+    await pay(rt, paid);
+    for (const tag of ['plain', 'empty']) await open(rt, row(tag), makeOwner);
+    await credit(plain, 'seed');
+
+    await rt.forget(plain, empty);
+    for (const account of [plain, empty]) assert.equal((await credit(account, 'late', 409)).error, 'unregistered_store');
+    const { error, books } = await adopt(plain, null, 409);
+    assert.deepEqual([error, books.wallet, books.billing], ['books_differ', '10000000000000', null]);
+    assert.equal((await credit(plain, 'late', 409)).error, 'unregistered_store');
+    for (let n = 0; n < 2; n++) await adopt(plain, books);
+    await credit(plain, 'late');
+    assert.equal((await adopt(plain, null, 409)).error, 'store_in_service');
+    assert.deepEqual([(await credit(empty, 'late', 409)).error, await phase()], ['unregistered_store', 'open']);
+    await paid.compare('paid', true);
+    await adopt(empty, { ...books, account: empty, entries: '0', wallet: '0' });
+    await credit(empty, 'late');
+
+    // Back to the Worker from before billing. It cannot read the managed account, so that one stays closed.
+    await rt.system('billing', 'capacity/pause', { paused: true });
+    const { left, refused } = await rt.system('term', 'term/release', {}, 409);
+    assert.deepEqual([left, refused], [1, [{ binding: 'ACCOUNT', name: paying, error: 'unsafe_downgrade' }]]);
+    // The Worker from before billing has no seats, so their tables keep refusing.
+    assert.deepEqual(await rt.closed(), ['billing', paying]);
+    assert.equal((await credit(plain, 'released', 503)).error, 'not_migrated');
+    await rt.deploy(2);
+    assert.equal((await credit(plain, 'released', 503)).error, 'not_migrated');
+    await rt.migrate();
+    assert.deepEqual(await rt.closed(), [...accounts, 'billing', 'burst'].sort());
+    await credit(plain, 'released');
+    await paid.compare('paid', true);
+    console.log('M7 migration closed to everyone until both pools and every account agreed. Two missed accounts opened one by one, and a release closed all of it again');
   } finally { await rt.close(); }
 }
 
@@ -1332,6 +1383,7 @@ export async function runPaired(makeOwner) {
   await replaced(makeOwner);
   await abandoned(makeOwner);
   await rollback(makeOwner);
+  await migrated(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

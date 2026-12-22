@@ -18,11 +18,13 @@ use std::collections::BTreeMap;
 
 use gannet_core::receipt::{AccountId, RequestKey};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use worker::{DurableObject, Env, Request, Response, SqlStorage, State, durable_object};
 
 use crate::account::{Fail, controlled_clock, json, remember_nonce, transaction};
 use crate::exact::{self, int};
 use crate::limits::WINDOW_MS;
+use crate::{inventory, term, writer};
 
 /// The pot a deployment lends from. Synthetic runs may name one per test.
 pub const POT: &str = "burst";
@@ -302,6 +304,60 @@ fn read_room(sql: &SqlStorage, table: &str) -> Result<Room, Fail> {
     Ok(rows.first().copied().unwrap_or(Room::NONE))
 }
 
+fn stored(sql: &SqlStorage) -> Result<bool, Fail> {
+    writer::exists(sql, "type = 'table' AND name = 'headroom'")
+}
+
+/// Prepares the tables of a pool. Call this in a transaction that the triggers let pass.
+fn prepare(sql: &SqlStorage, seats: bool) -> Result<(), Fail> {
+    for stmt in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        sql.exec(stmt, None)?;
+    }
+    pin(sql)?;
+    if seats {
+        inventory::prepare(sql)?;
+    }
+    Ok(())
+}
+
+/// What a pool holds. Every number is decimal text, so a comparison is exact.
+fn books(sql: &SqlStorage, seats: bool) -> Result<Value, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        books: String,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT json_object(
+               'headroom', (SELECT json_object(
+                  'version', CAST(version AS TEXT), 'requests', CAST(requests AS TEXT),
+                  'tokens', CAST(tokens AS TEXT), 'paused', CAST(paused AS TEXT)) FROM estimate),
+               'proof', (SELECT id FROM proof),
+               'revoked', (SELECT CAST(COUNT(*) AS TEXT) FROM revocation),
+               'allocations', CAST(COUNT(*) AS TEXT),
+               'allocated', CAST(COALESCE(SUM(tokens), 0) AS TEXT)
+             ) AS books FROM allocation",
+            None,
+        )?
+        .one()?;
+    let mut books: Value = serde_json::from_str(&row.books)?;
+    if seats {
+        books["seats"] = serde_json::from_str(&inventory::books(sql)?)?;
+    }
+    Ok(books)
+}
+
+/// Whether the Worker from before billing may serve this pool.
+fn check_downgrade(sql: &SqlStorage, seats: bool) -> Result<(), Fail> {
+    if !pinned(sql)? {
+        return Err(Fail::Http(409, "unsafe_downgrade"));
+    }
+    if seats {
+        inventory::check_downgrade(sql)?;
+    }
+    Ok(())
+}
+
 /// Idempotent, on every load: an estimate a previous Worker wrote moves to `estimate`
 /// once, then the legacy headroom is pinned.
 fn pin(sql: &SqlStorage) -> Result<(), Fail> {
@@ -493,9 +549,8 @@ fn revoke(sql: &SqlStorage, id: &str, now: i64) -> Result<bool, Fail> {
 pub struct Capacity {
     state: State,
     env: Env,
-    ready: Cell<bool>,
-    /// The claim of the seat pool on its store, once its tables are ready.
-    claim: Cell<Option<i64>>,
+    /// The claim of this object on its store. Zero until the store is open.
+    claim: Cell<i64>,
 }
 
 impl DurableObject for Capacity {
@@ -503,8 +558,7 @@ impl DurableObject for Capacity {
         Capacity {
             state,
             env,
-            ready: Cell::new(false),
-            claim: Cell::new(None),
+            claim: Cell::new(0),
         }
     }
 
@@ -513,29 +567,61 @@ impl DurableObject for Capacity {
         let subject = req.headers().get("x-gannet-account")?.unwrap_or_default();
         let body = req.text().await?;
         let op = path.trim_start_matches('/');
-        let reply = self.handle(op, &subject, &body);
-        if !self.seats(op, &subject) {
-            return reply.or_else(Fail::into_response);
-        }
-        crate::inventory::watch(&self.state, &self.env)
+        self.answer(op, &subject, &body)
             .await
-            .and(reply)
             .or_else(Fail::into_response)
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
         if crate::synthetic(&self.env) {
             let failed = |e| worker::Error::RustError(format!("seat recovery failed: {e:?}"));
-            let claim = self.claim().map_err(failed)?;
-            crate::inventory::recover(&self.state, claim, &self.env)
-                .await
-                .map_err(failed)?;
+            let done = match self.open().await {
+                Ok(()) => inventory::recover(&self.state, self.claim.get(), &self.env).await,
+                // The work waits for the deployment that may write, so the alarm has to stay set.
+                Err(_) => inventory::wait(&self.state).await,
+            };
+            done.map_err(failed)?;
         }
         Response::ok("ok")
     }
 }
 
 impl Capacity {
+    async fn answer(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
+        if self.named(term::REGISTRY) {
+            return term::serve(&self.state, &self.env, op, body).await;
+        }
+        // Only the registry of terms calls these. They have no system or bearer route.
+        match op {
+            "term/fence" => {
+                writer::fence(&self.state, serde_json::from_str(body)?)?;
+                return Ok(json(200, &())?);
+            }
+            "term/close" => return self.close(serde_json::from_str(body)?),
+            "term/release" => {
+                let seats = self.seat_pool();
+                writer::release(&self.state, serde_json::from_str(body)?, move |sql| {
+                    if !stored(sql)? {
+                        return Ok(());
+                    }
+                    check_downgrade(sql, seats)
+                })?;
+                return Ok(json(200, &())?);
+            }
+            _ => {}
+        }
+        self.open().await?;
+        let reply = self.handle(op, subject, body);
+        if self.seats(op, subject) {
+            inventory::watch(&self.state, self.claim.get(), &self.env).await?;
+        }
+        reply
+    }
+
+    fn named(&self, name: &str) -> bool {
+        self.state.id().name().as_deref() == Some(name)
+    }
+
     fn seats(&self, op: &str, subject: &str) -> bool {
         matches!(
             op,
@@ -543,39 +629,54 @@ impl Capacity {
         ) && self.sells(subject)
     }
 
-    /// The claim of this object on the seat pool. It is made once.
-    fn claim(&self) -> Result<i64, Fail> {
-        if let Some(claim) = self.claim.get() {
-            return Ok(claim);
+    /// Makes this object the writer of its store.
+    async fn open(&self) -> Result<(), Fail> {
+        if self.claim.get() != 0 {
+            return Ok(());
         }
-        let claim = crate::inventory::prepare(&self.state)?;
-        self.claim.set(Some(claim));
-        Ok(claim)
+        let sql = self.state.storage().sql();
+        let seats = self.seat_pool();
+        let grant = writer::admit(&self.state, &self.env, "CAPACITY", stored(&sql)?).await?;
+        let claim = transaction(&self.state, move || {
+            let stored = stored(&sql)?;
+            writer::claim(&sql, &grant, stored, writer::POOL, || prepare(&sql, seats))
+        })?;
+        self.claim.set(claim);
+        Ok(())
+    }
+
+    /// Closes the pool to every Worker and tells what it holds. One that is not there yet starts
+    /// empty, so that no earlier Worker can start it.
+    fn close(&self, order: writer::Order) -> Result<Response, Fail> {
+        let sql = self.state.storage().sql();
+        let seats = self.seat_pool();
+        let closed = transaction(&self.state, move || {
+            let layout = || prepare(&sql, seats).map(|()| true);
+            let books = || books(&sql, seats);
+            writer::close(&sql, &order, stored(&sql)?, writer::POOL, layout, books)
+        })?;
+        Ok(json(200, &closed)?)
+    }
+
+    fn seat_pool(&self) -> bool {
+        crate::synthetic(&self.env) && self.named(inventory::POT)
+    }
+
+    fn tx<T: 'static>(&self, f: impl FnOnce() -> Result<T, Fail> + 'static) -> Result<T, Fail> {
+        writer::change(&self.state, self.claim.get(), f)
     }
 
     /// Whether this is the seat pool.
     fn sells(&self, subject: &str) -> bool {
-        crate::synthetic(&self.env) && subject == crate::inventory::POT
+        crate::synthetic(&self.env) && subject == inventory::POT
     }
 
     fn handle(&self, op: &str, subject: &str, body: &str) -> Result<Response, Fail> {
         let sql = self.state.storage().sql();
-        if !self.ready.get() {
-            transaction(&self.state, {
-                let sql = sql.clone();
-                move || {
-                    for stmt in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                        sql.exec(stmt, None)?;
-                    }
-                    pin(&sql)
-                }
-            })?;
-            self.ready.set(true);
-        }
         let now = worker::Date::now().as_millis() as i64;
         match op {
             op if self.seats(op, subject) => {
-                crate::inventory::handle(&self.state, self.claim()?, op, body)
+                inventory::handle(&self.state, self.claim.get(), op, body)
             }
             "nonce" => {
                 #[derive(Deserialize)]
@@ -583,7 +684,7 @@ impl Capacity {
                     nonce: String,
                 }
                 let input: In = serde_json::from_str(body)?;
-                transaction(&self.state, move || remember_nonce(&sql, &input.nonce, now))?;
+                self.tx(move || remember_nonce(&sql, &input.nonce, now))?;
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "allocate" => {
@@ -597,24 +698,17 @@ impl Capacity {
                     _ => now,
                 };
                 let synthetic = crate::synthetic(&self.env);
-                let out = transaction(&self.state, move || {
-                    allocate(&sql, &account, &input.request, tokens, at, synthetic)
-                })?;
+                let out = self
+                    .tx(move || allocate(&sql, &account, &input.request, tokens, at, synthetic))?;
                 Ok(json(200, &out)?)
             }
             "capacity/guard" => {
-                if !pinned(&sql)? {
-                    return Err(Fail::Http(409, "unsafe_downgrade"));
-                }
-                if self.sells(subject) {
-                    self.claim()?;
-                    crate::inventory::check_downgrade(&sql)?;
-                }
+                check_downgrade(&sql, self.sells(subject))?;
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "capacity/headroom" => {
                 let next = serde_json::from_str::<HeadroomIn>(body)?.room()?;
-                let applied = transaction(&self.state, {
+                let applied = self.tx({
                     let sql = sql.clone();
                     move || resize(&sql, next)
                 })?;
@@ -625,7 +719,7 @@ impl Capacity {
             }
             "capacity/proof" => {
                 let next = serde_json::from_str::<ProofIn>(body)?.proof()?;
-                let applied = transaction(&self.state, move || prove(&sql, next))?;
+                let applied = self.tx(move || prove(&sql, next))?;
                 Ok(json(200, &serde_json::json!({ "applied": applied }))?)
             }
             "capacity/revoke" => {
@@ -635,7 +729,7 @@ impl Capacity {
                     id: String,
                 }
                 let id = proof_id(serde_json::from_str::<In>(body)?.id)?;
-                let applied = transaction(&self.state, move || revoke(&sql, &id, now))?;
+                let applied = self.tx(move || revoke(&sql, &id, now))?;
                 Ok(json(200, &serde_json::json!({ "applied": applied }))?)
             }
             "capacity/state" => {

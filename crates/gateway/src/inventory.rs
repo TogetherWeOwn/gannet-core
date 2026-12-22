@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{Env, Response, ScheduledTime, SqlStorage, State};
 
-use crate::account::{Fail, json, transaction, var_i64};
+use crate::account::{Fail, json, var_i64};
 use crate::exact::{self, int};
 use crate::writer::{self, change};
 use crate::{CallError, Gate, error, passthrough, raw_json};
 
 pub const POT: &str = "billing";
+/// How long an alarm waits while this deployment may not write.
+const CLOSED_MS: i64 = 5_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,24 +99,15 @@ const TABLES: [(&str, &str); 3] = [
     ("seat_attempt", "pool_attempt"),
 ];
 
-/// Claims the pool and prepares its tables. An earlier Worker pauses its pool with a trigger. That
-/// is no row, so no claim and no trigger could keep it off the pause. Views hold its names instead.
-/// Each call of it first adds a column to `seat_attempt`, and a view refuses that, like every row
-/// and every trigger.
-pub fn prepare(state: &State) -> Result<i64, Fail> {
-    let sql = state.storage().sql();
-    transaction(state, move || {
-        let moved: Vec<serde_json::Value> = sql
-            .exec(
-                "SELECT 1 AS one FROM sqlite_master WHERE name = 'pool_attempt'",
-                None,
-            )?
-            .to_array()?;
-        if moved.is_empty() {
-            take_over(&sql)?;
-        }
-        writer::claim(&sql)
-    })
+/// Prepares the tables of the pool. Call this in a transaction. 5e3aa46 pauses its pool with a
+/// trigger. That is no row, so no claim and no trigger could keep it off the pause. Views hold its
+/// names instead. Each call of it first adds a column to `seat_attempt`, and a view refuses that,
+/// like every row and every trigger.
+pub fn prepare(sql: &SqlStorage) -> Result<(), Fail> {
+    if !writer::exists(sql, "name = 'pool_attempt'")? {
+        take_over(sql)?;
+    }
+    Ok(())
 }
 
 /// Moves what an earlier Worker stored, or starts a new pool in the same way.
@@ -228,6 +221,32 @@ fn checkouts(sql: &SqlStorage) -> Result<Checkouts, Fail> {
         .one()?)
 }
 
+/// What the pool holds, for the comparison before it is admitted.
+pub fn books(sql: &SqlStorage) -> Result<String, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        books: String,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT json_object(
+               'limit', (SELECT CAST(seats AS TEXT) FROM pool_limit),
+               'paused', (SELECT CAST(COUNT(*) AS TEXT) FROM pool_pause),
+               'accounts', (SELECT CAST(COUNT(*) AS TEXT) FROM pool_claim),
+               'attempts', (SELECT CAST(COUNT(*) AS TEXT) FROM pool_attempt),
+               'reserved', CAST(COALESCE(SUM(units), 0) AS TEXT)
+             ) AS books FROM (
+               SELECT MAX(units) AS units FROM (
+                 SELECT account, units FROM pool_claim
+                 UNION ALL SELECT account, units FROM pool_attempt
+               ) GROUP BY account
+             )",
+            None,
+        )?
+        .one()?;
+    Ok(row.books)
+}
+
 /// Whether the Worker from before billing may serve beside this pool. It cannot finish a checkout,
 /// and a paused pool opens none.
 pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
@@ -323,13 +342,14 @@ fn check_ms(env: &Env) -> i64 {
 
 /// An alarm is set exactly while an attempt is open. Call this in the same turn as the
 /// change to the attempts, so that both are stored together.
-pub async fn watch(state: &State, env: &Env) -> Result<(), Fail> {
+pub async fn watch(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
     #[derive(Deserialize)]
     struct Oldest {
         #[serde(deserialize_with = "exact::de_opt")]
         at_ms: Option<i64>,
     }
     let storage = state.storage();
+    writer::check(&storage.sql(), claim)?;
     let oldest: Oldest = storage
         .sql()
         .exec(
@@ -338,14 +358,20 @@ pub async fn watch(state: &State, env: &Env) -> Result<(), Fail> {
         )?
         .one()?;
     match oldest.at_ms {
-        Some(at) => {
-            let due = JsValue::from_f64((at + check_ms(env) + 50) as f64);
-            let due = ScheduledTime::new(js_sys::Date::new(&due));
-            storage.set_alarm(due).await?;
-        }
+        Some(at) => wake(state, at + check_ms(env) + 50).await?,
         None => storage.delete_alarm().await?,
     }
     Ok(())
+}
+
+async fn wake(state: &State, at: i64) -> Result<(), Fail> {
+    let due = ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)));
+    Ok(state.storage().set_alarm(due).await?)
+}
+
+/// Tries again later, while this deployment may not write.
+pub async fn wait(state: &State) -> Result<(), Fail> {
+    wake(state, worker::Date::now().as_millis() as i64 + CLOSED_MS).await
 }
 
 /// The pool's alarm. It asks each account about attempts that nobody finished.
@@ -378,7 +404,7 @@ pub async fn recover(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
         )?;
         Ok(())
     })?;
-    watch(state, env).await?;
+    watch(state, claim, env).await?;
     for Open {
         account,
         attempt,
@@ -403,7 +429,7 @@ pub async fn recover(state: &State, claim: i64, env: &Env) -> Result<(), Fail> {
             });
         }
     }
-    watch(state, env).await
+    watch(state, claim, env).await
 }
 
 async fn update(gate: &Gate, step: Step) -> Result<Option<i64>, CallError> {

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { migrate as migrateAll } from './migration.mjs';
 import { movementsOf } from './stripe-fixtures.mjs';
 
 const build = resolve(import.meta.dirname, '../build');
@@ -63,7 +64,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       livemode: false, url: base + path, enabled_events: events,
     }],
   ]);
-  let reads = 0, egress = 0, mf, core, handoff;
+  let reads = 0, egress = 0, mf, core, handoff, term;
   async function lookup(request) {
     reads++;
     const url = new URL(request.url), name = url.pathname.slice(4) + url.search;
@@ -111,6 +112,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
           STRIPE_TEST_CONFIG: JSON.stringify(config), STRIPE_TEST_KEY: signing, STRIPE_TEST_PREVIOUS_KEY: previous,
           ...(seatCheck && { SEAT_CHECK_MS: String(seatCheck) }),
           ...(handoff !== undefined && { HANDOFF: handoff }),
+          ...(term !== undefined && { WRITER_TERM: String(term) }),
         },
         serviceBindings: { STRIPE_TEST_API: lookup },
         outboundService: () => { egress++; throw new Error('Unexpected egress'); },
@@ -157,7 +159,32 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     handoff = value;
     await start();
   }
-  // The stored objects that refuse what an earlier Worker would write. It knows nothing of the claim.
+  // Starts the Worker as the deployment with this number.
+  async function deploy(number) {
+    await stop();
+    term = number;
+    await start();
+  }
+  // Takes away everything that this protocol stored with these accounts. So an earlier Worker would
+  // have left them, and the registry never heard of them.
+  async function forget(...names) {
+    await stop();
+    let found = 0;
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(storage, file));
+      const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
+      try {
+        if (has('registry')) for (const name of names) db.prepare('DELETE FROM store WHERE name = ?').run(name);
+        if (!has('access_account') || !names.includes(db.prepare('SELECT account FROM access_account').get()?.account)) continue;
+        for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'tenure_*'").all()) db.exec('DROP TRIGGER ' + name);
+        db.exec('DROP TABLE tenure; DROP VIEW writer');
+        found++;
+      } finally { db.close(); }
+    }
+    assert.equal(found, names.length);
+    await start();
+  }
+  // The stored objects that refuse everything an earlier Worker would write. It knows nothing of the claim.
   async function closed() {
     await stop();
     const names = [];
@@ -165,19 +192,20 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       const db = new DatabaseSync(join(storage, file));
       try {
         const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
-        const name = has('access_account') ? db.prepare('SELECT account FROM access_account').get()?.account : has('seat_limit') && 'billing';
+        const name = has('access_account') ? db.prepare('SELECT account FROM access_account').get()?.account : has('seat_limit') ? 'billing' : has('headroom') && 'burst';
         if (!name) continue;
-        // The first billing record counts for every account. The other tables count once there is one.
-        const managed = name !== 'billing' && db.prepare("SELECT 1 FROM gateway_meta WHERE k = 'billing'").get();
-        const late = name === 'billing' ? ['INSERT INTO seat_limit DEFAULT VALUES', 'INSERT INTO seat_claim DEFAULT VALUES', "CREATE TRIGGER seat_pause BEFORE INSERT ON seat_attempt BEGIN SELECT RAISE(ABORT, 'paused'); END"]
-          : ["INSERT INTO gateway_meta VALUES ('billing', '{}')", ...(managed ? ['entry', 'journal', 'attempt'].map(table => 'INSERT INTO ' + table + ' DEFAULT VALUES') : [])];
+        const late = {
+          billing: ['INSERT INTO seat_limit DEFAULT VALUES', 'INSERT INTO seat_claim DEFAULT VALUES', "CREATE TRIGGER seat_pause BEFORE INSERT ON seat_attempt BEGIN SELECT RAISE(ABORT, 'paused'); END"],
+          burst: ['headroom', 'allocation', 'proof', 'revocation'].map(table => 'INSERT INTO ' + table + ' DEFAULT VALUES'),
+        }[name] ?? ["INSERT INTO gateway_meta VALUES ('billing', '{}')", ...['entry', 'journal', 'attempt', 'plan'].map(table => 'INSERT INTO ' + table + ' DEFAULT VALUES')];
         const refused = late.map(write => {
           db.exec('BEGIN');
           try { db.exec(write); } catch (e) { return /stale writer|view/.test(e.message); } finally { db.exec('ROLLBACK'); }
           return false;
         });
-        assert.equal(new Set(refused).size, 1, name);
-        if (refused[0]) names.push(name);
+        // A released account still refuses its first billing record, and nothing else.
+        assert.equal(new Set(refused.slice(1)).size, 1, name);
+        if (refused.every(Boolean)) names.push(name);
       } finally { db.close(); }
     }
     await start();
@@ -196,7 +224,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
         if (!kind) continue;
         // Only the seat pool sells seats. The other pot here is the one for bursts.
         const name = kind === 'account' ? db.prepare('SELECT account FROM access_account').get().account : tables.some(t => /^(seat|pool)_limit$/.test(t)) ? 'billing' : 'burst';
-        const rows = tables.filter(t => !/^(_cf_|system_nonce|writer$)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
+        const rows = tables.filter(t => !/^(_cf_|system_nonce|tenure$)/.test(t)).map(t => [t, db.prepare('SELECT * FROM ' + t).all()]);
         objects.push({ kind, name, rows });
       } finally { db.close(); }
     }
@@ -216,10 +244,13 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       method: 'POST', body,
       headers: { 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature },
     });
+    if (status === undefined) return { status: r.status, body: await r.json() };
     assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
     return r.json();
   }
   const system = (account, op, data = {}, status = 200) => signed('/system/' + op, systemKey, account, data, status);
+  // The whole first migration of what is stored.
+  const migrate = () => migrateAll(join(storage, 'do'), (op, data) => signed('/system/' + op, systemKey, 'term', data));
   const web = (account, op) => signed('/web/' + op, webKey, account, { by: 'owner', generation: '0' }, 200);
   // The account's own key, so a spend takes the same admission path as a user's.
   async function user(account, target, data, status = 200) {
@@ -272,5 +303,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, closed, stored, close, system, web, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, deploy, forget, migrate, closed, stored, close, system, web, user, owner, publish, send, records };
 }

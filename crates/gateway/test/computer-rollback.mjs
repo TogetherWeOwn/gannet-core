@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { guard, scan } from './guard.mjs';
+import { migrate } from './migration.mjs';
 import { Runtime, SYSTEM_KEY, provision, sleep, system, user } from './runtime.mjs';
 
 const old = path.resolve(process.argv[2]);
@@ -14,10 +15,12 @@ const persist = path.join(dir,'working');
 const prior = path.join(dir,'closed');
 const account = 'acct_rollback';
 const inventory = { accounts:[account], pots:[] };
-const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY }, logDir:dir });
+const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY, WRITER_TERM:'1' }, logDir:dir });
 const base = () => rt.base('direct');
 const halt = async () => { rt.kill(); await sleep(450); };
 const start = async config => { rt.config = config; await rt.start(); };
+const registry = async (op,body) => { const r = await system(base(),op,'term',body); return { status:r.status, body:r.json }; };
+const adopt = () => migrate(path.join(rt.persist,'v3','do'),registry);
 const control = async (op,body) => {
   const r = await system(base(),op,account,body);
   assert.equal(r.status,200,op + ': ' + r.status);
@@ -42,6 +45,8 @@ try {
   await halt();
   fs.cpSync(persist,prior,{recursive:true});
   await start('wrangler.toml');
+  await get('/v1/balance',503);
+  await adopt();
   assert.deepEqual(await get('/v1/balance'),before);
   await control('computers/control',{at:4});
   const create = {op:'create',size:'default',seconds:3600,max_fee:'0.000000000000'};
@@ -105,6 +110,8 @@ try {
   assert.equal(paid.computer_fee.start,'0.150000000000');
   assert.equal(final.balance.wallet,'0.850000000000');
   assert.equal((await guard(base(),inventory)).ready,true);
+  assert.equal((await system(base(),'capacity/pause','billing',{paused:true})).status,200);
+  assert.deepEqual(await registry('term/release',{}),{status:200,body:{phase:'released',left:0,refused:[]}});
   await halt();
   assert.equal(scan(persist,inventory).ready,true);
   await start(old);
@@ -114,7 +121,10 @@ try {
   assert.deepEqual(await control('ledger/receipt',{event:paid.event}),paid);
   const after = await control('ledger/credit',{event:'after',credit:{source:'wallet',amount:'1.000000000000'}});
   await halt();
+  rt.vars.WRITER_TERM = '2';
   await start('wrangler.toml');
+  await get('/v1/balance',503);
+  await adopt();
   const replay = await submit('a',create);
   assert.deepEqual(replay.runs,final.runs);
   assert.deepEqual(replay.balance,after);
@@ -125,6 +135,7 @@ try {
   // A pre-upgrade backup without the later events stays isolated.
   rt.persist = prior;
   await start('wrangler.toml');
+  await adopt();
   assert.deepEqual(await get('/v1/balance'),before);
   assert.equal((await get('/v1/computers')).runs.length,0);
   assert.notDeepEqual(before,after);

@@ -36,6 +36,8 @@ use crate::{access, billing, writer};
 pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
+/// How long an alarm waits while this deployment may not write.
+const CLOSED_MS: i64 = 5_000;
 const GATEWAY_SCHEMA: &str = "
 CREATE TABLE gateway_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 CREATE TABLE system_nonce (nonce TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;
@@ -419,6 +421,26 @@ impl Fail {
     }
 }
 
+fn stored(sql: &SqlStorage) -> Result<bool, Fail> {
+    writer::exists(sql, "type = 'table' AND name = 'gateway_meta'")
+}
+
+/// Whether the Worker from before billing may serve this account.
+fn check_downgrade(
+    sql: &SqlStorage,
+    account: &AccountId,
+    ledger: &Ledger,
+    now: i64,
+) -> Result<(), Fail> {
+    if !computers::guarded(sql, account, ledger, now)? {
+        return Err(Fail::Http(409, "computers_require_recovery"));
+    }
+    if !access::guarded(sql)? {
+        return Err(Fail::Http(409, "unsafe_downgrade"));
+    }
+    billing::check_downgrade(sql)
+}
+
 pub fn json<T: Serialize>(status: u16, body: &T) -> worker::Result<Response> {
     let text = serde_json::to_string(body).map_err(|e| worker::Error::RustError(e.to_string()))?;
     let mut resp = Response::ok(text)?.with_status(status);
@@ -430,8 +452,7 @@ pub fn json<T: Serialize>(status: u16, body: &T) -> worker::Result<Response> {
 pub struct Account {
     state: State,
     env: Env,
-    ready: Cell<bool>,
-    /// The claim of this object on its store. Zero is never a claim.
+    /// The claim of this object on its store. Zero until the store is open.
     claim: Cell<i64>,
 }
 
@@ -440,7 +461,6 @@ impl DurableObject for Account {
         Account {
             state,
             env,
-            ready: Cell::new(false),
             claim: Cell::new(0),
         }
     }
@@ -466,9 +486,13 @@ impl DurableObject for Account {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let next = self
-            .recover_expired()
-            .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
+        let next = match self.open(false).await {
+            Ok(true) => self.recover_expired(),
+            Ok(false) => Ok(None),
+            // The work waits for the deployment that may write, so the alarm has to stay set.
+            Err(_) => Ok(Some(self.now() + CLOSED_MS)),
+        }
+        .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
         if let Some(at) = next {
             self.arm(at)
                 .await
@@ -496,64 +520,87 @@ impl Account {
     }
 
     fn tx<T: 'static>(&self, f: impl FnOnce() -> Result<T, Fail> + 'static) -> Result<T, Fail> {
-        writer::change_account(&self.state, self.claim.get(), f)
+        writer::change(&self.state, self.claim.get(), f)
     }
 
-    fn ensure_schema(&self) -> Result<(), Fail> {
-        if self.ready.get() {
-            return Ok(());
+    /// Makes this object the writer of its store and tells whether there is one. Only `create` may
+    /// start a new one. A call for an unknown account leaves nothing behind.
+    async fn open(&self, create: bool) -> Result<bool, Fail> {
+        if self.claim.get() != 0 {
+            return Ok(true);
         }
         let sql = self.sql();
-        let tables: Vec<NameRow> = sql
-            .exec(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
-                None,
-            )?
-            .to_array()?;
-        if tables.is_empty() {
-            let access_schema = access::schema();
-            let schema: Vec<String> = [M1_SCHEMA, &access_schema, GATEWAY_SCHEMA]
-                .into_iter()
-                .flat_map(statements)
-                .map(str::to_owned)
-                .collect();
-            transaction(&self.state, move || {
-                for stmt in &schema {
-                    sql.exec(stmt, None)?;
-                }
-                sql.exec(
-                    "INSERT INTO gateway_meta (k, v) VALUES ('schema', ?1)",
-                    vec![SCHEMA_VERSION.into()],
-                )?;
-                Ok(())
-            })?;
-        } else if billing::load(&sql)?.is_some() && !crate::synthetic(&self.env) {
-            return Err(Fail::Http(503, "sandbox_required"));
+        if stored(&sql)? {
+            if billing::load(&sql)?.is_some() && !crate::synthetic(&self.env) {
+                return Err(Fail::Http(503, "sandbox_required"));
+            }
+        } else if !create {
+            return Ok(false);
         }
-        let sql = self.sql();
+        let grant = writer::admit(&self.state, &self.env, "ACCOUNT", stored(&sql)?).await?;
         let claim = transaction(&self.state, move || {
-            access::upgrade(&sql)?;
-            writer::claim_account(&sql)
+            let stored = stored(&sql)?;
+            writer::claim(&sql, &grant, stored, writer::ACCOUNT, || {
+                if !stored {
+                    let access_schema = access::schema();
+                    for part in [M1_SCHEMA, &access_schema, GATEWAY_SCHEMA] {
+                        for stmt in statements(part) {
+                            sql.exec(stmt, None)?;
+                        }
+                    }
+                    sql.exec(
+                        "INSERT INTO gateway_meta (k, v) VALUES ('schema', ?1)",
+                        vec![SCHEMA_VERSION.into()],
+                    )?;
+                }
+                access::upgrade(&sql)
+            })
         })?;
         self.claim.set(claim);
-        self.ready.set(true);
-        Ok(())
+        Ok(true)
     }
 
-    /// Whether a system `create` has bound this object to `account`. Never writes.
-    fn created(&self, account: &AccountId) -> Result<bool, Fail> {
-        if !self.ready.get() {
-            let tables: Vec<NameRow> = self
-                .sql()
-                .exec(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
-                    None,
-                )?
-                .to_array()?;
-            if tables.is_empty() {
-                return Ok(false);
+    /// Closes the account to every Worker and tells what it holds. An object without an account has
+    /// nothing to close, but it keeps the number, so that the registry can account for it.
+    fn close(&self, order: writer::Order) -> Result<Response, Fail> {
+        let sql = self.sql();
+        let closed = transaction(&self.state, move || {
+            let stored = stored(&sql)?;
+            let layout = || {
+                if stored {
+                    access::upgrade(&sql)?;
+                }
+                Ok(stored)
+            };
+            let books = || billing::books(&sql);
+            writer::close(&sql, &order, stored, writer::ACCOUNT, layout, books)
+        })?;
+        Ok(json(200, &closed)?)
+    }
+
+    /// Gives the account back to the Worker from before billing, if that one can read it.
+    fn release(&self, term: i64, now: i64) -> Result<Response, Fail> {
+        writer::release(&self.state, term, move |sql| {
+            if !stored(sql)? {
+                return Ok(());
             }
-            self.ensure_schema()?;
+            let rows: Vec<NameRow> = sql
+                .exec("SELECT account AS name FROM access_account", None)?
+                .to_array()?;
+            if let Some(NameRow { name }) = rows.into_iter().next() {
+                let account =
+                    AccountId::parse(name).map_err(|_| Fail::Http(503, "schema_mismatch"))?;
+                check_downgrade(sql, &account, &Ledger::open(sql, &account, now)?, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(json(200, &())?)
+    }
+
+    /// Whether a system `create` has bound this object to `account`. Never writes to an unknown one.
+    async fn created(&self, account: &AccountId) -> Result<bool, Fail> {
+        if !self.open(false).await? {
+            return Ok(false);
         }
         let rows: Vec<NameRow> = self
             .sql()
@@ -564,23 +611,23 @@ impl Account {
 
     /// Records a verified system call's nonce once. Only `create` may reach an object
     /// that no account owns yet.
-    fn nonce(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
+    async fn nonce(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
         #[derive(Deserialize)]
         struct In {
             nonce: String,
             op: String,
         }
         let input: In = serde_json::from_str(body)?;
-        if input.op != "create" && !self.created(account)? {
+        if input.op != "create" && !self.created(account).await? {
             return Err(Fail::Http(404, "unknown_account"));
         }
-        self.ensure_schema()?;
+        self.open(true).await?;
         let sql = self.sql();
         self.tx(move || remember_nonce(&sql, &input.nonce, now))?;
         Ok(json(200, &serde_json::json!({}))?)
     }
 
-    fn create(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
+    async fn create(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
         #[derive(Deserialize)]
         struct In {
             kind: AccountKind,
@@ -589,7 +636,7 @@ impl Account {
         }
         let input: In = serde_json::from_str(body)?;
         let name = DisplayName::parse(input.name).map_err(|_| Fail::Http(400, "invalid_name"))?;
-        self.ensure_schema()?;
+        self.open(true).await?;
         let sql = self.sql();
         let id = account.clone();
         self.tx(move || {
@@ -608,11 +655,18 @@ impl Account {
     ) -> Result<Response, Fail> {
         let now = self.now();
         match op {
-            "nonce" => return self.nonce(account, body, now),
-            "create" => return self.create(account, body, now),
+            // Only the registry of terms calls these. They have no system or bearer route.
+            "term/fence" => {
+                writer::fence(&self.state, serde_json::from_str(body)?)?;
+                return Ok(json(200, &())?);
+            }
+            "term/close" => return self.close(serde_json::from_str(body)?),
+            "term/release" => return self.release(serde_json::from_str(body)?, now),
+            "nonce" => return self.nonce(account, body, now).await,
+            "create" => return self.create(account, body, now).await,
             _ => {}
         }
-        if !self.created(account)? {
+        if !self.created(account).await? {
             return Err(match token {
                 Some(_) => AccessError::Unauthenticated.into(),
                 None => Fail::Http(404, "unknown_account"),
@@ -698,7 +752,7 @@ impl Account {
                 if !access::may_read(&sql, &reader, &input.request)? {
                     return Err(Fail::Http(404, "unknown_request"));
                 }
-                Ok(json(200, &status(&sql, &ledger, &input.request)?)?)
+                Ok(json(200, &status(&sql, &ledger, now, &input.request)?)?)
             }
             "cancel" => {
                 let key = key()?;
@@ -712,14 +766,17 @@ impl Account {
                         "UPDATE request SET cancel_requested = 1 WHERE request = ?1 AND state = 'active'",
                         vec![input.request.as_str().into()],
                     )?;
-                    status(&sql, &ledger, &input.request)
+                    status(&sql, &ledger, now, &input.request)
                 })?;
                 Ok(json(200, &status)?)
             }
             "balance" => {
                 let key = key()?;
-                access::authenticate(&sql, &id, &key)?;
-                Ok(json(200, &ledger.balance()?)?)
+                let (reader, _) = access::authenticate(&sql, &id, &key)?;
+                Ok(json(
+                    200,
+                    &billing::shown(&sql, &ledger, now, reader.role)?,
+                )?)
             }
             "ledger/hold" => {
                 // M4's `Account::hold` for the M1 vectors: authorize, cap, hold, record spend.
@@ -935,13 +992,7 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !computers::guarded(&sql, &id, &ledger, now)? {
-                    return Err(Fail::Http(409, "computers_require_recovery"));
-                }
-                if !access::guarded(&sql)? {
-                    return Err(Fail::Http(409, "unsafe_downgrade"));
-                }
-                billing::check_downgrade(&sql)?;
+                check_downgrade(&sql, &id, &ledger, now)?;
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "caps/member" => {
@@ -1295,7 +1346,7 @@ impl Account {
                         )?;
                         to_pending(&sql, &ledger, &input.request, input.cause, now)?;
                     }
-                    status(&sql, &ledger, &input.request)
+                    status(&sql, &ledger, now, &input.request)
                 })?;
                 Ok(json(200, &status)?)
             }
@@ -1306,7 +1357,6 @@ impl Account {
     /// The alarm and a stale renewal both land here. A lease past its expiry with no
     /// dispatched attempt releases; any dispatched attempt makes it pending.
     fn recover_expired(&self) -> Result<Option<i64>, Fail> {
-        self.ensure_schema()?;
         let sql = self.sql();
         let now = self.now();
         let account: Vec<NameRow> = sql
@@ -1851,7 +1901,12 @@ fn spend_sync(
     access::sync(sql, now, request, &ledger.receipts(request)?)
 }
 
-fn status(sql: &SqlStorage, ledger: &Ledger, request: &RequestKey) -> Result<RequestStatus, Fail> {
+fn status(
+    sql: &SqlStorage,
+    ledger: &Ledger,
+    now: i64,
+    request: &RequestKey,
+) -> Result<RequestStatus, Fail> {
     let row = request_row(sql, request)?.ok_or(Fail::Http(404, "unknown_request"))?;
     let state = parse_state(&row.state)?;
     let receipts = ledger.receipts(request)?;
@@ -1887,7 +1942,7 @@ fn status(sql: &SqlStorage, ledger: &Ledger, request: &RequestKey) -> Result<Req
         forwarded: row.forwarded,
         signal_aborted: row.signal_aborted.map(|v| v != 0),
         receipts,
-        balance: ledger.balance()?,
+        balance: billing::usable(sql, ledger, now)?,
         disputed,
         debited,
         remedy,

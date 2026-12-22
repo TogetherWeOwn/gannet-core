@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import { MODEL, X, last, fund, setPlan, until } from './cases.mjs';
 import { HEADROOM, ledgerCount, ledgerEntries, proofBody, setPot } from './burst.mjs';
 import { guard, scan } from './guard.mjs';
+import { migrate } from './migration.mjs';
 import { startProvider } from './provider.mjs';
 import { ROOT, Runtime, SYSTEM_KEY, chat, provision, sleep, system } from './runtime.mjs';
 
@@ -25,7 +26,7 @@ const OUT = path.resolve(opt.out);
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 const PERSIST = path.join(OUT, 'state');
-const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY };
+const VARS = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WRITER_TERM: '1' };
 const ROUTES = opt.routes.split(',');
 const OldRuntime = (await import(path.join(path.resolve(opt.old), 'test/runtime.mjs'))).Runtime;
 const TINY = { '*': { chunks: 1, usage: { input: 10, output: 10, cached: 0 } } };
@@ -48,8 +49,12 @@ async function serve(build, name, inventory) {
     await sleep(400);
     if (build === 'old' && !scan(PERSIST, inventory).ready) throw new Error('unsafe downgrade refused: the guard is incomplete');
   }
+  // Every return from the previous Worker is a deployment with a higher number and a new migration.
+  const back = build === 'new' && stage?.build === 'old';
+  if (back && stage.stage !== '0-old-era') VARS.WRITER_TERM = String(Number(VARS.WRITER_TERM) + 1);
   cur = instances[build] ??= builds[build]();
   await cur.start();
+  if (back) await migrate(path.join(PERSIST, 'v3', 'do'), registry, [POT, 'billing', ...pots, ...unsized]);
   stage = { stage: name, build, mode: cur.mode, checks: [], notes: [] };
   stages.push(stage);
   console.log(`== ${name}: ${build} build, mode ${cur.mode}`);
@@ -59,14 +64,22 @@ const check = (label, ok, observed) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${stage.stage}: ${label}${ok ? '' : ` ${JSON.stringify(observed)?.slice(0, 400)}`}`);
 };
 const note = (n) => stage.notes.push(n);
+const registry = async (op, body) => { const r = await system(cur.base('direct'), op, 'term', body); return { status: r.status, body: r.json }; };
 const base = (route) => cur.base(route);
 const ok = async (p, what) => {
   const r = await p;
   if (r.status !== 200) throw new Error(`${what}: ${r.status} ${r.text}`);
   return r.json;
 };
+/// Gives every store back to the previous Worker.
+const release = async () => {
+  await ok(system(cur.base('direct'), 'capacity/pause', 'billing', { paused: true }), 'pause billing');
+  const released = await registry('term/release', {});
+  if (released.status !== 200) throw new Error(`release: ${JSON.stringify(released.body)}`);
+};
 const name = (route, n) => `acct_dg_${route}_${n}`;
 const pots = ROUTES.map((r) => name(r, 'pot'));
+const unsized = ROUTES.map((r) => name(r, 'pot-unsized'));
 const beforeRollback = (route) => ['team', 'early', 'idle'].map((n) => name(route, n));
 const existing = ROUTES.flatMap(beforeRollback);
 const initial = { accounts: existing, pots };
@@ -154,6 +167,11 @@ try {
     check(`${route}: before this build, the previous Worker lets an owner burst`, settled(b), b);
   }
 
+  // The migration loads and guards every object, so only now is there one that it never saw.
+  cur.kill();
+  await sleep(400);
+  const refused = scan(PERSIST, initial);
+
   // ---- 1. This build serves: grants, job limits, permitted and denied bursts, retries.
   await serve('new', '1-new');
   const estimate = (await system(base('direct'), 'capacity/state', POT, {})).json?.headroom;
@@ -192,11 +210,10 @@ try {
     check(`${route}: the pot lent only the permitted bursts`, allocations() === pot0 + 2, { before: pot0, after: allocations() });
   }
 
-  // ---- 2. The guard. An object this build never loaded is unguarded, and the scan refuses.
+  // ---- 2. The guard. An object this build never loaded was unguarded, and the scan refused.
   const unguarded = await guard(base('direct'), { accounts: ROUTES.map((r) => name(r, 'team')), pots });
   cur.kill();
   await sleep(400);
-  const refused = scan(PERSIST, initial);
   stage = { stage: '2-guard', build: 'none', checks: [], notes: [] };
   stages.push(stage);
   note({ asked: unguarded.asked.map((a) => ({ name: a.name, status: a.status, guarded: a.body?.guarded ?? null })), refused: refused.unsafe.map((u) => ({ name: u.name, problems: u.problems })) });
@@ -227,6 +244,7 @@ try {
 
   await serve('new', '2-new-guard');
   const named = await guard(base('direct'), initial);
+  await release();
   const before = snapshot();
   cur.kill();
   await sleep(400);
@@ -380,6 +398,7 @@ try {
   }
 
   // ---- 5. Alternation: old, new, old, new, each restarted once, with a lowered cap on the old side.
+  await release();
   for (const [i, build] of ['old', 'new', 'old', 'new'].entries()) {
     await serve(build, `5-mixed-${i + 1}-${build}`, expanded);
     await cur.restart();
@@ -402,6 +421,7 @@ try {
         check(`${route}: the guard is confirmed, mia bursts, max is refused, base calls continue`, guarded.ready && settled(mia) && max.reason === 'burst_not_permitted' && b.status === 200 && b.charged === results[`base_${route}_new`].charged, { mia, max, b });
       }
     }
+    if (i === 1) await release();
   }
   cur.kill();
 } catch (e) {

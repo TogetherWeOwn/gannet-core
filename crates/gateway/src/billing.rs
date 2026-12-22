@@ -2,18 +2,19 @@
 //! Unmanaged accounts stay on schema 2. At the first mutation the writer marks
 //! the account so that an old Worker cannot spend past renewal or a refund.
 
+use gannet_core::access::Role;
 use gannet_core::billing::{Billing, Context, Error, TERM_MS, View};
 use gannet_core::int::MAX_SAFE;
-use gannet_core::money::Amount;
+use gannet_core::money::{Amount, Total};
 use gannet_core::plan::TierId;
 use gannet_core::receipt::{AccountId, Balance};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use worker::{SqlStorage, SqlStorageValue};
 
 use crate::access;
 use crate::account::{self, Fail, Plan, SCHEMA_VERSION};
 use crate::ledger::{Ledger, LedgerError};
-use crate::writer;
 
 const VERSION: &str = "2+billing-v1";
 /// A processor purchase is registered. An earlier Worker would take less for proof about a refund,
@@ -152,6 +153,46 @@ pub fn check_new_member(sql: &SqlStorage, now: i64) -> Result<(), Fail> {
     Ok(())
 }
 
+/// What the account holds, as an operator can derive it from the books alone. Amounts are whole
+/// picodollars in decimal text, so a comparison is exact.
+pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
+    #[derive(Deserialize)]
+    struct Row {
+        books: String,
+    }
+    let row: Row = sql
+        .exec(
+            "SELECT json_object(
+               'account', (SELECT account FROM access_account),
+               'members', (SELECT CAST(COUNT(*) AS TEXT) FROM member WHERE active = 1),
+               'seats', (SELECT CAST(purchased AS TEXT) FROM plan),
+               'burst', (SELECT CAST(cap AS TEXT) FROM burst_allowance WHERE enabled = 1),
+               'requests', (SELECT CAST(COUNT(*) AS TEXT) FROM request),
+               'entries', CAST(COUNT(*) AS TEXT),
+               'monthly', CAST(COALESCE(SUM(monthly_available), 0) AS TEXT),
+               'monthly_held', CAST(COALESCE(SUM(monthly_held), 0) AS TEXT),
+               'wallet', CAST(COALESCE(SUM(wallet_available), 0) AS TEXT),
+               'wallet_held', CAST(COALESCE(SUM(wallet_held), 0) AS TEXT)
+             ) AS books FROM entry",
+            None,
+        )?
+        .one()?;
+    let mut books: Value = serde_json::from_str(&row.books)?;
+    books["billing"] = match load(sql)? {
+        None => Value::Null,
+        Some(book) => {
+            let report = book.report().map_err(|e| Fail::Http(409, e.code()))?;
+            serde_json::json!({
+                "revision": book.revision().to_string(),
+                "gross": report.gross.pico().to_string(),
+                "fees": report.fees.pico().to_string(),
+                "refunds": report.refunds.pico().to_string(),
+            })
+        }
+    };
+    Ok(books)
+}
+
 /// Whether an earlier Worker may serve this account. The one from before billing cannot read a
 /// managed account. A later one can, but nothing could end its writes once this build is back.
 pub fn check_downgrade(sql: &SqlStorage) -> Result<(), Fail> {
@@ -189,14 +230,43 @@ pub fn check_spend(sql: &SqlStorage, now: i64) -> Result<(), LedgerError> {
     Ok(())
 }
 
-/// The balance that a member can use. While billing stops new spend, nothing is spendable.
+fn stopped(sql: &SqlStorage, now: i64) -> Result<bool, LedgerError> {
+    match check_spend(sql, now) {
+        Err(LedgerError::BillingReconciliation) => Ok(true),
+        other => other.map(|()| false),
+    }
+}
+
+/// The balance that a member can use. While billing stops new spend, nothing is spendable. Every
+/// reply with a current balance takes it from here. A receipt keeps the one of the ledger.
 pub fn usable(sql: &SqlStorage, ledger: &Ledger, now: i64) -> Result<Balance, Fail> {
     let mut balance = ledger.balance()?;
-    match check_spend(sql, now) {
-        Err(LedgerError::BillingReconciliation) => balance.spendable = Amount::ZERO,
-        other => other?,
+    if stopped(sql, now)? {
+        balance.spendable = Amount::ZERO;
     }
     Ok(balance)
+}
+
+#[derive(Serialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    balance: Balance,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disputed: Option<Total>,
+}
+
+/// The usable balance, and for an owner also how much is under review.
+pub fn shown(sql: &SqlStorage, ledger: &Ledger, now: i64, role: Role) -> Result<Shown, Fail> {
+    let balance = usable(sql, ledger, now)?;
+    let mut disputed = None;
+    if role == Role::Owner
+        && stopped(sql, now)?
+        && let Some(book) = load(sql)?
+    {
+        let report = book.report().map_err(|e| Fail::Http(409, e.code()))?;
+        disputed = Some(report.disputed).filter(|total| *total != Total::default());
+    }
+    Ok(Shown { balance, disputed })
 }
 
 /// Called only inside Account::tx. A preflight observes a proposed change
@@ -229,7 +299,6 @@ pub fn apply(
     }
     // The same key joins an M1 posting to its originating command or delivery.
     // A replay, a quote and a preflight never append to this history.
-    writer::open(sql)?;
     let event = format!("billing {}", book.revision());
     let reference = reference.ok_or(Fail::Http(500, "missing_billing_reference"))?;
     sql.exec(
