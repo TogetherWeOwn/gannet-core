@@ -1,14 +1,15 @@
-// Pass the wrangler.toml of the built M5 Worker. Use just one local workerd
-// process group at a time. Never start the old writer with a live machine.
+// Switches to the M5 Worker and back. Use just one local workerd process
+// group at a time. Never start the old writer with a live machine.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
 import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user, web } from './runtime.mjs';
 
-const old = path.resolve(process.argv[2]);
+const old = earlier('0d4dce4c29ba80c5d961220e3b0674fa7fcb8834');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-computer-'));
 const persist = path.join(dir,'working');
 const prior = path.join(dir,'closed');

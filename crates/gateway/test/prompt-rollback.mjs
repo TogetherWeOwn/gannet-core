@@ -1,17 +1,17 @@
 // Rollback drill: the previous Worker and this build take turns on one account's storage
 // while a prompt is still pending.
-//   node test/prompt-rollback.mjs <wrangler.toml of the built previous Worker>
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { body, last, std, usd, pico } from './cases.mjs';
+import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
 import { ask, streamed } from './prompt.mjs';
 import { reply, startProvider } from './provider.mjs';
 import { CANARY, PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system, user } from './runtime.mjs';
 
-const previous = path.resolve(process.argv[2]);
+const previous = earlier('0d4dce4c29ba80c5d961220e3b0674fa7fcb8834');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-prompt-'));
 const persist = path.join(dir, 'state');
 const account = 'acct_rollback';
