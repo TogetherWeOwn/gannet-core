@@ -614,11 +614,15 @@ impl Account {
         let ledger = Ledger::open(&sql, account, now)?;
         let lease_ms = self.lease_ms();
         let id = account.clone();
-        let key = || -> Result<ApiKey, Fail> {
+        // Who calls. A key operation asks this before it reads anything else, its own input included. One that
+        // writes checks the key again in its transaction.
+        let caller = || -> Result<(ApiKey, access::Member), Fail> {
             let token = token
                 .and_then(|t| t.strip_prefix("Bearer "))
                 .ok_or(AccessError::Unauthenticated)?;
-            Ok(ApiKey::parse(token)?)
+            let key = ApiKey::parse(token)?;
+            let (member, _) = access::authenticate(&sql, &id, &key)?;
+            Ok((key, member))
         };
         match op {
             "computers/view" | "computers/act" | "computers/control"
@@ -630,7 +634,7 @@ impl Account {
                         self.controlled_clock(),
                     ),
                     _ => {
-                        let key = key()?;
+                        let (key, _) = caller()?;
                         let command = (op == "computers/act")
                             .then(|| serde_json::from_str(body))
                             .transpose()?;
@@ -638,8 +642,7 @@ impl Account {
                     }
                 };
                 // Arm before the transaction so a lost response cannot strand a new lease.
-                if let computers::Operation::User(ref key, Some(_), _) = op {
-                    access::authenticate(&sql, &id, key)?;
+                if let computers::Operation::User(_, Some(_), _) = op {
                     self.arm(now + 1000).await?;
                 }
                 let now = self.now();
@@ -652,7 +655,7 @@ impl Account {
             }
             // ---- key operations: authenticated in the same transaction as their reads and writes
             "reserve" => {
-                let key = key()?;
+                let (key, _) = caller()?;
                 let input: ReserveIn = serde_json::from_str(body)?;
                 let window_now = match (self.controlled_clock(), input.window_now_ms) {
                     (true, Some(t)) => t,
@@ -681,22 +684,20 @@ impl Account {
                 self.tx(move || crate::web::handle(&sql, &ledger, now, &id, &op, input))
             }
             "receipts" => {
-                let key = key()?;
+                let (_, reader) = caller()?;
                 let input: RequestRef = serde_json::from_str(body)?;
-                let (reader, _) = access::authenticate(&sql, &id, &key)?;
                 crate::web::receipts(&sql, &ledger, &id, &reader, &input.request)
             }
             "status" => {
-                let key = key()?;
+                let (_, reader) = caller()?;
                 let input: RequestRef = serde_json::from_str(body)?;
-                let (reader, _) = access::authenticate(&sql, &id, &key)?;
                 if !access::may_read(&sql, &reader, &input.request)? {
                     return Err(Fail::Http(404, "unknown_request"));
                 }
                 Ok(json(200, &status(&sql, &ledger, &input.request)?)?)
             }
             "cancel" => {
-                let key = key()?;
+                let (key, _) = caller()?;
                 let input: RequestRef = serde_json::from_str(body)?;
                 let status = self.tx(move || {
                     let (reader, _) = access::authenticate(&sql, &id, &key)?;
@@ -712,8 +713,7 @@ impl Account {
                 Ok(json(200, &status)?)
             }
             "balance" => {
-                let key = key()?;
-                access::authenticate(&sql, &id, &key)?;
+                caller()?;
                 Ok(json(200, &ledger.balance()?)?)
             }
             "ledger/hold" => {
@@ -724,12 +724,9 @@ impl Account {
                     item: Item,
                     max: Amount,
                 }
-                let key = key()?;
+                let (key, _) = caller()?;
                 let input: In = serde_json::from_str(body)?;
                 let receipt = self.tx(move || {
-                    if computers::owns(&sql, &input.request)? {
-                        return Err(Fail::Http(409, "computer_request"));
-                    }
                     let hold = Hold {
                         price_version: PRICE_VERSION.into(),
                         item: input.item,
@@ -738,6 +735,9 @@ impl Account {
                     };
                     let (holder, prior) =
                         access::admit(&sql, &id, &key, &input.request, &hold.item)?;
+                    if computers::owns(&sql, &input.request)? {
+                        return Err(AccessError::Conflict.into());
+                    }
                     let fingerprint =
                         access::fingerprint(&holder, &hold.price_version, &hold.item, hold.max);
                     match prior.as_deref() {
