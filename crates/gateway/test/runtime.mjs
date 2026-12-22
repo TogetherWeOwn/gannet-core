@@ -101,6 +101,40 @@ export class Runtime {
     }
     return rows;
   }
+
+  /// Changes each account's file. The runtime must be stopped.
+  edit(change) {
+    for (const file of this.sqliteFiles()) {
+      const db = new DatabaseSync(file);
+      try {
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gateway_meta'").get()) change(db);
+      } finally {
+        db.close();
+      }
+    }
+  }
+}
+
+/// Runs `work` against the same build with a meter on SQLite (metered.js), in its own runtime. `used` gives what
+/// one piece of work cost, and its result.
+export async function metered(t, name, work) {
+  const dir = path.join(t.rt.logDir, `${name}-${t.route}`);
+  const config = path.join(dir, 'wrangler.toml');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', path.join(ROOT, 'test/metered.js')));
+  const rt = new Runtime({ ...t.rt, name: 'metered', config, persist: path.join(dir, 'state'), port: 18827, logDir: dir });
+  const base = () => rt.base(t.route);
+  const used = async (piece) => {
+    await get(base() + '/meter');
+    const result = await piece();
+    return [JSON.parse((await get(base() + '/meter')).text), result];
+  };
+  try {
+    await rt.start();
+    await work({ ...t, rt, base, used });
+  } finally {
+    rt.kill();
+  }
 }
 
 export function get(url, timeout = 2000) {
