@@ -100,6 +100,10 @@ async function refusals(rt, c) {
   await rt.send(event, 401, { change: true });
   await rt.send(event, 401, { offset: -301 });
   await rt.send(event, 401, { extra: ',t=1' });
+  // No other key of this Worker opens this door, and neither does the account's own.
+  for (const key of ['systemKey', 'webKey', 'ownerKey']) await rt.send(event, 401, { key: rt.shared[key] });
+  await rt.user(c.account, '/v1/balance');
+  for (const headers of [{}, { 'x-gannet-account': c.account }, { authorization: 'Bearer ' + rt.shared.keys.get(c.account + ' owner') }]) await rt.send(event, 401, { headers });
   await rt.send(event, 400, { raw: '{"id":"evt_a","id":"evt_b"}' });
   await rt.send({ ...event, livemode: true }, 409);
   await rt.send({ ...event, account: 'acct_elsewhere' }, 409);
@@ -753,6 +757,7 @@ const payments = ['invoice.paid', 'charge.updated', 'charge.refunded'];
 // One account and its refunds, each with an order of its own.
 async function watch(rt, row, makeOwner) {
   const c = await open(rt, row, makeOwner);
+  await rt.system(c.account, 'members/add', { by: 'owner', user: 'member', role: 'member' });
   let orders = 0, attempts = 0;
   // The return shows on the charge first, or the account hears of the refund only once it has failed.
   const begun = async (seen, end = 'fail', status) => {
@@ -772,10 +777,11 @@ async function watch(rt, row, makeOwner) {
   const book = async () => JSON.parse((await rt.stored()).find(o => o.name === c.account).rows.find(([t]) => t === 'gateway_meta')[1].find(r => r.k === 'billing').v);
   const check = async (stopped, suspense = 0) => {
     const v = await c.call({ op: 'view' }), cash = await rt.system(c.account, 'billing/report'), { entries } = await rt.system(c.account, 'ledger/state');
-    // The owner sees the amount under review, and nobody is told that stopped credit is spendable.
-    const shown = [(await rt.web(c.account, 'dashboard')).balance, (await rt.user(c.account, '/v1/computers')).balance, await rt.user(c.account, '/v1/balance')].map(b => [b.spendable, b.disputed]);
-    assert.deepEqual([v.invoices.map(i => i.disputed).filter(Boolean), cash.disputed, shown],
-      [stopped ? [usd(wallet.cents)] : [], usd(stopped ? wallet.cents : 0), Array(3).fill(stopped ? [usd(0), usd(wallet.cents)] : [usd(orders * wallet.grant), undefined])]);
+    // Only an owner sees the amount under review, and nobody is told that stopped credit is spendable.
+    const shown = async by => [(await rt.web(c.account, 'dashboard', by)).balance, (await rt.user(c.account, '/v1/computers', undefined, 200, by)).balance, await rt.user(c.account, '/v1/balance', undefined, 200, by)].map(b => [b.spendable, b.disputed]);
+    const spendable = usd(stopped ? 0 : orders * wallet.grant);
+    assert.deepEqual([v.invoices.map(i => i.disputed).filter(Boolean), cash.disputed, await shown('owner'), await shown('member')],
+      [stopped ? [usd(wallet.cents)] : [], usd(stopped ? wallet.cents : 0), Array(3).fill([spendable, stopped ? usd(wallet.cents) : undefined]), Array(3).fill([spendable, undefined])]);
     assert.deepEqual([v.review, cash.suspense_pico, v.wallet, cash.gross, cash.fees, cash.refunds, entries.filter(e => e.event_key.startsWith('billing ')).length],
       [stopped, pico(suspense), usd(orders * wallet.grant), usd(orders * wallet.cents), usd(orders * wallet.fee), usd(0), orders]);
     const request = row.tag + '-' + attempts++, answer = await rt.user(c.account, '/v1/ledger/hold', { request, item: { kind: 'machine', size: 'default' }, max: usd(100) }, stopped ? 409 : 200);

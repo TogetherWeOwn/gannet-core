@@ -251,13 +251,14 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
   const system = (account, op, data = {}, status = 200) => signed('/system/' + op, systemKey, account, data, status);
   // The whole first migration of what is stored.
   const migrate = () => migrateAll(join(storage, 'do'), (op, data) => signed('/system/' + op, systemKey, 'term', data));
-  const web = (account, op) => signed('/web/' + op, webKey, account, { by: 'owner', generation: '0' }, 200);
-  // The account's own key, so a spend takes the same admission path as a user's.
-  async function user(account, target, data, status = 200) {
-    if (!keys.has(account)) keys.set(account, (await system(account, 'keys/issue', { by: 'owner', scope: 'all' })).token);
+  const web = (account, op, by = 'owner') => signed('/web/' + op, webKey, account, { by, generation: '0' }, 200);
+  // A key of `by`, so a spend takes the same admission path as a user's.
+  async function user(account, target, data, status = 200, by = 'owner') {
+    const whose = account + ' ' + by;
+    if (!keys.has(whose)) keys.set(whose, (await system(account, 'keys/issue', { by, scope: 'all' })).token);
     const r = await core.fetch(base + target, {
       method: data ? 'POST' : 'GET', body: data && JSON.stringify(data),
-      headers: { authorization: 'Bearer ' + keys.get(account), 'content-type': 'application/json' },
+      headers: { authorization: 'Bearer ' + keys.get(whose), 'content-type': 'application/json' },
     });
     assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
     return r.json();
@@ -290,12 +291,12 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (!records.has(key)) records.set(key, structuredClone(event));
     const t = Math.floor(Date.now() / 1000) + (options.offset ?? 0);
     const raw = options.raw ?? JSON.stringify(event, null, 2) + '\n';
-    const signature = hmac(options.rotate ? previous : signing, t + '.' + raw);
+    const signature = hmac(options.key ?? (options.rotate ? previous : signing), t + '.' + raw);
     const header = 't=' + t + ',v1=' + '0'.repeat(64) + ',v1=' + signature + (options.extra ?? '');
     const before = reads;
     const r = await core.fetch(base + path, {
       method: 'POST', body: options.change ? raw.trim() : raw,
-      headers: { 'content-type': 'application/json', 'stripe-signature': header },
+      headers: { 'content-type': 'application/json', ...(options.headers ?? { 'stripe-signature': header }) },
     });
     assert.equal(r.status, expected, event.type + ' expected ' + expected + ' got ' + r.status);
     if (expected === 401 || expected === 400) assert.equal(reads, before);
