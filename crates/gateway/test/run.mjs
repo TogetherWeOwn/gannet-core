@@ -11,7 +11,7 @@ import { t6_cancel_admission } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { storageCompatibility } from './compatibility.mjs';
 import * as T5 from './access.mjs';
-import { t5_web } from './web.mjs';
+import { t5_web, t5_web_work } from './web.mjs';
 import * as T10 from './burst.mjs';
 import * as T7M from './members.mjs';
 import * as T5O from './owner.mjs';
@@ -147,7 +147,7 @@ try {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
     }
-    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium, t5_web]) {
+    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium, t5_web, t5_web_work]) {
       if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);
@@ -223,11 +223,19 @@ fs.writeFileSync(path.join(OUT, 'provider-log.json'), JSON.stringify(provider.lo
 // may appear in a file this run wrote, the persisted SQLite files included.
 const TOKEN = /gnt\.[a-z0-9_-]{1,64}\.[0-9a-f]{24}\.[0-9a-f]{64}/;
 const leaks = [];
+// The runtime's trace store can be longer than a string, so each file is read in parts. A credential
+// at the end of one part is whole in the text of that part.
+const PART = 2 ** 28;
 for (const f of fs.readdirSync(OUT, { recursive: true })) {
   const file = path.join(OUT, f);
   if (!fs.statSync(file).isFile()) continue;
-  const bytes = fs.readFileSync(file).toString('latin1');
-  if (bytes.includes(SYSTEM_KEY) || bytes.includes(WEB_KEY) || bytes.includes(BILLING_OWNER_KEY) || TOKEN.test(bytes)) leaks.push(f);
+  const bytes = fs.readFileSync(file);
+  for (let at = 0; at < bytes.length; at += PART) {
+    const text = bytes.toString('latin1', at, at + PART + 256);
+    if (![SYSTEM_KEY, WEB_KEY, BILLING_OWNER_KEY].some(key => text.includes(key)) && !TOKEN.test(text)) continue;
+    leaks.push(f);
+    break;
+  }
 }
 summary.credential_scan = { files: fs.readdirSync(OUT, { recursive: true }).length, leaks };
 if (leaks.length) summary.failed.push('credential_scan');

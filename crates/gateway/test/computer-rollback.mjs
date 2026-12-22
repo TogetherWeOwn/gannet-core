@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { guard, scan } from './guard.mjs';
 import { migrate } from './migration.mjs';
-import { Runtime, SYSTEM_KEY, provision, sleep, system, user } from './runtime.mjs';
+import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user, web } from './runtime.mjs';
 
 const old = path.resolve(process.argv[2]);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-computer-'));
@@ -15,7 +15,7 @@ const persist = path.join(dir,'working');
 const prior = path.join(dir,'closed');
 const account = 'acct_rollback';
 const inventory = { accounts:[account], pots:[] };
-const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY, WRITER_TERM:'1' }, logDir:dir });
+const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY, WEB_KEY, WRITER_TERM:'1' }, logDir:dir });
 const base = () => rt.base('direct');
 const halt = async () => { rt.kill(); await sleep(450); };
 const start = async config => { rt.config = config; await rt.start(); };
@@ -37,6 +37,11 @@ try {
   const submit = async (request,action) => {
     const r = await user(base(),'/v1/computers',token,{request,action});
     assert.equal(r.status,200,request + ': ' + r.status);
+    return r.json;
+  };
+  const dashboard = async () => {
+    const r = await web(base(),'dashboard',account,{by:'o-' + account,generation:'0'});
+    assert.equal(r.status,200);
     return r.json;
   };
   const credit = { event:'grant', credit:{ source:'monthly',amount:'20.000000000000' } };
@@ -110,6 +115,8 @@ try {
   assert.equal(paid.computer_fee.start,'0.150000000000');
   assert.equal(final.balance.wallet,'0.850000000000');
   assert.equal((await guard(base(),inventory)).ready,true);
+  const listed = (await dashboard()).requests;
+  assert.deepEqual(listed.map(r => r.request),['c','b','a']);
   assert.equal((await system(base(),'capacity/pause','billing',{paused:true})).status,200);
   assert.deepEqual(await registry('term/release',{}),{status:200,body:{phase:'released',left:0,refused:[]}});
   await halt();
@@ -119,12 +126,32 @@ try {
   assert.deepEqual(await get('/v1/balance'),final.balance);
   assert.deepEqual(await control('ledger/receipt',{event:receipt.event}),receipt);
   assert.deepEqual(await control('ledger/receipt',{event:paid.event}),paid);
+  // The old writer adds a request and more credits than one balance adds up. The new dashboard must have them all.
+  const chat = {request:'during',item:{kind:'model',model:'deepseek-v4.1-flash-1214'},max:'0.010000000000'};
+  assert.equal((await user(base(),'/v1/ledger/hold',token,chat)).json.status,'held');
+  await control('ledger/release',{request:'during',event:'during-end'});
+  for (let i = 0; i < 120; i++) await control('ledger/credit',{event:'many-' + i,credit:{source:'wallet',amount:'0.000000000001'}});
   const after = await control('ledger/credit',{event:'after',credit:{source:'wallet',amount:'1.000000000000'}});
   await halt();
   rt.vars.WRITER_TERM = '2';
+  // Every balance starts at the last receipt. One that the entries don't add up to must not come into service.
+  rt.persist = path.join(dir,'differs');
+  fs.cpSync(persist,rt.persist,{recursive:true});
+  rt.edit(db => assert.equal(db.prepare("UPDATE entry SET receipt = json_set(receipt, '$.balance.wallet', '900.000000000000') WHERE event_key = 'during-end'").run().changes,1));
+  await start('wrangler.toml');
+  await assert.rejects(adopt(),{actual:409});
+  await get('/v1/balance',503);
+  await halt();
+  rt.persist = persist;
   await start('wrangler.toml');
   await get('/v1/balance',503);
   await adopt();
+  // This read comes before any change, so it adds up everything after the last receipt.
+  assert.deepEqual(await get('/v1/balance'),after);
+  const back = await dashboard();
+  assert.deepEqual(back.balance,after);
+  assert.deepEqual(back.requests.slice(1),listed);
+  assert.deepEqual(back.requests[0].events.map(e => e.event),['during','during-end']);
   const replay = await submit('a',create);
   assert.deepEqual(replay.runs,final.runs);
   assert.deepEqual(replay.balance,after);
@@ -139,7 +166,7 @@ try {
   assert.deepEqual(await get('/v1/balance'),before);
   assert.equal((await get('/v1/computers')).runs.length,0);
   assert.notDeepEqual(before,after);
-  console.log('T9 rollback: blocked while pending or paid bursts enabled, M5 read $0.001 and $0.15 fee receipts, M8 replay retained the later credit, stale backup isolated');
+  console.log('T9 rollback: blocked while pending or paid bursts enabled, M5 read $0.001 and $0.15 fee receipts, M8 replay retained the later credit, the dashboard lists what M5 wrote, stale backup isolated');
 } finally {
   await halt();
   fs.rmSync(dir,{recursive:true,force:true});

@@ -159,6 +159,7 @@ pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
     #[derive(Deserialize)]
     struct Row {
         books: String,
+        held: String,
     }
     let row: Row = sql
         .exec(
@@ -173,11 +174,28 @@ pub fn books(sql: &SqlStorage) -> Result<Value, Fail> {
                'monthly_held', CAST(COALESCE(SUM(monthly_held), 0) AS TEXT),
                'wallet', CAST(COALESCE(SUM(wallet_available), 0) AS TEXT),
                'wallet_held', CAST(COALESCE(SUM(wallet_held), 0) AS TEXT)
-             ) AS books FROM entry",
+             ) AS books, CAST(COALESCE(SUM(monthly_held + wallet_held), 0) AS TEXT) AS held
+             FROM entry",
             None,
         )?
         .one()?;
     let mut books: Value = serde_json::from_str(&row.books)?;
+    // The balance that is served starts at a stored sum. Where the entries add up to another one, the
+    // books name it, and no backup agrees with them.
+    if let Some(account) = books["account"].as_str() {
+        let account = AccountId::parse(account).map_err(|_| Fail::Http(503, "schema_mismatch"))?;
+        let served = Ledger::open(sql, &account, 0)?.balance().ok();
+        let entries = [
+            books["monthly"].clone(),
+            books["wallet"].clone(),
+            row.held.into(),
+        ];
+        let sums =
+            |b: Balance| [b.monthly, b.wallet, b.held].map(|sum| sum.pico().to_string().into());
+        if served.map(sums) != Some(entries) {
+            books["served"] = serde_json::to_value(served)?;
+        }
+    }
     books["billing"] = match load(sql)? {
         None => Value::Null,
         Some(book) => {

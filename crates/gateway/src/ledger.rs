@@ -31,6 +31,13 @@ pub enum ComputerFee {
 }
 
 pub const M1_SCHEMA: &str = include_str!("../../../src/schema.sql");
+/// Picks the entries `e` of the request that `h` opened. It names each `Kind` that has a hold,
+/// so the partial unique indexes find them. Without the kinds SQLite scans the whole ledger.
+pub(crate) const OF_REQUEST: &str = "(e.seq = h.seq
+  OR (e.hold_seq = h.seq AND e.kind = 'pending')
+  OR (e.hold_seq = h.seq AND e.kind IN ('settle', 'release')))";
+/// The most credits that every balance adds up again.
+const UNSAVED: i64 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
@@ -198,11 +205,13 @@ struct SumRow {
     #[serde(deserialize_with = "exact::de")]
     monthly: i64,
     #[serde(deserialize_with = "exact::de")]
-    monthly_held: i64,
-    #[serde(deserialize_with = "exact::de")]
     wallet: i64,
     #[serde(deserialize_with = "exact::de")]
-    wallet_held: i64,
+    held: i64,
+    #[serde(deserialize_with = "exact::de")]
+    entries: i64,
+    #[serde(deserialize_with = "exact::de")]
+    seq: i64,
 }
 
 #[derive(Deserialize)]
@@ -521,26 +530,69 @@ impl Ledger {
         self.record(&entry, head(hold, event), status)
     }
 
+    /// Starts at the newest balance on record, so only the entries after it are left to add,
+    /// however long the ledger is. Every receipt holds the balance after its own entry. Credits
+    /// have no receipt, so a balance after many of them is saved here.
     pub fn balance(&self) -> Result<Balance, LedgerError> {
-        let row: SumRow = self
+        #[derive(Default, Deserialize)]
+        struct Known {
+            balance: Balance,
+        }
+        let last: Vec<HoldRow> = self
+            .sql
+            .exec(
+                "WITH saved AS (SELECT json_extract(v, '$.sequence') AS seq, v FROM gateway_meta WHERE k = 'ledger/balance')
+                 SELECT CAST(seq AS TEXT) AS seq, receipt FROM (
+                   SELECT * FROM (SELECT seq, receipt FROM entry WHERE receipt IS NOT NULL
+                     AND seq > COALESCE((SELECT seq FROM saved), 0) ORDER BY seq DESC LIMIT 1)
+                   UNION ALL SELECT seq, v FROM saved
+                 ) known ORDER BY known.seq DESC LIMIT 1",
+                None,
+            )?
+            .to_array()?;
+        let (seq, Known { balance }) = match last.first() {
+            Some(row) => (
+                row.seq,
+                serde_json::from_str(&row.receipt).map_err(|_| LedgerError::Invariant)?,
+            ),
+            None => (0, Known::default()),
+        };
+        let later: SumRow = self
             .sql
             .exec(
                 "SELECT CAST(COALESCE(SUM(monthly_available), 0) AS TEXT) AS monthly,
-                        CAST(COALESCE(SUM(monthly_held), 0) AS TEXT) AS monthly_held,
                         CAST(COALESCE(SUM(wallet_available), 0) AS TEXT) AS wallet,
-                        CAST(COALESCE(SUM(wallet_held), 0) AS TEXT) AS wallet_held
-                 FROM entry",
-                None,
+                        CAST(COALESCE(SUM(monthly_held + wallet_held), 0) AS TEXT) AS held,
+                        CAST(COUNT(*) AS TEXT) AS entries,
+                        CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq
+                 FROM entry WHERE seq > CAST(?1 AS INTEGER)",
+                vec![int(seq)],
             )?
             .one()?;
-        let monthly = unsigned(row.monthly)?;
-        let wallet = unsigned(row.wallet)?;
-        Ok(Balance {
+        let add = |known: Amount, later: i64| {
+            let sum = signed(known)
+                .checked_add(later)
+                .ok_or(LedgerError::Overflow)?;
+            unsigned(sum)
+        };
+        let monthly = add(balance.monthly, later.monthly)?;
+        let wallet = add(balance.wallet, later.wallet)?;
+        let balance = Balance {
             monthly,
             wallet,
-            held: unsigned(row.monthly_held)?.checked_add(unsigned(row.wallet_held)?)?,
+            held: add(balance.held, later.held)?,
             spendable: monthly.checked_add(wallet)?,
-        })
+        };
+        if later.entries > UNSAVED {
+            let saved = json!({ "sequence": later.seq, "balance": balance });
+            // The triggers refuse a row from outside a change, so a plain read saves nothing.
+            self.sql.exec(
+                "INSERT INTO gateway_meta (k, v) SELECT 'ledger/balance', ?1 FROM tenure WHERE open = 1
+                 ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+                vec![saved.to_string().into()],
+            )?;
+        }
+        Ok(balance)
     }
 
     /// A balance alone cannot prove that a wallet grant is still unused. A
@@ -569,10 +621,10 @@ impl Ledger {
         let rows: Vec<ReceiptRow> = self
             .sql
             .exec(
-                "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
-                 SELECT receipt FROM entry, h
-                 WHERE receipt IS NOT NULL AND (entry.seq = h.seq OR entry.hold_seq = h.seq)
-                 ORDER BY entry.seq",
+                &format!(
+                    "WITH h AS (SELECT seq FROM entry WHERE event_key = ?1 AND kind IN ('hold', 'deny') ORDER BY seq LIMIT 1)
+                     SELECT e.receipt FROM entry e, h WHERE e.receipt IS NOT NULL AND {OF_REQUEST} ORDER BY e.seq"
+                ),
                 vec![request.as_str().into()],
             )?
             .to_array()?;

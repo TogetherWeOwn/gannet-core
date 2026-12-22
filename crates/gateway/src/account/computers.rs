@@ -1,5 +1,6 @@
 //! Synthetic managed machines. The account transaction owns admission, supplier
 //! simulation and the ledger. A missing reply never frees a slot or authorizes a retry.
+mod find;
 mod rates;
 mod supplier;
 
@@ -9,6 +10,7 @@ use super::{
     Status, Usage, UserId, access, burst_used, event, limits, plan as settings_for, policy,
     spend_sync,
 };
+use crate::exact;
 use crate::ledger::ComputerFee;
 use gannet_core::catalog::MachineSize;
 use gannet_core::plan::{self, Seats, TierId};
@@ -16,8 +18,15 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use supplier::{Attempt, Fault, Probe};
+use worker::Url;
 
 const DAY: i64 = 86_400;
+/// Jobs in one bounded reply, and overdue jobs that one request or alarm brings up to date.
+/// With the longest IDs and lost stops a reply takes 146 kB.
+const PAGE: usize = 100;
+/// Less than any open job takes in a reply. An ended job or a paid day takes twice as much,
+/// because it has at least two receipts.
+const LEAST: usize = 500;
 const UNKNOWN: Fail = Fail::Http(404, "unknown_resource");
 const INCONSISTENT: Fail = Fail::Http(503, "computer_evidence_missing");
 
@@ -71,6 +80,35 @@ enum Action {
     },
 }
 
+/// The largest whole view a caller can read, from its `max_bytes`. `after` is the last job
+/// of the page before. It selects rows and grants nothing.
+pub(super) struct Bound {
+    max_bytes: usize,
+    after: Option<RequestKey>,
+}
+
+impl Bound {
+    /// Callers that send no `max_bytes` get the whole view, as before.
+    pub(super) fn parse(url: &Url) -> Result<Option<Self>, Fail> {
+        let find = |name: &str| {
+            url.query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let invalid = Fail::Http(400, "invalid_request");
+        let Some(max) = find("max_bytes") else {
+            return Ok(None);
+        };
+        let (Ok(max_bytes), Ok(after)) = (
+            max.parse(),
+            find("after").map(RequestKey::parse).transpose(),
+        ) else {
+            return Err(invalid);
+        };
+        Ok(Some(Self { max_bytes, after }))
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Control {
@@ -113,11 +151,24 @@ struct Run {
     expires: i64,
     fee: Amount,
     fresh: bool,
+    /// When to look at this job before it expires, and `find` needs it. For a pending job that is
+    /// when the supplier's report is due. For a running one it is the time of a Stop that waits,
+    /// because more jobs ended before it than one request settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_at: Option<i64>,
 }
 
 impl Run {
     fn active(&self) -> bool {
         matches!(self.state, State::Running | State::Pending)
+    }
+
+    /// When a running or pending job is due. Of two at the same time, a Stop comes last.
+    fn due(&self) -> (i64, bool) {
+        (
+            self.report_at.unwrap_or(self.expires),
+            self.report_at.is_some(),
+        )
     }
 }
 
@@ -150,6 +201,32 @@ enum Purchase {
 struct Row {
     k: String,
     v: String,
+    attempt: Option<String>,
+    parent: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Number {
+    #[serde(deserialize_with = "exact::de_opt")]
+    v: Option<i64>,
+}
+
+fn select<T: DeserializeOwned>(
+    sql: &SqlStorage,
+    (query, values): find::Query,
+) -> Result<Vec<T>, Fail> {
+    Ok(sql.exec(&query, values)?.to_array()?)
+}
+
+fn parse<T: DeserializeOwned>(json: &str) -> Result<T, Fail> {
+    serde_json::from_str(json).map_err(|_| INCONSISTENT)
+}
+
+impl Row {
+    fn id(&self) -> Result<RequestKey, Fail> {
+        let id = self.k.rsplit('/').next().ok_or(INCONSISTENT)?;
+        RequestKey::parse(id).map_err(|_| INCONSISTENT)
+    }
 }
 
 fn records<T: DeserializeOwned>(
@@ -164,11 +241,7 @@ fn records<T: DeserializeOwned>(
         )?
         .to_array()?;
     rows.into_iter()
-        .map(|row| {
-            let id = RequestKey::parse(row.k.rsplit('/').next().ok_or(INCONSISTENT)?)
-                .map_err(|_| INCONSISTENT)?;
-            Ok((id, serde_json::from_str(&row.v).map_err(|_| INCONSISTENT)?))
-        })
+        .map(|row| Ok((row.id()?, parse(&row.v)?)))
         .collect()
 }
 
@@ -207,6 +280,17 @@ fn valid(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+fn control(sql: &SqlStorage) -> Result<Option<Simulation>, Fail> {
+    let rows: Vec<Row> = sql
+        .exec("SELECT k,v FROM gateway_meta WHERE k='vm1/control'", None)?
+        .to_array()?;
+    Ok(rows
+        .first()
+        .map(|row| serde_json::from_str(&row.v))
+        .transpose()?)
+}
+
+/// The records in hand are all of them after `load`, or else only the ones in use.
 struct Book<'a> {
     sql: &'a SqlStorage,
     account: &'a AccountId,
@@ -226,41 +310,8 @@ impl<'a> Book<'a> {
         ledger: &'a Ledger,
         now_ms: i64,
     ) -> Result<Self, Fail> {
-        let rows: Vec<Row> = sql
-            .exec("SELECT k,v FROM gateway_meta WHERE k='vm1/control'", None)?
-            .to_array()?;
-        let sim: Simulation = rows
-            .first()
-            .map(|row| serde_json::from_str(&row.v))
-            .transpose()?
-            .unwrap_or_default();
-        let runs = records::<Run>(sql, "run")?;
-        let supply = records::<Attempt>(sql, "attempt")?;
-        // Never turn a previously confirmed allocation into a no-charge
-        // refusal just because restored inventory lost its start time.
-        if supply.len() != runs.len()
-            || runs.iter().any(|(id, r)| {
-                supply.get(id).is_none_or(|a| {
-                    a.tenant != *account
-                        || r.id != *id
-                        || a.attempt != format!("{account}/attempt/{id}")
-                        || a.size != r.size
-                        || (r.start.is_some() && r.start != a.start)
-                        || r.stop.is_some_and(|stop| stop != a.stop)
-                        || (a.start.is_none() && !a.removed)
-                        || (r.active() && a.start.is_some() && a.removed)
-                        || !a.machine.starts_with(&format!("{account}/vm/"))
-                        || (r.fresh && a.machine != format!("{account}/vm/{id}"))
-                        || (!r.fresh
-                            && a.source
-                                .as_ref()
-                                .and_then(|parent| supply.get(parent))
-                                .is_none_or(|parent| parent.machine != a.machine))
-                })
-            })
-        {
-            return Err(INCONSISTENT);
-        }
+        find::prepare(sql).map_err(|_| INCONSISTENT)?;
+        let sim = control(sql)?.unwrap_or_default();
         Ok(Self {
             sql,
             account,
@@ -268,10 +319,98 @@ impl<'a> Book<'a> {
             now_ms,
             now: sim.at.unwrap_or(now_ms / 1000),
             sim,
-            runs,
-            supply,
-            snapshots: records(sql, "snapshot")?,
+            runs: BTreeMap::new(),
+            supply: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
         })
+    }
+
+    /// Takes every record in hand. Whatever can spend or delete checks the whole inventory.
+    fn load(&mut self) -> Result<(), Fail> {
+        let (mut runs, mut supply) = (BTreeMap::new(), BTreeMap::new());
+        self.each(None, "run", |row| {
+            let (run, attempt) = self.check(row)?;
+            supply.insert(run.id.clone(), attempt);
+            runs.insert(run.id.clone(), run);
+            Ok(true)
+        })?;
+        if self.number(find::attempts())? != Some(runs.len() as i64) {
+            return Err(INCONSISTENT);
+        }
+        (self.runs, self.supply) = (runs, supply);
+        self.snapshots = records(self.sql, "snapshot")?;
+        Ok(())
+    }
+
+    /// Takes only these jobs in hand.
+    fn hold(&mut self, jobs: find::Query) -> Result<(), Fail> {
+        self.runs.clear();
+        self.supply.clear();
+        for row in select(self.sql, jobs)? {
+            let (run, attempt) = self.check(row)?;
+            self.supply.insert(run.id.clone(), attempt);
+            self.runs.insert(run.id.clone(), run);
+        }
+        Ok(())
+    }
+
+    /// A job and its supplier record. Never turn a previously confirmed allocation into a
+    /// no-charge refusal just because restored inventory lost its start time.
+    fn check(&self, row: Row) -> Result<(Run, Attempt), Fail> {
+        let account = self.account;
+        let id = row.id()?;
+        let r: Run = parse(&row.v)?;
+        let a: Attempt = parse(row.attempt.as_deref().ok_or(INCONSISTENT)?)?;
+        if a.tenant != *account
+            || r.id != id
+            || a.attempt != format!("{account}/attempt/{id}")
+            || a.size != r.size
+            || (r.start.is_some() && r.start != a.start)
+            || r.stop.is_some_and(|stop| stop != a.stop)
+            || (a.start.is_none() && !a.removed)
+            || (r.active() && a.start.is_some() && a.removed)
+            || !a.machine.starts_with(&format!("{account}/vm/"))
+            || (r.fresh && a.machine != format!("{account}/vm/{id}"))
+        {
+            return Err(INCONSISTENT);
+        }
+        if !r.fresh {
+            let parent: Attempt = parse(row.parent.as_deref().ok_or(INCONSISTENT)?)?;
+            if parent.machine != a.machine {
+                return Err(INCONSISTENT);
+            }
+        }
+        Ok((r, a))
+    }
+
+    /// Gives `take` each record of one kind that the member can see, in ID order, until it
+    /// returns false. Returns whether it took them all.
+    fn each(
+        &self,
+        member: Option<&access::Member>,
+        kind: &str,
+        mut take: impl FnMut(Row) -> Result<bool, Fail>,
+    ) -> Result<bool, Fail> {
+        let mut after = format!("vm1/{kind}/");
+        loop {
+            let rows: Vec<Row> = select(self.sql, find::records(member, kind, after))?;
+            let last = rows.last().map(|row| row.k.clone());
+            let full = rows.len() == PAGE;
+            for row in rows {
+                if !take(row)? {
+                    return Ok(false);
+                }
+            }
+            match last {
+                Some(k) if full => after = k,
+                _ => return Ok(true),
+            }
+        }
+    }
+
+    fn number(&self, query: find::Query) -> Result<Option<i64>, Fail> {
+        let rows: Vec<Number> = select(self.sql, query)?;
+        Ok(rows.first().and_then(|row| row.v))
     }
 
     fn set_control(&mut self, c: Control, clock: bool) -> Result<Option<Probe>, Fail> {
@@ -307,43 +446,51 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    fn blocked(&self) -> bool {
-        self.sim.unisolated
-            || self.sim.conflicting
-            || self.runs.values().any(|r| r.state == State::Pending)
+    /// Whether supplier evidence can close a pending job now.
+    fn reports(&self) -> bool {
+        !self.sim.unisolated && !self.sim.conflicting
     }
 
-    fn active(&self) -> u64 {
-        self.runs.values().filter(|r| r.active()).count() as u64
+    fn blocked(&self) -> Result<bool, Fail> {
+        Ok(!self.reports() || self.number(find::pending())? != Some(0))
     }
 
-    fn next_alarm(&self) -> Option<i64> {
+    /// Running and pending jobs, counted up to `most`.
+    fn active(&self, most: u64) -> Result<u64, Fail> {
+        Ok(self.number(find::active(most))?.unwrap_or_default() as u64)
+    }
+
+    /// When the next record is due. A time in the past means that some are overdue.
+    fn due(&self) -> Result<Option<i64>, Fail> {
+        self.number(find::soonest(self.reports()))
+    }
+
+    fn next_alarm(&self) -> Result<Option<i64>, Fail> {
         if self.sim.at.is_some() {
-            return None;
+            return Ok(None);
         }
-        self.runs
-            .values()
-            .filter_map(|r| match r.state {
-                State::Running => Some(r.expires),
-                State::Kept => Some(r.stop? + DAY),
-                State::Pending if !self.sim.conflicting && !self.sim.unisolated => {
-                    Some(self.supply[&r.id].report_at)
-                }
-                _ => None,
-            })
-            .chain(
-                self.snapshots
-                    .values()
-                    .filter(|s| s.paid)
-                    .map(|s| s.expires),
-            )
-            .min()
-            .map(|s| s * 1000)
+        Ok(self.due()?.map(|s| s * 1000))
+    }
+
+    /// Brings up to `PAGE` overdue jobs and `PAGE` snapshots of the whole account up to date. A
+    /// bounded request or an alarm does this once and touches no other overdue job. Returns
+    /// whether none is left. If some are, the alarm is due at once and does the rest.
+    fn lapse(&mut self) -> Result<bool, Fail> {
+        self.hold(find::due(self.now, self.reports()))?;
+        self.snapshots = select::<Row>(self.sql, find::expired(self.now))?
+            .into_iter()
+            .map(|row| Ok((row.id()?, parse(&row.v)?)))
+            .collect::<Result<_, Fail>>()?;
+        self.refresh()?;
+        Ok(self.due()?.is_none_or(|at| at > self.now))
     }
 
     fn refresh(&mut self) -> Result<(), Fail> {
         let now = self.now;
-        for (id, run) in &mut self.runs {
+        // The ledger takes the receipts in the order in which the jobs ended.
+        let mut runs: Vec<_> = self.runs.iter_mut().collect();
+        runs.sort_by_key(|(_, run)| run.due());
+        for (id, run) in runs {
             let a = self.supply.get_mut(id).ok_or(INCONSISTENT)?;
             match run.state {
                 State::Removed | State::Refused => continue,
@@ -362,7 +509,12 @@ impl<'a> Book<'a> {
             }
             if run.active() {
                 if self.sim.unisolated || self.sim.conflicting || now < a.report_at {
+                    let known = run.report_at.replace(a.report_at);
                     if run.state == State::Pending {
+                        if known != run.report_at {
+                            // An older Core saved this job.
+                            save(self.sql, "run", id, run)?;
+                        }
                         continue;
                     }
                     self.ledger.mark_pending(
@@ -371,6 +523,8 @@ impl<'a> Book<'a> {
                         PendingReason::UsageUnknown,
                     )?;
                     run.state = State::Pending;
+                    // The time of a Stop that waited is not confirmed any more.
+                    run.stop = None;
                 } else if let Some(start) = a.start {
                     if run.start.is_some_and(|known| known != start)
                         || a.stop < start
@@ -398,6 +552,7 @@ impl<'a> Book<'a> {
                     )?;
                     run.stop = Some(a.stop);
                     run.state = State::Kept;
+                    run.report_at = None;
                 } else {
                     self.ledger.release(
                         id,
@@ -406,6 +561,7 @@ impl<'a> Book<'a> {
                     )?;
                     run.state = State::Refused;
                     run.fee = Amount::ZERO;
+                    run.report_at = None;
                 }
                 spend_sync(self.sql, self.ledger, id, self.now_ms)?;
                 save(self.sql, "run", id, run)?;
@@ -492,15 +648,11 @@ impl<'a> Book<'a> {
         let seats =
             Seats::new(settings.members.max(settings.purchased)).map_err(|_| INCONSISTENT)?;
         let limits = plan::quote(tier, seats).map_err(|_| INCONSISTENT)?.limits;
-        let history: Vec<_> = self
-            .runs
-            .values()
-            .filter(|r| r.fresh)
-            .filter_map(|r| r.start)
-            .collect();
         let paid = settings.burst_enabled && policy::may_burst(member.role, member.burst);
-        let (fee, retry) = rates::quote(limits.starts, &history, self.now, paid);
-        let saved = self.snapshots.values().filter(|s| !s.paid).count() as u64;
+        let since = |time| Ok(self.number(find::starts(time))?.unwrap_or_default() as u64);
+        let newest = |nth| self.number(find::newest(nth))?.ok_or(INCONSISTENT);
+        let (fee, retry) = rates::quote(limits.starts, self.now, paid, since, newest)?;
+        let saved = self.number(find::included())?.unwrap_or_default() as u64;
         let storage = if saved < limits.saved_slots.get() {
             Amount::ZERO
         } else {
@@ -549,7 +701,9 @@ impl<'a> Book<'a> {
         ) {
             crate::billing::check_spend(self.sql, self.now_ms)?;
         }
-        let price = self.price(member)?;
+        if let Action::Stop { source } = &cmd.action {
+            self.take(member, source)?;
+        }
         let source_run = |source: &RequestKey| {
             self.runs
                 .get(source)
@@ -573,7 +727,8 @@ impl<'a> Book<'a> {
             | Action::Resume {
                 seconds, max_fee, ..
             } => {
-                if self.blocked() {
+                let price = self.price(member)?;
+                if self.blocked()? {
                     return Err(Fail::Http(409, "reconciliation_required"));
                 }
                 if !(1..=604_800).contains(seconds) {
@@ -603,7 +758,8 @@ impl<'a> Book<'a> {
                 if !price.tier.plan().machine_sizes.contains(&size) {
                     return Err(AccessError::Forbidden.into());
                 }
-                if self.active() >= price.limits.computers.get() {
+                let limit = price.limits.computers.get();
+                if self.active(limit)? >= limit {
                     return Err(Fail::Http(429, "computer_limit"));
                 }
                 policy::job(member.jobs, access::running(self.sql, &member.user)?)
@@ -665,9 +821,11 @@ impl<'a> Book<'a> {
                     expires,
                     fee,
                     fresh: reuse.is_none(),
+                    report_at: None,
                 };
                 if attempt.report_at > now {
                     run.state = State::Pending;
+                    run.report_at = Some(attempt.report_at);
                     run.start = None;
                     self.ledger.mark_pending(
                         &id,
@@ -691,13 +849,25 @@ impl<'a> Book<'a> {
                 self.runs.insert(id.clone(), run);
             }
             Action::Stop { source } => {
-                if source_run(source)?.state != State::Running {
+                let run = source_run(source)?;
+                if run.state != State::Running || run.due().0 <= now {
                     return Err(Fail::Http(409, "not_running"));
                 }
+                // This job runs, so there is one that ends next.
+                let first = self.number(find::ending())? > Some(now);
                 let attempt = self.supply.get_mut(source).ok_or(INCONSISTENT)?;
                 attempt.stop(now, &std::mem::take(&mut self.sim.fault));
                 save(self.sql, "attempt", source, attempt)?;
-                self.refresh()?;
+                if first {
+                    self.refresh()?;
+                } else {
+                    // The machine has stopped. Its receipt follows those of the jobs that ended
+                    // before it, because a reader of the ledger relies on that order.
+                    let run = self.runs.get_mut(source).ok_or(UNKNOWN)?;
+                    run.report_at = Some(now);
+                    run.stop = (attempt.report_at <= now).then_some(attempt.stop);
+                    save(self.sql, "run", source, run)?;
+                }
             }
             Action::Remove { source } => {
                 if source_run(source)?.state != State::Kept {
@@ -710,7 +880,8 @@ impl<'a> Book<'a> {
                 name,
                 max_fee,
             } => {
-                if self.blocked() {
+                let price = self.price(member)?;
+                if self.blocked()? {
                     return Err(Fail::Http(409, "reconciliation_required"));
                 }
                 let parent = source_run(source)?;
@@ -739,8 +910,9 @@ impl<'a> Book<'a> {
                 self.snapshots.insert(id.clone(), snapshot);
             }
             Action::Renew { source, max_fee } => {
+                let price = self.price(member)?;
                 let snapshot = source_snapshot(source)?;
-                if self.blocked() || !snapshot.paid || price.limits.saved_slots.get() == 0 {
+                if self.blocked()? || !snapshot.paid || price.limits.saved_slots.get() == 0 {
                     return Err(AccessError::Forbidden.into());
                 }
                 if snapshot.expires > now + DAY {
@@ -765,6 +937,12 @@ impl<'a> Book<'a> {
             vec![format!("vm1/command/{id}").into(), fingerprint.into()],
         )?;
         Ok(())
+    }
+
+    /// Takes one job in hand, if the member can see it. The jobs that `lapse` had in hand can
+    /// belong to anyone.
+    fn take(&mut self, member: &access::Member, id: &RequestKey) -> Result<(), Fail> {
+        self.hold(find::job(member, id))
     }
 
     fn remove(&mut self, id: &RequestKey) -> Result<(), Fail> {
@@ -823,38 +1001,95 @@ impl<'a> Book<'a> {
             .collect()
     }
 
-    fn view(&self, member: &access::Member) -> Result<Value, Fail> {
+    fn job(&self, r: &Run) -> Result<Value, Fail> {
+        Ok(
+            json!({"id":r.id,"size":r.size,"state":r.state,"start":r.start,"stop":r.stop,
+                "expires":r.expires,"fee":r.fee,"receipts":self.receipts(&r.id)?}),
+        )
+    }
+
+    /// Everything this member can see, or nothing if that takes more than `max_bytes`.
+    fn view(&self, member: &access::Member, max_bytes: usize) -> Result<Option<Value>, Fail> {
+        // Count first, so a history that is far too long is not built only to be thrown away.
+        let most = max_bytes / LEAST + 1;
+        let least =
+            |kind| Ok::<_, Fail>(self.number(find::least(member, kind, most))?.unwrap_or(0));
+        if least("run")? + least("day")? >= most as i64 {
+            return Ok(None);
+        }
+        let mut left = max_bytes;
+        let mut fits = |row: &Value| match left.checked_sub(row.to_string().len()) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        };
+        let (mut runs, mut storage, mut snapshots) = (Vec::new(), Vec::new(), Vec::new());
+        let whole = self.each(Some(member), "run", |row| {
+            let (run, _) = self.check(row)?;
+            runs.push(self.job(&run)?);
+            Ok(fits(&runs[runs.len() - 1]))
+        })? && self.each(Some(member), "day", |row| {
+            let day: Retention = parse(&row.v)?;
+            storage.push(json!({"id":day.id,"snapshot":day.snapshot,"fee":day.fee,"receipts":self.receipts(&day.id)?}));
+            Ok(fits(&storage[storage.len() - 1]))
+        })? && self.each(Some(member), "snapshot", |row| {
+            let s: Snapshot = parse(&row.v)?;
+            snapshots.push(json!({"id":s.id,"size":s.size,"name":s.name,"expires":s.expires,"paid":s.paid}));
+            Ok(fits(&snapshots[snapshots.len() - 1]))
+        })?;
+        if !whole {
+            return Ok(None);
+        }
         let price = self.price(member)?;
         let sizes = price.tier.plan().machine_sizes;
-        let mut runs = Vec::new();
-        for r in self.runs.values().filter(|r| visible(member, &r.actor)) {
-            runs.push(
-                json!({"id":r.id,"size":r.size,"state":r.state,"start":r.start,"stop":r.stop,
-                "expires":r.expires,"fee":r.fee,"receipts":self.receipts(&r.id)?}),
-            );
-        }
-        let mut storage = Vec::new();
-        for day in records::<Retention>(self.sql, "day")?
-            .into_values()
-            .filter(|d| visible(member, &d.actor))
-        {
-            storage.push(json!({"id":day.id,"snapshot":day.snapshot,"fee":day.fee,"receipts":self.receipts(&day.id)?}));
-        }
-        let snapshots:Vec<_> = self.snapshots.values().filter(|s|visible(member,&s.actor))
-            .map(|s|json!({"id":s.id,"size":s.size,"name":s.name,"expires":s.expires,"paid":s.paid})).collect();
-        Ok(json!({
+        let view = json!({
             "contract":"gannet.computers.v1","account":self.account,"user":member.user,"as_of":self.now,
-            "balance":crate::billing::shown(self.sql, self.ledger, self.now_ms, member.role)?,"active":self.active(),"limit":price.limits.computers,
+            "balance":crate::billing::shown(self.sql, self.ledger, self.now_ms, member.role)?,"active":self.active(u32::MAX.into())?,"limit":price.limits.computers,
             "starts":price.limits.starts,"saved_slots":price.limits.saved_slots,
             "sizes":Catalog::current().machines.iter().filter(|m| sizes.contains(&m.size)).collect::<Vec<_>>(),
             "next_fee":price.fee,"retry_at":price.retry,"snapshot_fee":price.storage,"extra_day":daily(),
-            "blocked":self.blocked(),"runs":runs,"snapshots":snapshots,"storage":storage,
+            "blocked":self.blocked()?,"runs":runs,"snapshots":snapshots,"storage":storage,
+        });
+        Ok((view.to_string().len() <= max_bytes).then_some(view))
+    }
+
+    /// One page of the jobs this member can stop or must wait for. Neither its size nor what it
+    /// loads depends on the history, the snapshots or the other jobs. A job whose time is over
+    /// isn't listed as running, also while it still waits for `lapse`.
+    fn page(&mut self, member: &access::Member, after: Option<RequestKey>) -> Result<Value, Fail> {
+        let after = after.map_or_else(String::new, String::from);
+        self.hold(find::live(member, &after, self.now))?;
+        let more = self.runs.len() > PAGE;
+        if more {
+            self.runs.pop_last();
+        }
+        let open: Vec<_> = self.runs.values().collect();
+        let next = open.last().filter(|_| more).map(|r| &r.id);
+        self.jobs(member, &open, next)
+    }
+
+    fn jobs(
+        &self,
+        member: &access::Member,
+        runs: &[&Run],
+        next: Option<&RequestKey>,
+    ) -> Result<Value, Fail> {
+        let runs = runs
+            .iter()
+            .map(|r| self.job(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "contract":"gannet.computers.jobs.v1","account":self.account,"user":member.user,
+            "as_of":self.now,"active":self.active(PAGE as u64 + 1)?,"blocked":self.blocked()?,
+            "runs":runs,"next":next,
         }))
     }
 
     fn audit(&mut self, probe: Option<Probe>) -> Result<Value, Fail> {
         if let Some(probe) = probe {
-            if self.blocked() {
+            if self.blocked()? {
                 return Err(AccessError::Forbidden.into());
             }
             let id = probe.request.clone();
@@ -867,7 +1102,7 @@ impl<'a> Book<'a> {
             "request":id,"record":a,"running":a.start.is_some() && self.now<a.stop && !a.removed,
             "supplier_runtime_cost":a.cost(self.now),
         })).collect();
-        Ok(json!({"attempts":attempts,"snapshots":self.snapshots.len(),"blocked":self.blocked()}))
+        Ok(json!({"attempts":attempts,"snapshots":self.snapshots.len(),"blocked":self.blocked()?}))
     }
 }
 
@@ -880,7 +1115,7 @@ struct Price {
 }
 
 pub(super) enum Operation {
-    User(ApiKey, Option<Command>),
+    User(ApiKey, Option<Command>, Option<Bound>),
     Control(Control, bool),
 }
 
@@ -894,27 +1129,73 @@ pub(super) fn handle(
     let (book, view) = match op {
         Operation::Control(c, clock) => {
             let mut book = Book::open(sql, account, ledger, now)?;
+            book.load()?;
             let probe = book.set_control(c, clock)?;
             book.refresh()?;
             let view = book.audit(probe)?;
             (book, view)
         }
-        Operation::User(key, cmd) => {
+        Operation::User(key, cmd, bound) => {
             let (member, scope) = access::authenticate(sql, account, &key)?;
             if scope == Scope::Models {
                 return Err(AccessError::Forbidden.into());
             }
             let mut book = Book::open(sql, account, ledger, now)?;
-            book.refresh()?;
+            let stop = match &cmd {
+                Some(Command {
+                    action: Action::Stop { source },
+                    ..
+                }) => Some(source.clone()),
+                _ => None,
+            };
+            let current = if bound.is_some() {
+                let current = book.lapse()?;
+                // A page, a Stop and a replay take only the jobs that they need in hand.
+                if let Some(cmd) = &cmd
+                    && stop.is_none()
+                    && !owns(sql, &cmd.request)?
+                {
+                    if !current {
+                        return Err(Fail::Http(409, "reconciliation_required"));
+                    }
+                    book.load()?;
+                }
+                current
+            } else {
+                // The whole view shows how every job ended.
+                book.load()?;
+                book.refresh()?;
+                true
+            };
             if let Some(cmd) = cmd {
                 book.act(&member, &key, cmd)?;
             }
-            let view = book.view(&member)?;
+            let view = match (bound, stop) {
+                (None, _) => book.view(&member, usize::MAX)?.ok_or(INCONSISTENT)?,
+                (Some(_), Some(source)) => {
+                    book.take(&member, &source)?;
+                    let run: Vec<_> = book.runs.get(&source).into_iter().collect();
+                    book.jobs(&member, &run, None)?
+                }
+                (Some(Bound { max_bytes, after }), None) => {
+                    // A later page is only for jobs. The whole view also needs every overdue
+                    // record up to date.
+                    let whole = match after {
+                        None if current => book.view(&member, max_bytes)?,
+                        _ => None,
+                    };
+                    match whole {
+                        Some(view) => view,
+                        None => book.page(&member, after)?,
+                    }
+                }
+            };
             (book, view)
         }
     };
     book.save_control()?;
-    Ok((view, book.next_alarm()))
+    let next = book.next_alarm()?;
+    Ok((view, next))
 }
 
 pub(super) fn recover(
@@ -923,13 +1204,14 @@ pub(super) fn recover(
     account: &AccountId,
     now: i64,
 ) -> Result<Option<i64>, Fail> {
-    let mut book = Book::open(sql, account, ledger, now)?;
-    if book.runs.is_empty() && book.snapshots.is_empty() {
+    // Every request saves the control record, so this account has never used a machine.
+    if control(sql)?.is_none() {
         return Ok(None);
     }
-    book.refresh()?;
+    let mut book = Book::open(sql, account, ledger, now)?;
+    book.lapse()?;
     book.save_control()?;
-    Ok(book.next_alarm())
+    book.next_alarm()
 }
 
 pub(super) fn guarded(
@@ -939,9 +1221,10 @@ pub(super) fn guarded(
     now: i64,
 ) -> Result<bool, Fail> {
     // Apply the same one-to-one inventory and tenant checks as recovery.
-    let book = Book::open(sql, account, ledger, now)?;
+    let mut book = Book::open(sql, account, ledger, now)?;
+    book.load()?;
     let paid = book.runs.values().any(|r| r.fee != Amount::ZERO);
-    Ok(!book.blocked()
+    Ok(!book.blocked()?
         && !book
             .runs
             .values()

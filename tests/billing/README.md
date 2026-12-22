@@ -63,7 +63,7 @@ From the first step to the last one nobody is served. Each step can be repeated,
 1. Start this build for all traffic with a `WRITER_TERM` that is higher than every one before. Use 1 for the first. Set the number always, also in a test deployment. Every call now answers 503 `not_migrated`.
 2. Stop the earlier deployment. Only the platform can show that it has ended.
 3. Work out the books of each account and of both pools from a source other than this build. [migration.mjs](../../crates/gateway/test/migration.mjs) does it from the raw rows. An account without any money has books too.
-4. Send `term/adopt` with `{"binding":"ACCOUNT","name":"…","books":{…}}` to the pool `term` for each account, then for `billing` and `burst` with the binding `CAPACITY`. 200 means that the store is closed and holds exactly these books. 409 `books_differ` shows the books that are there. The store stays closed. Find out why they differ. Do not send them back only because they came from here. 503 `store_unreachable` or `closure_superseded` means that nothing is admitted. Send the call again.
+4. Send `term/adopt` with `{"binding":"ACCOUNT","name":"…","books":{…}}` to the pool `term` for each account, then for `billing` and `burst` with the binding `CAPACITY`. 200 means that the store is closed and holds exactly these books. 409 `books_differ` shows the books that are there. A key `served` in them is the balance that this build would give although the entries add up to another one. The store stays closed. Find out why they differ. Do not send them back only because they came from here. 503 `store_unreachable` or `closure_superseded` means that nothing is admitted. Send the call again.
 5. List every object of both bindings on the platform, after the last adoption. Send `term/inventory` with `{"earlier_stopped":true,"accounts":[…],"objects":{"ACCOUNT":[…],"CAPACITY":[…]}}`, with the names from your own records and the ids from the platform. Say `true` only if step 2 is certain. With `false` the answer is 409 `earlier_not_stopped`.
 6. 200 opens the migrated stores. 409 changes nothing and names what is wrong. `unexplained` has ids that no known name gives. `unnamed` has stores that your own records left out. `unlisted` has names that the platform did not list. `unreconciled` has stores that nobody adopted. Any of them keeps everything closed.
 
@@ -74,9 +74,10 @@ A store that turns up later answers 409 `unregistered_store`. Adopt that one sto
 These are the same steps in each direction.
 
 1. Pick a number above every one that was used. Two builds never share a number. The second one answers 503 `term_taken`.
-2. Start the other build with this `WRITER_TERM` for all traffic. Nothing has to be paused or listed. Callers and the processor send the refused work again, and it counts once.
-3. Send `term/open` to the pool `term` until `ready` is 1. Each call closes up to 500 stores, one after the other. `waiting` is the number that is left. If it does not fall, a store gives no answer, and the new deployment stays closed. Find the cause. Never delete a record.
-4. To call it off, start the former build again with a still higher number. That also goes for a switch that stopped in the middle.
+2. The build of 5e3aa46 settles overdue jobs by ID, and Web can't verify receipts that are out of order. So before you go to it, let every overdue job and every waiting Stop settle here, with steps 2 to 4 of [the computer switch](../../crates/gateway/COMPUTERS.md#recovery). A managed account is ready once `downgrade/check` answers 409 `unsafe_downgrade` and no longer `computers_require_recovery`.
+3. Start the other build with this `WRITER_TERM` for all traffic. Nothing else has to be paused or listed. Callers and the processor send the refused work again, and it counts once.
+4. Send `term/open` to the pool `term` until `ready` is 1. Each call closes up to 500 stores, one after the other. `waiting` is the number that is left. If it does not fall, a store gives no answer, and the new deployment stays closed. Find the cause. Never delete a record.
+5. To call it off, start the former build again with a still higher number. That also goes for a switch that stopped in the middle.
 
 What was admitted stays admitted, and what was not stays closed. A migration that was not complete goes on under the new number.
 

@@ -307,7 +307,12 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
             } else {
                 ("computers/view", String::new())
             };
-            let mut response = match gate.call_raw(op, text).await {
+            // The account object reads the caller's own query.
+            let op = match req.url()?.query() {
+                Some(query) => format!("{op}?{query}"),
+                None => op.to_owned(),
+            };
+            let mut response = match gate.call_raw(&op, text).await {
                 Ok(text) => raw_json(text)?,
                 Err(e) => passthrough(e)?,
             };

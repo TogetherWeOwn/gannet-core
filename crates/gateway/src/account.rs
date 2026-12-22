@@ -466,21 +466,13 @@ impl DurableObject for Account {
     }
 
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
-        let path = req.path();
+        let url = req.url()?;
         let account = req.headers().get("x-gannet-account")?.unwrap_or_default();
         let token = req.headers().get("authorization")?;
         let body = req.text().await?;
         let result = match AccountId::parse(account) {
             Err(_) => Err(Fail::Http(400, "invalid_account")),
-            Ok(account) => {
-                self.handle(
-                    path.trim_start_matches('/'),
-                    &account,
-                    token.as_deref(),
-                    &body,
-                )
-                .await
-            }
+            Ok(account) => self.handle(&url, &account, token.as_deref(), &body).await,
         };
         result.or_else(Fail::into_response)
     }
@@ -648,11 +640,12 @@ impl Account {
 
     async fn handle(
         &self,
-        op: &str,
+        url: &worker::Url,
         account: &AccountId,
         token: Option<&str>,
         body: &str,
     ) -> Result<Response, Fail> {
+        let op = url.path().trim_start_matches('/');
         let now = self.now();
         match op {
             // Only the registry of terms calls these. They have no system or bearer route.
@@ -691,13 +684,16 @@ impl Account {
                         serde_json::from_str(body)?,
                         self.controlled_clock(),
                     ),
-                    "computers/act" => {
-                        computers::Operation::User(key()?, Some(serde_json::from_str(body)?))
+                    _ => {
+                        let key = key()?;
+                        let command = (op == "computers/act")
+                            .then(|| serde_json::from_str(body))
+                            .transpose()?;
+                        computers::Operation::User(key, command, computers::Bound::parse(url)?)
                     }
-                    _ => computers::Operation::User(key()?, None),
                 };
                 // Arm before the transaction so a lost response cannot strand a new lease.
-                if let computers::Operation::User(ref key, Some(_)) = op {
+                if let computers::Operation::User(ref key, Some(_), _) = op {
                     access::authenticate(&sql, &id, key)?;
                     self.arm(now + 1000).await?;
                 }
