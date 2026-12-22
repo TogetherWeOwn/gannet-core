@@ -19,9 +19,6 @@ use crate::supply::UpstreamId;
 /// be proven is held.
 const EXTRA_STEPS: usize = 1_000;
 
-/// All of an amount, counted in parts of 2^-64.
-const WHOLE: u128 = 1 << 64;
-
 pub(crate) struct Pool<'a> {
     pub upstream: &'a UpstreamId,
     /// Some of every resource that the services use.
@@ -59,8 +56,6 @@ struct Plan<'a> {
     reserve: Quantities,
     /// What each pool has left after each loss, by loss and then pool.
     room: Vec<Vec<Quantities>>,
-    /// The part of the reserve that this room can hold, by its scarcest limit.
-    kept: Vec<Vec<u128>>,
     /// One place for each service of each customer in turn, with its rank among the options.
     chosen: Vec<(usize, Place)>,
 }
@@ -131,32 +126,16 @@ impl<'a> Plan<'a> {
         });
         let mut customers = customers.to_vec();
         customers.sort_by_key(|c| Reverse(c.0));
-        let mut plan = Plan {
+        Plan {
             resources,
             pools,
             places: places.collect(),
             customers,
             reserve: *reserve,
             room: vec![pools.iter().map(|p| p.capacity).collect(); losses.len()],
-            kept: vec![vec![0; pools.len()]; losses.len()],
             losses,
             chosen: Vec::new(),
-        };
-        for loss in 0..plan.losses.len() {
-            for pool in 0..pools.len() {
-                plan.kept[loss][pool] = plan.keeps(loss, pool);
-            }
         }
-        plan
-    }
-
-    fn keeps(&self, loss: usize, pool: usize) -> u128 {
-        if self.pools[pool].upstream == self.losses[loss] {
-            return 0;
-        }
-        let reserved = self.resources.iter().filter(|&&r| self.reserve[r] > 0);
-        let parts = reserved.map(|&r| part(self.room[loss][pool][r], self.reserve[r]));
-        parts.min().unwrap_or(0)
     }
 
     fn pool_after(&self, loss: usize, place: Place) -> usize {
@@ -186,11 +165,11 @@ impl<'a> Plan<'a> {
         let services = self.places.len();
         let customer = &self.customers[step / services];
         let spare_after = |&place: &Place| {
-            let mut least = WHOLE;
+            let mut least = u128::MAX;
             for (loss, pool) in self.takes(step, place) {
                 for &r in self.resources {
                     let left = self.room[loss][pool][r].checked_sub(customer[r])?;
-                    least = least.min(part(left, self.pools[pool].capacity[r]));
+                    least = least.min(rank(left, self.pools[pool].capacity[r]));
                 }
             }
             Some((least, place))
@@ -209,7 +188,6 @@ impl<'a> Plan<'a> {
             for &r in self.resources {
                 self.room[loss][pool][r] -= customer[r];
             }
-            self.kept[loss][pool] = self.keeps(loss, pool);
         }
     }
 
@@ -219,18 +197,14 @@ impl<'a> Plan<'a> {
             for &r in self.resources {
                 self.room[loss][pool][r] += customer[r];
             }
-            self.kept[loss][pool] = self.keeps(loss, pool);
         }
     }
 
     /// A service whose pools can no longer hold the whole reserve together after some loss.
     fn lacks_reserve(&self) -> Option<usize> {
-        // Each part is rounded down, so a whole reserve may lack one part for each pool. One part
-        // is less than one unit of any resource.
-        let rounding = self.pools.len() as u128;
         (0..self.places.len()).find(|&service| {
-            let missing = |kept: &Vec<u128>| self.missing(kept, service, None);
-            self.kept.iter().any(|kept| missing(kept) > rounding)
+            let mut after = self.room.iter().enumerate();
+            after.any(|(loss, room)| !reaches(self.held(loss, room, service, None), 1))
         })
     }
 
@@ -242,18 +216,22 @@ impl<'a> Plan<'a> {
                 .resources
                 .iter()
                 .filter(|&&r| r != Resource::SavedSlots);
-            taken.map(|&r| part(room[r], required[r].max(1))).min()
+            taken.map(|&r| rank(room[r], required[r].max(1))).min()
         };
-        let mut kept = self.kept.clone();
+        let mut left = self.room.clone();
         let mut burst = Quantities([u64::MAX; 8]);
         for places in &self.places {
-            let rooms = places.iter().map(|&p| (p, self.beside(p, &kept)));
+            let after = left.iter().enumerate();
+            let must_keep: Vec<_> = after
+                .map(|(loss, room)| self.must_keep(loss, room))
+                .collect();
+            let rooms = places.iter().map(|&p| (p, self.beside(p, &must_keep)));
             let Some((place, room)) = rooms.max_by_key(|(_, room)| scarcest(room)) else {
                 return Quantities::ZERO;
             };
-            for (loss, kept) in kept.iter_mut().enumerate() {
+            for (loss, left) in left.iter_mut().enumerate() {
                 let pool = self.pool_after(loss, place);
-                kept[pool] = self.must_keep(kept, pool);
+                left[pool] = must_keep[loss][pool];
             }
             burst = burst.least(&room);
         }
@@ -263,31 +241,61 @@ impl<'a> Plan<'a> {
         burst
     }
 
-    /// The part of the reserve that no pool serving `service` keeps, other than `except`.
-    fn missing(&self, kept: &[u128], service: usize, except: Option<usize>) -> u128 {
-        let others = (0..self.pools.len()).filter(|&p| Some(p) != except);
-        others
-            .filter(|&p| self.pools[p].serves[service])
-            .fold(WHOLE, |missing, p| missing.saturating_sub(kept[p]))
+    /// The parts of the reserve that fit in `room` after `loss`, in the pools for `service` other
+    /// than `except`. A pool's scarcest limit sets its part, so the parts add up in one fraction
+    /// for each limit.
+    fn held(
+        &self,
+        loss: usize,
+        room: &[Quantities],
+        service: usize,
+        except: Option<usize>,
+    ) -> Vec<Fraction> {
+        let reserved = self.resources.iter().filter(|&&r| self.reserve[r] > 0);
+        let limits: Vec<Resource> = reserved.copied().collect();
+        let mut held: Vec<Fraction> = limits.iter().map(|&r| (0, self.reserve[r])).collect();
+        for (p, pool) in self.pools.iter().enumerate() {
+            if !pool.serves[service] || pool.upstream == self.losses[loss] || Some(p) == except {
+                continue;
+            }
+            let amount = |limit: usize| u128::from(room[p][limits[limit]]);
+            let scarcest = (0..limits.len()).min_by(|&a, &b| {
+                let [of_a, of_b] = [a, b].map(|limit| u128::from(held[limit].1));
+                (amount(a) * of_b).cmp(&(amount(b) * of_a))
+            });
+            if let Some(limit) = scarcest {
+                held[limit].0 += amount(limit);
+            }
+        }
+        held
     }
 
-    fn must_keep(&self, kept: &[u128], pool: usize) -> u128 {
-        (0..self.places.len())
-            .filter(|&service| self.pools[pool].serves[service])
-            .map(|service| self.missing(kept, service, Some(pool)))
-            .max()
-            .unwrap_or(0)
+    /// The least of each limit that each pool must keep for the reserve, beside what the other
+    /// pools can hold in `room` after `loss`.
+    fn must_keep(&self, loss: usize, room: &[Quantities]) -> Vec<Quantities> {
+        let least = |pool: usize| {
+            let mut keep = Quantities::ZERO;
+            for service in (0..self.places.len()).filter(|&s| self.pools[pool].serves[s]) {
+                let held = self.held(loss, room, service, Some(pool));
+                for &r in self.resources {
+                    let reserve = u128::from(self.reserve[r]);
+                    let units = |&(n, of): &Fraction| (n.min(of.into()) * reserve, of);
+                    let others = whole_units(held.iter().map(units).collect());
+                    keep[r] = keep[r].max(reserve.saturating_sub(others) as u64);
+                }
+            }
+            keep
+        };
+        (0..self.pools.len()).map(least).collect()
     }
 
-    /// The room in `place` after any loss, beside the customers and the reserve it must keep.
-    fn beside(&self, place: Place, kept: &[Vec<u128>]) -> Quantities {
+    /// The room in `place` after any loss, beside the customers and what each pool must keep.
+    fn beside(&self, place: Place, must_keep: &[Vec<Quantities>]) -> Quantities {
         let after = (0..self.losses.len()).map(|loss| {
             let pool = self.pool_after(loss, place);
-            let must_keep = self.must_keep(&kept[loss], pool);
             let mut room = Quantities::ZERO;
             for &r in self.resources {
-                let kept = (must_keep * u128::from(self.reserve[r])).div_ceil(WHOLE);
-                room[r] = u128::from(self.room[loss][pool][r]).saturating_sub(kept) as u64;
+                room[r] = self.room[loss][pool][r].saturating_sub(must_keep[loss][pool][r]);
             }
             room
         });
@@ -295,7 +303,43 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// `amount` out of `of`, in parts of `WHOLE`, rounded down.
-fn part(amount: u64, of: u64) -> u128 {
-    u128::from(amount) * WHOLE / u128::from(of)
+/// An amount over the limit it is a part of.
+type Fraction = (u128, u64);
+
+/// Whether the sum of `fractions` is `target` or more, without any rounding.
+///
+/// This is long division in digits of 64 bits. A sum below `target` misses it by at least one over
+/// the product of the limits, so the gap shows after one digit for each limit. The last round makes
+/// it larger than what the fractions left can fill. A tie that lasts longer is exact.
+fn reaches(mut fractions: Vec<Fraction>, mut target: u128) -> bool {
+    let count = fractions.len() as u128;
+    for _ in 0..count + 2 {
+        for (amount, of) in &mut fractions {
+            target = target.saturating_sub(*amount / u128::from(*of));
+            *amount %= u128::from(*of);
+        }
+        // Each fraction left is less than one.
+        if target == 0 || target >= count {
+            return target == 0;
+        }
+        target <<= 64;
+        for (amount, _) in &mut fractions {
+            *amount <<= 64;
+        }
+    }
+    true
+}
+
+/// The sum of `fractions`, rounded down.
+fn whole_units(fractions: Vec<Fraction>) -> u128 {
+    let whole = |&(amount, of): &Fraction| amount / u128::from(of);
+    let least: u128 = fractions.iter().map(whole).sum();
+    let carried = |&more: &u128| reaches(fractions.clone(), least + more);
+    least + (1..fractions.len() as u128).filter(carried).count() as u128
+}
+
+/// Orders choices by how large `amount` is against `of`. It is rounded down, but it is zero only
+/// for nothing.
+fn rank(amount: u64, of: u64) -> u128 {
+    (u128::from(amount) << 64) / u128::from(of)
 }

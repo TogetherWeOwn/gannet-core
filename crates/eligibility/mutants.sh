@@ -53,8 +53,20 @@ mutant "the search never tries another pool" src/failover.rs \
 	'const EXTRA_STEPS: usize = 1_000;' \
 	'const EXTRA_STEPS: usize = 1;'
 mutant "burst headroom takes the reserve" src/failover.rs \
-	'.saturating_sub(kept) as u64;' \
-	'as u64;'
+	'.saturating_sub(must_keep[loss][pool][r]);' \
+	';'
+mutant "a reserve short by less than a 64-bit part passes" src/failover.rs \
+	'for _ in 0..count + 2 {' \
+	'for _ in 0..2 {'
+mutant "a reserve that fits exactly is short" src/failover.rs \
+	$'    }\n    true\n}' \
+	$'    }\n    false\n}'
+mutant "burst headroom leaves the rest of the reserve a unit short" src/failover.rs \
+	'.filter(carried).count()' \
+	'.count()'
+mutant "burst headroom leaves a unit too many" src/failover.rs \
+	'.filter(carried).count()' \
+	'.filter(|_| false).count()'
 mutant "burst headroom has no backup" src/failover.rs \
 	'after.reduce(|a, b| a.least(&b))' \
 	'after.reduce(|a, _| a)'

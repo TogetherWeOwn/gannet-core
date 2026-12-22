@@ -29,7 +29,7 @@ Every sale must survive the loss of any one upstream, with all the pools behind 
 
 - Each limit, added up over the pools left, covers the demand plus the 20% reserve. Otherwise the reason is `CAPACITY_SHORTFALL`.
 - Each customer still has a pool. Every contract gets a home pool and a backup pool behind another upstream. Both have room for everything the contract allows, beside the other customers there.
-- The pools left hold the whole reserve in the room beside the customers. They may share it, each with the same part of every limit.
+- The pools left hold the whole reserve in the room beside the customers. They may share it, each with the same part of every limit. The parts are added up exactly at any size, so a reserve one unit short is held.
 
 If the last two fail, the reason is `CAPACITY_STRANDED`. It says how many customers, largest first, found both pools beside the reserve.
 
