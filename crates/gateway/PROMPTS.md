@@ -33,7 +33,7 @@ Gannet holds money for 64 tokens, plus 16 for each message, plus one for each by
 
 The bound also counts against the plan's tokens per minute. English text runs at roughly four bytes a token, so long prompts use up that limit sooner than they would with a real tokenizer.
 
-The charge comes from the supplier's usage record. The account object keeps both bounds with the request and refuses usage past either one, on the stream and in reconciliation. Such a request stays pending with its hold and no debit until someone reviews it.
+The charge comes from the supplier's usage record. The account object keeps both bounds with the request and refuses usage past either one, on the stream and in reconciliation. Such a request stays pending until someone reviews it. It keeps its hold and its stream slot, and nothing is debited.
 
 ## Privacy
 
@@ -45,7 +45,7 @@ The answer is not stored. A repeat of a finished request returns its receipts wi
 
 Each route has its own Worker secret, named after the route: `syn-a` reads `SUPPLIER_KEY_SYN_A`. A key shorter than 32 bytes counts as absent, and prompts never use a route without one. The key goes out as a bearer token on the stream request and on the evidence lookup. A user's key never leaves Gannet, and a supplier key never authorizes a user. Redirects are not followed.
 
-A supplier that refuses with 401, 403, 429 or 503 and states `work_started: false` is replaced once by the next route with the same terms. Any other failure may have started work, so the request stays pending and nobody else is asked.
+A supplier that refuses with 401, 403, 429 or 503 and states `work_started: false` is replaced once by the next route with the same terms. Any other failure may have started work, so the request stays pending and nobody else is asked. Reconciliation takes the refusal as proof and asks for evidence about the other attempt only.
 
 ## Check it
 

@@ -5,7 +5,7 @@
 // disk. Prompts carry CANARY, so the runner's scan fails if one reaches a file.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
-import { fund, last, MODEL, pico, setPlan, settleRows, state, std, usd, X, ZERO } from './cases.mjs';
+import { fund, last, MODEL, pico, setPlan, settleRows, state, std, until, usd, X, ZERO } from './cases.mjs';
 import { reply } from './provider.mjs';
 import { call, CANARY, chat, ownerToken, sleep, SUPPLIER_KEYS, system, user } from './runtime.mjs';
 
@@ -255,6 +255,14 @@ export async function prompt_failover(t) {
     const rotated = await only('fo-key', { '*': { chunks: 6 } });
     t.check('a supplier that rejects Gannet’s key before work is replaced once', streamed(rotated.r) === reply([says(ASK[0])])
       && rotated.s?.attempts.map((a) => `${a.route}:${a.outcome}`).join() === 'syn-a:refused,syn-b:completed', rotated.s?.attempts?.map((a) => a.outcome));
+    // The refusing supplier never records the attempt, so it has no evidence to give later.
+    const cut = await chat(t.base(), acct, ask('fo-cut', ASK[0]), { dropAfter: 1, scenario: { '*': { chunks: 4, pause_ms: 200, on_close: 'finish' } } });
+    await until(() => t.provider.attempts.get(`${acct}/fo-cut#2`)?.evidence().state === 'completed', 5000);
+    t.provider.auth.keys = keys;
+    const rec = await reconcile(t, acct, 'fo-cut');
+    const settled = await read(t, acct, 'fo-cut');
+    t.check('an answer cut after such a replacement is charged once, by reconciliation', cut.chunks === 1 && rec?.result?.applied === true
+      && settled?.state === 'settled' && settled.debited === paid(t, acct, 'fo-cut#2'), [cut.chunks, settled?.state, settled?.debited]);
     t.provider.auth.keys = {};
     const before = await state(t, acct);
     const none = await only('fo-none', std());

@@ -844,7 +844,14 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
         let mut completed = Vec::new();
         let mut no_work = 0;
         let mut stopped = 0;
-        for a in &item.attempts {
+        // A refusal already proved that no work began, and a supplier that rejected the key
+        // has no record of the attempt to show.
+        let uncertain: Vec<_> = item
+            .attempts
+            .iter()
+            .filter(|a| a.outcome != "refused")
+            .collect();
+        for a in &uncertain {
             // A route ID can be reassigned while the request is pending.
             let Some(route) = routes
                 .iter()
@@ -893,10 +900,10 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             }
         }
         let evidence = match (completed.len(), no_work, stopped) {
-            (1, n, 0) if n + 1 == item.attempts.len() => completed.remove(0),
-            (0, n, 0) if n == item.attempts.len() => Evidence::NotStarted,
+            (1, n, 0) if n + 1 == uncertain.len() => completed.remove(0),
+            (0, n, 0) if n == uncertain.len() => Evidence::NotStarted,
             // Every attempt that started has stopped: the job is over, its usage unknown.
-            (0, n, s) if s > 0 && n + s == item.attempts.len() => Evidence::Ended,
+            (0, n, s) if s > 0 && n + s == uncertain.len() => Evidence::Ended,
             _ => Evidence::Inconclusive,
         };
         let applied: Result<Reconciled, _> = gate
