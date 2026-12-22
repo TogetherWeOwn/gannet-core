@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::MAX_COST_SHARE_BP;
 use crate::evidence::{self, Basis, Evidence};
+use crate::failover::{self, Failover};
 use crate::money::Overflow;
 use crate::quantity::{Quantities, Resource};
 use crate::reason::Reason;
@@ -195,19 +196,28 @@ pub struct Supply {
     pools: BTreeMap<PoolId, Pool>,
 }
 
-/// How one service fares against a demand when its largest failure group is lost.
+/// How services that share the customers' limits fare when any one failure group is lost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assessment {
-    /// Capacity shortfalls, followed by every exclusion cause when there is a shortfall.
+    /// Capacity that a loss leaves short or stranded, followed by every exclusion cause of the
+    /// services concerned.
     pub reasons: Vec<Reason>,
     /// The basis of every check on every route counted in an eligible pool.
     pub consulted: Vec<Basis>,
     /// Every fact that counting those pools relied on, each pool's full route list included.
     pub claims: Vec<Claim>,
-    /// The pools counted. A trusted refutation of any route in one holds the sale.
-    pub pools: Vec<PoolId>,
-    /// Capacity left after the worst group loss and the reserved base.
+    /// The pools counted for each service. A trusted refutation of any route in one holds the sale.
+    pub pools: Vec<(PoolId, Service)>,
+    /// One pot for all of the services. After any one loss its whole amount fits in one pool of
+    /// each service, beside every customer and the reserve. Zero when there is any reason, or no
+    /// room for one more call or machine start.
     pub burst_headroom: Quantities,
+}
+
+/// What `Supply::count` found for one service.
+struct Counted<'a> {
+    pools: Vec<(&'a UpstreamId, &'a Pool)>,
+    excluded: Vec<Reason>,
 }
 
 impl Supply {
@@ -236,15 +246,70 @@ impl Supply {
         Ok(Supply { pools: by_id })
     }
 
-    pub fn assess(&self, service: &Service, demand: &Quantities) -> Result<Assessment, Overflow> {
-        let resources = service.resources();
+    /// Assesses `services` together. They must all be models, or all be compute, because each of
+    /// the `customers` may use any of them within one set of limits.
+    pub fn assess(
+        &self,
+        services: &[Service],
+        customers: &[Quantities],
+    ) -> Result<Assessment, Overflow> {
+        let demand = customers
+            .iter()
+            .try_fold(Quantities::ZERO, |sum, customer| sum.checked_add(customer))?;
         let required = demand.required_with_reserve()?;
+        let mut assessment = Assessment {
+            reasons: Vec::new(),
+            consulted: Vec::new(),
+            claims: Vec::new(),
+            pools: Vec::new(),
+            burst_headroom: Quantities::ZERO,
+        };
         let mut excluded = Vec::new();
-        let mut consulted = Vec::new();
-        let mut claims = Vec::new();
-        let mut pools = Vec::new();
-        let mut eligible: Vec<(&UpstreamId, &Quantities)> = Vec::new();
+        let mut together: BTreeMap<&PoolId, failover::Pool> = BTreeMap::new();
+        for (index, service) in services.iter().enumerate() {
+            let counted = self.count(service, &mut assessment);
+            let short = shortfalls(service, &counted.pools, &required)?;
+            if !short.is_empty() {
+                assessment.reasons.extend(short);
+                assessment.reasons.extend_from_slice(&counted.excluded);
+            }
+            excluded.push(counted.excluded);
+            for (upstream, pool) in counted.pools {
+                let entry = together.entry(&pool.id).or_insert_with(|| failover::Pool {
+                    upstream,
+                    capacity: pool.capacity,
+                    serves: vec![false; services.len()],
+                });
+                entry.serves[index] = true;
+            }
+        }
+        let (true, Some(first)) = (assessment.reasons.is_empty(), services.first()) else {
+            return Ok(assessment);
+        };
+        let pools: Vec<_> = together.into_values().collect();
+        let mut reserve = required;
+        for r in Resource::ALL {
+            reserve[r] -= demand[r];
+        }
+        match failover::assess(first.resources(), customers, &pools, &reserve, &required) {
+            Failover::Covered { burst } => assessment.burst_headroom = burst,
+            Failover::Stranded { service, placed } => {
+                assessment.reasons.push(Reason::CapacityStranded {
+                    service: services[service].clone(),
+                    customers: customers.len() as u64,
+                    placed: placed as u64,
+                });
+                assessment.reasons.append(&mut excluded[service]);
+            }
+        }
+        Ok(assessment)
+    }
 
+    /// Finds the pools that may serve `service`, and adds to `assessment` what counting them
+    /// relies on.
+    fn count(&self, service: &Service, assessment: &mut Assessment) -> Counted<'_> {
+        let mut excluded = Vec::new();
+        let mut eligible = Vec::new();
         for pool in self.pools.values() {
             let mut serving = pool
                 .routes
@@ -274,7 +339,7 @@ impl Supply {
                 }
             }
             let mut capacity_known = true;
-            for &resource in resources {
+            for &resource in service.resources() {
                 if pool.capacity[resource] == 0 {
                     capacity_known = false;
                     excluded.push(Reason::PoolCapacityUnknown {
@@ -288,9 +353,10 @@ impl Supply {
                     pool: pool.id.clone(),
                 }),
                 Some(upstream) if capacity_known && eligible_routes > 0 && !refuted => {
-                    eligible.push((upstream, &pool.capacity));
-                    pools.push(pool.id.clone());
-                    consulted.extend(bases);
+                    eligible.push((upstream, pool));
+                    assessment.pools.push((pool.id.clone(), service.clone()));
+                    assessment.consulted.extend(bases);
+                    let claims = &mut assessment.claims;
                     claims.extend(pool_claims);
                     claims.push(Claim::PoolRoutes {
                         pool: pool.id.clone(),
@@ -312,60 +378,43 @@ impl Supply {
                 Some(_) => {}
             }
         }
+        Counted {
+            pools: eligible,
+            excluded,
+        }
+    }
+}
 
-        let groups: BTreeSet<&UpstreamId> =
-            eligible.iter().map(|(upstream, _)| *upstream).collect();
-        let mut reasons = Vec::new();
-        if groups.is_empty() {
-            for &resource in resources {
+/// What each limit lacks in total after each loss.
+fn shortfalls(
+    service: &Service,
+    pools: &[(&UpstreamId, &Pool)],
+    required: &Quantities,
+) -> Result<Vec<Reason>, Overflow> {
+    let groups: BTreeSet<&UpstreamId> = pools.iter().map(|(upstream, _)| *upstream).collect();
+    let mut losses: Vec<_> = groups.into_iter().map(Some).collect();
+    if losses.is_empty() {
+        losses.push(None);
+    }
+    let mut reasons = Vec::new();
+    for lost in losses {
+        let mut remaining = Quantities::ZERO;
+        for &(upstream, pool) in pools {
+            if Some(upstream) != lost {
+                remaining = remaining.checked_add(&pool.capacity)?;
+            }
+        }
+        for &resource in service.resources() {
+            if remaining[resource] < required[resource] || lost.is_none() {
                 reasons.push(Reason::CapacityShortfall {
                     service: service.clone(),
-                    lost: None,
+                    lost: lost.cloned(),
                     resource,
                     required: required[resource],
-                    available: 0,
+                    available: remaining[resource],
                 });
             }
         }
-        let mut worst: Option<Quantities> = None;
-        for &lost in &groups {
-            let mut remaining = Quantities::ZERO;
-            for &(upstream, capacity) in &eligible {
-                if upstream != lost {
-                    remaining = remaining.checked_add(capacity)?;
-                }
-            }
-            for &resource in resources {
-                if remaining[resource] < required[resource] {
-                    reasons.push(Reason::CapacityShortfall {
-                        service: service.clone(),
-                        lost: Some(lost.clone()),
-                        resource,
-                        required: required[resource],
-                        available: remaining[resource],
-                    });
-                }
-            }
-            let worst = worst.get_or_insert(remaining);
-            for r in Resource::ALL {
-                worst[r] = worst[r].min(remaining[r]);
-            }
-        }
-
-        let worst = worst.unwrap_or(Quantities::ZERO);
-        let mut burst_headroom = Quantities::ZERO;
-        for &resource in resources {
-            burst_headroom[resource] = worst[resource].saturating_sub(required[resource]);
-        }
-        if !reasons.is_empty() {
-            reasons.extend(excluded);
-        }
-        Ok(Assessment {
-            reasons,
-            consulted,
-            claims,
-            pools,
-            burst_headroom,
-        })
     }
+    Ok(reasons)
 }

@@ -29,11 +29,53 @@ mutant "missing evidence counts as verified" src/evidence.rs \
 	'None => Err(Gap::Missing),' \
 	'None => Ok(Basis::Measured),'
 mutant "group loss ignored" src/supply.rs \
-	'if upstream != lost {' \
+	'if Some(upstream) != lost {' \
 	'if true {'
+mutant "only the totals are checked" src/failover.rs \
+	'if step == needs {' \
+	'if true {'
+mutant "customers share the room in a pool" src/failover.rs \
+	'self.room[loss][pool][r] -= customer[r];' \
+	'self.room[loss][pool][r] -= 0;'
+mutant "the backup may be behind the lost upstream" src/failover.rs \
+	'.filter(|p| pools[p.home].upstream != pools[p.backup].upstream)' \
+	'.filter(|p| p.home != p.backup)'
+mutant "the reserve needs no room beside the customers" src/failover.rs \
+	'match plan.lacks_reserve() {' \
+	'match None::<usize> {'
+mutant "each model gives the customers new limits" src/failover.rs \
+	'.all(|&(_, other)| self.pool_after(loss, other) != pool)' \
+	'.all(|_| true)'
+mutant "a later model takes no room" src/failover.rs \
+	'.all(|&(_, other)| self.pool_after(loss, other) != pool)' \
+	'.all(|_| false)'
+mutant "the search never tries another pool" src/failover.rs \
+	'const EXTRA_STEPS: usize = 1_000;' \
+	'const EXTRA_STEPS: usize = 1;'
+mutant "burst headroom takes the reserve" src/failover.rs \
+	'.saturating_sub(must_keep[loss][pool][r]);' \
+	';'
+mutant "a reserve short by less than a 64-bit part passes" src/failover.rs \
+	'for _ in 0..count + 2 {' \
+	'for _ in 0..2 {'
+mutant "a reserve that fits exactly is short" src/failover.rs \
+	$'    }\n    true\n}' \
+	$'    }\n    false\n}'
+mutant "burst headroom leaves the rest of the reserve a unit short" src/failover.rs \
+	'.filter(carried).count()' \
+	'.count()'
+mutant "burst headroom leaves a unit too many" src/failover.rs \
+	'.filter(carried).count()' \
+	'.filter(|_| false).count()'
+mutant "burst headroom has no backup" src/failover.rs \
+	'after.reduce(|a, b| a.least(&b))' \
+	'after.reduce(|a, _| a)'
+mutant "burst headroom without room for a call" src/failover.rs \
+	'if scarcest(&burst) == Some(0) {' \
+	'if false {'
 mutant "shared quota counted per route" src/supply.rs \
-	'eligible.push((upstream, &pool.capacity));' \
-	'for _ in 0..eligible_routes { eligible.push((upstream, &pool.capacity)); }'
+	'eligible.push((upstream, pool));' \
+	'for _ in 0..eligible_routes { eligible.push((upstream, pool)); }'
 mutant "reserve removed" src/lib.rs \
 	'pub const RESERVE_BP: u64 = 2_000;' \
 	'pub const RESERVE_BP: u64 = 0;'
@@ -52,9 +94,6 @@ mutant "non-live-grade basis can authorize" src/evidence.rs \
 mutant "overflow saturates instead of holding" src/money.rs \
 	'Usd::from_pico(self.0.checked_mul(factor)?).ok()' \
 	'Some(Usd(self.0.saturating_mul(factor).min(Usd::MAX.0)))'
-mutant "burst headroom ignores base" src/supply.rs \
-	'burst_headroom[resource] = worst[resource].saturating_sub(required[resource]);' \
-	'burst_headroom[resource] = worst[resource];'
 mutant "seat cap at next tier removed" src/tier.rs \
 	'pooled.min(next.single_seat()[r])' \
 	'pooled'
@@ -184,13 +223,11 @@ mutant "only the first catalog model stressed" src/book.rs \
 	'.map(Service::Model)' \
 	'.take(1).map(Service::Model)'
 mutant "burst headroom kept while paused" src/book.rs \
-	'if gate.reasons.is_empty() {' \
-	'if true {'
-mutant "shared burst headroom given to each service" src/book.rs \
-	'.min()
-                    .unwrap_or(0);' \
-	'.reduce(|a, b| a + b)
-                    .unwrap_or(0);'
+	'let burst_headroom = if gate.reasons.is_empty() {' \
+	'let burst_headroom = if true {'
+mutant "each model assessed on its own" src/book.rs \
+	'for services in [models.as_slice(), &[Service::Compute]] {' \
+	'for services in models.chunks(1).chain([&[Service::Compute][..]]) {'
 mutant "commit records a qualified sale" src/book.rs \
 	'if decision != Decision::Authorized {' \
 	'if matches!(decision, Decision::Held { .. }) {'

@@ -8,7 +8,7 @@ use gannet_eligibility::evidence::{Basis, Evidence};
 use gannet_eligibility::launch::LaunchCheck;
 use gannet_eligibility::money::Usd;
 use gannet_eligibility::projection::Projection;
-use gannet_eligibility::quantity::Quantities;
+use gannet_eligibility::quantity::{Quantities, Resource};
 use gannet_eligibility::reason::Reason;
 use gannet_eligibility::supply::{
     ModelId, Pool, PoolId, Route, RouteCheck, RouteId, Service, Supply, UpstreamId,
@@ -184,4 +184,90 @@ pub fn held_reasons(decision: &Decision) -> &[Reason] {
 
 pub fn codes(decision: &Decision) -> BTreeSet<&'static str> {
     held_reasons(decision).iter().map(Reason::code).collect()
+}
+
+/// Finds out by trying every choice whether each customer can have a home pool and a backup pool
+/// behind another upstream, with room for all of its limits whichever upstream is lost. `extra` is
+/// one more customer. The reserve on `customers` must then fit in the room left, by amount.
+pub fn every_customer_fits(
+    limits: &[Resource],
+    pools: &[(String, Quantities)],
+    customers: &[Quantities],
+    extra: &Quantities,
+) -> bool {
+    let mut all = customers.to_vec();
+    if limits.iter().any(|&r| extra[r] > 0) {
+        all.push(*extra);
+    }
+    let booked = customers
+        .iter()
+        .fold(Quantities::ZERO, |sum, c| sum.checked_add(c).unwrap());
+    let mut reserve = booked.required_with_reserve().unwrap();
+    for r in Resource::ALL {
+        reserve[r] -= booked[r];
+    }
+    let lost: BTreeSet<&String> = pools.iter().map(|(up, _)| up).collect();
+    let left = lost
+        .into_iter()
+        .map(|gone| {
+            let room = |(up, capacity): &(String, Quantities)| (up != gone).then_some(*capacity);
+            pools.iter().map(room).collect()
+        })
+        .collect();
+    place_all(limits, pools, &all, &reserve, left)
+}
+
+/// `left` is the room in each pool after each loss, or nothing where that loss takes the pool.
+fn place_all(
+    limits: &[Resource],
+    pools: &[(String, Quantities)],
+    customers: &[Quantities],
+    reserve: &Quantities,
+    left: Vec<Vec<Option<Quantities>>>,
+) -> bool {
+    let Some((customer, others)) = customers.split_first() else {
+        return left.iter().all(|room| holds(limits, room, reserve));
+    };
+    // No choice below this one can work when a limit already lacks room in total.
+    let short = |room: &Vec<Option<Quantities>>| {
+        limits.iter().any(|&r| {
+            let needed = reserve[r] + customers.iter().map(|c| c[r]).sum::<u64>();
+            room.iter().flatten().map(|room| room[r]).sum::<u64>() < needed
+        })
+    };
+    if left.iter().any(short) {
+        return false;
+    }
+    for home in 0..pools.len() {
+        for backup in (0..pools.len()).filter(|&b| pools[b].0 != pools[home].0) {
+            let mut after = left.clone();
+            let fits = after.iter_mut().all(|room| {
+                let used = if room[home].is_some() { home } else { backup };
+                let room = room[used].as_mut().unwrap();
+                limits.iter().all(|&r| {
+                    let enough = room[r] >= customer[r];
+                    room[r] = room[r].saturating_sub(customer[r]);
+                    enough
+                })
+            });
+            if fits && place_all(limits, pools, others, reserve, after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether parts of `reserve` that keep its proportions fill it. The product of its amounts is a
+/// number of parts that cuts each of them without a remainder.
+pub fn holds(limits: &[Resource], room: &[Option<Quantities>], reserve: &Quantities) -> bool {
+    let used: Vec<_> = limits.iter().filter(|&&r| reserve[r] > 0).collect();
+    let parts: u128 = used.iter().map(|&&r| u128::from(reserve[r])).product();
+    let part = |room: &Quantities| {
+        let each = used
+            .iter()
+            .map(|&&r| u128::from(room[r]) * parts / u128::from(reserve[r]));
+        each.min().unwrap()
+    };
+    used.is_empty() || room.iter().flatten().map(part).sum::<u128>() >= parts
 }

@@ -27,7 +27,7 @@ fn shortfall(lost: Option<&str>, resource: Resource, required: u64, available: u
 fn reasons(pools: Vec<Pool>, demand: Quantities) -> Vec<Reason> {
     Supply::new(pools)
         .unwrap()
-        .assess(&model(MODEL_A), &demand)
+        .assess(&[model(MODEL_A)], &[demand])
         .unwrap()
         .reasons
 }

@@ -21,7 +21,33 @@ Records about other route ids in pools the sale does not count or for models it 
 
 Every id parses only as lowercase ASCII words joined by single hyphens, with no placeholder word such as `tbd`. Case, spacing, punctuation and invisible variants of a name are rejected rather than counted as a second supplier, failure group, record or decision. A caller maps an upstream that does not parse to unknown, which holds its pool.
 
-`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection is the decision's approved plan, proven by its record like any other claim. It must cover every tier's seats in the book after the sale, and its stress margin speaks for the plan, not the book. Its seats are never booked, counted against supply or charged to cash. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. Each resource holds the smallest headroom of any service that uses it. A burst on any service spends the pot for all, so bursts never reach the base or the 20% reserve. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
+`SalesBook::commit` re-evaluates against the current book and records only `AUTHORIZED` sales. Later previews count the credit it committed, so one cash position never funds two sales. The projection is the decision's approved plan, proven by its record like any other claim. It must cover every tier's seats in the book after the sale, and its stress margin speaks for the plan, not the book. Its seats are never booked, counted against supply or charged to cash. `SalesBook::status` pauses new sales and zeroes burst headroom when the existing book no longer fits the supply. Burst headroom is one pot for every service, because services that share a pool share its capacity. After any one loss, one pool of each service has room for the whole pot, even as a single call, beside the base and the 20% reserve. A burst on any service spends the pot for all. Two models on the same two 100 rpm pools with a 50 rpm book share 37 rpm, not 37 each.
+
+## Capacity after a loss
+
+Every sale must survive the loss of any one upstream, with all the pools behind it. A sale needs all of these after each loss:
+
+- Each limit, added up over the pools left, covers the demand plus the 20% reserve. Otherwise the reason is `CAPACITY_SHORTFALL`.
+- Each customer still has a pool. Every contract gets a home pool and a backup pool behind another upstream. Both have room for everything the contract allows, beside the other customers there.
+- The pools left hold the whole reserve in the room beside the customers. They may share it, each with the same part of every limit. The parts are added up exactly at any size, so a reserve one unit short is held.
+
+If the last two fail, the reason is `CAPACITY_STRANDED`. It says how many customers, largest first, found both pools beside the reserve.
+
+A customer is never split between pools, because no input limits a single call. A $20 plan allows 500,000 tokens a minute, and all of them may be one call. The crate does not invent a smaller limit. It holds the sale when no pool can take the whole plan.
+
+Totals and shares do not show this. Say three pools of 215,000 tokens are left for one $20 customer, who needs 625,000 with the reserve. The plan allows four calls of 120,000 tokens and one of 20,000. No pool takes two of the large calls, so one of them has no pool. The crate reports `CAPACITY_STRANDED` with `customers=1 placed=0`.
+
+The same holds for computers. A customer may keep every machine in one pool running and restart the machines of another all day, so starts in a full pool are worth nothing.
+
+The rule rests on these assumptions and has these limits:
+
+- The router must follow the plan. It keeps each customer in one pool and moves it to its backup only when its upstream is lost. It gives a burst one pool. The crate proves that these places exist but does not return them, and each decision finds them afresh.
+- A new sale may need a customer to move. Calls can move at the next minute. Saved and running computers must be moved before the router relies on the new places.
+- It refuses some worlds that a router could serve if it knew the size of every call in advance.
+- A contract with many $2,000 seats is one customer and needs one pool for all of them.
+- The reserve is an amount of capacity. The rule does not promise that one call as large as the whole reserve fits.
+- A pool must have every limit free at once. Minute, hour and day limits on starts are assumed to peak together.
+- The search for places stops after 1,000 extra steps. A book it cannot prove by then is held.
 
 The crate has no dependencies, no I/O, no clocks and no randomness. The same inputs always give the same output.
 
@@ -54,7 +80,8 @@ cargo test --offline --locked
 | `ROUTE_COST_ABOVE_SCREEN` | A route costs more than 60% of retail, so the route is excluded. |
 | `POOL_UPSTREAM_UNKNOWN` | A pool has no failure group, or one that a route's `upstream` check refutes, so the pool is excluded for every service. |
 | `POOL_CAPACITY_UNKNOWN` | A pool has zero capacity on a resource the service needs, so the pool is excluded. |
-| `CAPACITY_SHORTFALL` | After the named upstream is lost, a service cannot carry its demand plus the 20% reserve. |
+| `CAPACITY_SHORTFALL` | After the named upstream is lost, a limit adds up to less than the demand plus the 20% reserve. |
+| `CAPACITY_STRANDED` | After any loss every limit is large enough in total, but only `placed` of `customers` customers have a home and a backup pool beside the reserve. |
 | `CATALOG_EMPTY` | No model is offered. |
 | `CASH_SHORTFALL` | Cash cannot cover bills, refunds and the cost of honoring open credit, credit this book already committed and the new credit. Supplier balances offset only that honor cost. |
 | `STRESS_MARGIN_INSUFFICIENT` | The projection's net after a 10% supply price shock is not strictly positive. |
@@ -72,7 +99,7 @@ cargo test --offline --locked
 | `RECORD_WRONG_DECISION` | Withheld. The matching record belongs to another decision. |
 | `RECORD_CONTRADICTED` | Held. A trusted, current record supports other values for the claim's subject, such as another upstream or route list, or places one of the claim's routes in another pool or service under either verdict. |
 
-Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL`.
+Route and pool exclusion reasons appear only when the service also has a `CAPACITY_SHORTFALL` or a `CAPACITY_STRANDED`.
 
 ## Left to integration
 

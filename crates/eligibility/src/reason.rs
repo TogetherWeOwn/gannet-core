@@ -54,6 +54,14 @@ pub enum Reason {
         required: u64,
         available: u64,
     },
+    /// Any loss leaves enough of every resource in total. But only `placed` of `customers`
+    /// customers, largest first, found a home pool and a backup pool behind another upstream
+    /// beside the reserve.
+    CapacityStranded {
+        service: Service,
+        customers: u64,
+        placed: u64,
+    },
     CatalogEmpty,
     CashShortfall {
         shortfall: Usd,
@@ -83,7 +91,7 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const CODES: [&'static str; 27] = [
+    pub const CODES: [&'static str; 28] = [
         "LAUNCH_CHECK_MISSING",
         "LAUNCH_CHECK_REFUTED",
         "FEATURE_EVIDENCE_MISSING",
@@ -95,6 +103,7 @@ impl Reason {
         "POOL_UPSTREAM_UNKNOWN",
         "POOL_CAPACITY_UNKNOWN",
         "CAPACITY_SHORTFALL",
+        "CAPACITY_STRANDED",
         "CATALOG_EMPTY",
         "CASH_SHORTFALL",
         "STRESS_MARGIN_INSUFFICIENT",
@@ -148,15 +157,16 @@ impl Reason {
             Reason::PoolUpstreamUnknown { .. } => 8,
             Reason::PoolCapacityUnknown { .. } => 9,
             Reason::CapacityShortfall { .. } => 10,
-            Reason::CatalogEmpty => 11,
-            Reason::CashShortfall { .. } => 12,
-            Reason::StressMarginInsufficient { .. } => 13,
-            Reason::ProjectionShortOfBook { .. } => 14,
-            Reason::NotAnIncrease { .. } => 15,
-            Reason::ArithmeticOverflow => 16,
-            Reason::EvidenceNotLiveGrade { .. } => 17,
-            Reason::LiveAuthorityAbsent => 18,
-            Reason::Record { problem, .. } => 19 + *problem as usize,
+            Reason::CapacityStranded { .. } => 11,
+            Reason::CatalogEmpty => 12,
+            Reason::CashShortfall { .. } => 13,
+            Reason::StressMarginInsufficient { .. } => 14,
+            Reason::ProjectionShortOfBook { .. } => 15,
+            Reason::NotAnIncrease { .. } => 16,
+            Reason::ArithmeticOverflow => 17,
+            Reason::EvidenceNotLiveGrade { .. } => 18,
+            Reason::LiveAuthorityAbsent => 19,
+            Reason::Record { problem, .. } => 20 + *problem as usize,
         }]
     }
 }
@@ -204,6 +214,14 @@ impl fmt::Display for Reason {
                     resource.name()
                 )
             }
+            Reason::CapacityStranded {
+                service,
+                customers,
+                placed,
+            } => write!(
+                f,
+                " service={service} customers={customers} placed={placed}"
+            ),
             Reason::CashShortfall { shortfall } => write!(f, " shortfall={shortfall}"),
             Reason::StressMarginInsufficient { deficit } => write!(f, " deficit={deficit}"),
             Reason::ProjectionShortOfBook {

@@ -2,6 +2,7 @@
 mod common;
 
 mod authorized;
+mod failover;
 mod plan;
 mod regressions;
 mod topology;
