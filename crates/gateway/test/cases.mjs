@@ -647,27 +647,57 @@ export async function lease_slow_first_byte(t) {
   const { vars } = t.rt;
   t.rt.vars = { ...vars, FIRST_BYTE_TIMEOUT_MS: '10000' };
   await t.rt.restart();
-  const run = async (name, scenario, fault) => {
+  const from = t.provider.log.length;
+  const run = async (name, scenario, { fault, after = 0, meanwhile } = {}) => {
     const acct = t.acct(name);
+    const request = `${name}-1`;
     await fund(t, acct, 'monthly', X);
-    const r = await chat(t.base(), acct, body(`${name}-1`), { scenario, fault });
+    const running = chat(t.base(), acct, body(request), { scenario, fault });
+    const during = meanwhile && await sleep(after).then(() => meanwhile(acct, request));
+    const r = await running;
     const { entries } = await state(t, acct);
-    return { r, s: await status(t, acct, `${name}-1`), kinds: entries.map((e) => e.kind).join() };
+    return { acct, r, during, s: await status(t, acct, request), kinds: entries.map((e) => e.kind).join() };
   };
+  const cancel = { after: 1000, meanwhile: (acct, request) => call(t.base(), '/v1/cancel', acct, { request }) };
+  const repeat = { after: 4000, meanwhile: (acct, request) => chat(t.base(), acct, body(request), { scenario: std() }) };
   const slow = { reject: true, hang_ms: 4500 };
+  const outcomes = (x) => x.s.attempts.map((a) => a.outcome).join();
   try {
-    const [answers, refuses, reroutes, dead] = await Promise.all([
-      run('slowok', std({ hang_ms: 4500 })),
+    const [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent] = await Promise.all([
+      run('slowok', std({ hang_ms: 4500 }), repeat),
       run('slowno', { 'syn-a': slow, 'syn-b': slow }),
       run('slowre', { ...std(), 'syn-a': slow }),
-      run('slowdead', { 'syn-a': slow, 'syn-b': slow }, 'stall-renewal'),
+      run('slowdead', { 'syn-a': slow, 'syn-b': slow }, { fault: 'stall-renewal' }),
+      run('slowmute', { 'syn-a': { hang_ms: 11000, on_close: 'finish', chunks: 2, usage: USAGE } }),
+      run('slowbody', { ...std(), 'syn-a': { reject: true, body_ms: 4500 } }),
+      run('slowbody12', { ...std(), 'syn-a': { reject: true, body_ms: 12000 } }),
+      run('slowstop', std({ hang_ms: 4500, chunks: 20, pause_ms: 300 }), cancel),
+      run('slowunsent', { ...std(), 'syn-a': slow }, cancel),
     ]);
     t.check('a first byte after 4.5 s settles once', answers.kinds === 'credit,hold,settle' && last(answers.r, 'receipt')?.receipt.charged.total === CHARGE, [answers.kinds, answers.r.lines.at(-1)]);
+    t.check('a repeat after 4 s finds the request active and starts no work', answers.during.status === 409 && answers.during.body?.state === 'active'
+      && starts(t, from, 'slowok-1').length === 1, [answers.during.status, answers.during.body]);
     t.check('two refusals after 4.5 s each return no_supply and the whole hold', refuses.r.status === 503 && refuses.r.body?.type === 'no_supply'
       && refuses.kinds === 'credit,hold,release' && refuses.s.balance.spendable === X, [refuses.r.status, refuses.r.body, refuses.kinds]);
-    t.check('a refusal after 4.5 s is replaced once', reroutes.kinds === 'credit,hold,settle' && reroutes.s.attempts.map((a) => a.outcome).join() === 'refused,completed', [reroutes.kinds, reroutes.s.attempts]);
+    t.check('a refusal after 4.5 s is replaced once', reroutes.kinds === 'credit,hold,settle' && outcomes(reroutes) === 'refused,completed', [reroutes.kinds, reroutes.s.attempts]);
     t.check('without renewal the late refusal is a stale writer', dead.r.status === 409 && dead.r.body?.error === 'stale_lease', [dead.r.status, dead.r.body]);
     pendingChecks(t, dead.s, 'lease_expired', X);
+
+    t.check('a supplier that is silent for 10 s is never replaced', silent.r.status === 502 && silent.kinds === 'credit,hold,pending' && outcomes(silent) === 'uncertain', [silent.r.status, silent.kinds, silent.s.attempts]);
+    pendingChecks(t, silent.s, 'upstream_uncertain', X);
+    await until(() => t.provider.attempts.get(`${silent.acct}/slowmute-1#1`)?.evidence().state === 'completed');
+    for (let i = 0; i < 2; i++) await call(t.base(), '/system/reconcile', silent.acct, {});
+    const settled = await status(t, silent.acct, 'slowmute-1');
+    t.check('its record then settles the hold once', settled.debited === CHARGE && settled.balance.held === ZERO && settleRows(await state(t, silent.acct)) === 1, settled.balance);
+
+    t.check('a refusal whose body comes 4.5 s after its head is replaced once', body4.kinds === 'credit,hold,settle' && outcomes(body4) === 'refused,completed', [body4.r.status, body4.kinds, body4.s.attempts]);
+    t.check('a refusal without its body after 10 s proves nothing', body12.r.status === 502 && outcomes(body12) === 'uncertain' && body12.r.end_ts - body12.r.sent_ts < 11900, [body12.r.status, body12.s.attempts, body12.r.end_ts - body12.r.sent_ts]);
+    pendingChecks(t, body12.s, 'upstream_uncertain', X);
+
+    t.check('a cancel during the wait stops the stream that follows', stopped.during.json?.state === 'active' && last(stopped.r, 'pending')?.cause === 'cancelled' && stopped.r.chunks < 20, [stopped.during.status, stopped.r.lines.at(-1)]);
+    pendingChecks(t, stopped.s, 'cancelled', X);
+    t.check('a cancel before a late refusal returns the whole hold and asks nobody else', unsent.r.status === 409 && unsent.r.body?.type === 'cancelled'
+      && unsent.kinds === 'credit,hold,release' && outcomes(unsent) === 'refused' && unsent.s.balance.spendable === X, [unsent.r.status, unsent.kinds, unsent.s.attempts]);
   } finally {
     t.rt.vars = vars;
     await t.rt.restart();
