@@ -11,8 +11,8 @@ const CAUSES = { silent: 'missing_usage', died: 'stream_broken', over: 'stream_b
 const HANG = 3_600_000;
 const FIRST_BYTE_MS = 10_000; // How long Core waits for a supplier's first byte.
 const RENEW_MS = 1_000; // How long the writer of a stream waits before it renews its lease.
-/// For so long in one lease the machine can work normally and a healthy writer can still come too late.
-const IDLE_MS = 500;
+/// For this part of a lease the machine can work normally and a healthy writer can still come too late.
+const IDLE = 1 / 3;
 /// What a difference says when the driver itself gave up on an account.
 export const STOPPED = 'the driver stopped';
 
@@ -394,7 +394,7 @@ export class Life {
     if (!late) return false;
     const from = late.ends - this.shard.lease;
     const idle = this.shard.idle(from, late.over, late.held);
-    const needs = IDLE_MS + (lines[0]?.type === 'accepted' ? RENEW_MS : 0) + (this.scenario(step)['*'].hang_ms ?? 0);
+    const needs = this.shard.lease * IDLE + (lines[0]?.type === 'accepted' ? RENEW_MS : 0) + (this.scenario(step)['*'].hang_ms ?? 0);
     if (idle > needs) this.differ('lost lease', `at most ${needs} ms without a standstill`, `${late.op} after ${late.over - from} ms, ${idle} ms without a standstill`);
     return idle <= needs;
   }

@@ -26,8 +26,9 @@ import { account, digest, late, slow } from './trace.mjs';
 /// compared and deleted, and the next group starts, so a longer replay needs no more memory.
 const GROUP = 64;
 /// A request that does nothing goes to the runtime this often. If its answer takes longer than STILL_MS, the machine stood still.
+/// A machine that is only busy takes up to about 250 ms, and that must not excuse a slow Worker.
 const BEAT_MS = 25;
-const STILL_MS = 100;
+const STILL_MS = 400;
 /// When the first stop of `--stop` comes, and how long the runtime then works between two stops. With `--slow`, the first is in
 /// the middle of each delay. The second comes after all of them, as it could hold back an alarm until Core has taken the operation.
 const FIRST_STOP_MS = 1_500;

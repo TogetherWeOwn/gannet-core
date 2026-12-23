@@ -27,8 +27,8 @@ Set `--state` to a folder in memory, such as `/dev/shm/replay`, for a large run.
 A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. An alarm may already have given the hold back or marked it pending. A slow Worker loses its lease as well, and that is an error. So the time that a request took proves nothing, and neither does an operation that came late. The replay needs proof for each request:
 
 - The account object names the first operation that came after this lease had ended, and when it was over.
-- Every 25 ms the replay sends a request that does nothing, `/beat`. While the answer takes more than 100 ms, the machine stands still.
-- From the start of the lease until that operation was over, the machine must have stood still for all but 500 ms. A stream gets 1 second more, because its writer waits that long before it renews. For a supplier that stalls on purpose, and for a hold of `--late`, their own time counts too.
+- Every 25 ms the replay sends a request that does nothing, `/beat`. If the answer takes more than 400 ms, the machine stood still for that time. A machine that is only busy answers sooner.
+- From the start of the lease until that operation was over, the machine must have stood still for all but a third of a lease, which is 1 second. A stream gets 1 second more, because its writer waits that long before it renews. For a supplier that stalls on purpose, and for a hold of `--late`, their own time counts too.
 
 So a stop at another time excuses nothing, and neither does one that is shorter than the Worker's own delay. Without this proof the replay reports `lost lease`, and then compares the request as on any other machine.
 
@@ -79,7 +79,7 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 - Snapshots, forks, kept machines and lost stops of computers. `test/computers.mjs` has those.
 - Teams with several members and their own caps. `test/members.mjs` has those.
 - Corrections, which only the native ledger in `src/ledger.rs` has.
-- A slow Worker on a machine that stands still at the same time. If the stops cover all but 500 ms of its delay, or all but 1.5 seconds in a stream, the delay hides. A correct Worker would mostly have lost that lease too. Other requests in the run can still show it, and a run without a lost lease has nothing to hide.
+- A slow Worker on a machine that stands still at the same time. If the stops cover all but 1 second of its delay, or all but 2 seconds from the last renewal in a stream, the delay hides. A correct Worker can lose its lease in such stops too, so the two look the same. Other requests in the run can still show it, and a run without a lost lease has nothing to hide.
 - A Worker that blocks the whole runtime, as in an endless loop. `/beat` then gets no answer either, so this looks like a machine that stands still.
 - A delay that costs no lease. A `settle` that is 4 seconds late still settles, because the stream keeps its lease. So does an `abandon` that comes before the alarm.
 - A crash inside the pot that lends burst capacity.
