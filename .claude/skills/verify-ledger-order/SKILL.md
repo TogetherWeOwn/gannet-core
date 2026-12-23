@@ -44,12 +44,12 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 
 | Action in `Ledger.tla` | Code |
 | --- | --- |
-| `Reserve` | `account.rs`: `reserve`, `denied_fingerprint`. `ledger.rs`: `hold`, `insert` |
+| `Reserve` | `account.rs`: `reserve`, `denied_fingerprint`. `ledger.rs`: `hold`, `insert`, `prior` |
 | `Attempt`, `Refused` | `account.rs`: `"attempt"`, `"attempt/refused"`, `live` |
 | `Call`, `Hear` | `lib.rs`: `chat`. `relay.rs`: `run`, `pump` |
-| `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused` |
-| `Settle` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `resolution` |
-| `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending` |
+| `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused`. `ledger.rs`: `release`, `find_hold` |
+| `Settle` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
+| `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
 | `Expire`, `Recover` | `relay.rs`: `renew`. `account.rs`: `"renew"`, `recover_expired` |
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `reconcile` |
 | One action is one step | `account.rs`: `transaction` |

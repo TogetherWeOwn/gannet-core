@@ -23,7 +23,9 @@
       "    pub fn release(": "60638e2699996b5adec231d89c3b93168a0e24362785703e7bd0e8cb794cae26",
       "    pub fn mark_pending(": "29e8db4bbabf253d06374440cb1c3a88f684dbe6e60a6fefaa7222b91b9d6bd2",
       "    fn insert(": "14d9b52783b23a9c0ad4a5e1a472a9ac8b094a6780d598c8d4ff4d812c5c3c27",
-      "    fn resolution(": "290a0404b2ca12a8f6cb533357c60cdcc2df514be824fe7d99aae055da73c380"
+      "    fn resolution(": "290a0404b2ca12a8f6cb533357c60cdcc2df514be824fe7d99aae055da73c380",
+      "    fn prior(": "a0c526b33631bd1223d8384a1909ee20cb27d165e74ef89393e0c612d1598585",
+      "    fn find_hold(": "2cd7f3253c70cdabb73debb490697c7807b4efa968ce173c3c0d483c680087be"
     },
     "crates/gateway/src/lib.rs": {
       "async fn chat(": "4b74aa6bb4cf701e9467554e53ea7e0325565b3cbd78957da2725cb774acd443",

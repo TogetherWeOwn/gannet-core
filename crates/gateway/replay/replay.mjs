@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { startProvider } from '../test/provider.mjs';
-import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, openStore, sleep } from '../test/runtime.mjs';
+import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, openStore, sleep, takeUnread } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
 import { account, digest, late, slow } from './trace.mjs';
@@ -204,7 +204,11 @@ class Shard {
     this.sent ??= new Promise(() => {
       this.count['accounts with a difference'] = this.wrong.size;
       this.rt.kill();
-      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => process.exit(0));
+      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => {
+        // `--first` stops while other accounts still wait for replies. Nobody can read those.
+        if (opt.first && this.wrong.size) takeUnread();
+        process.exit(0);
+      });
     });
     return this.sent;
   }
@@ -286,7 +290,7 @@ async function main() {
   const args = process.argv.slice(2).concat('--shards', String(shards), '--state', state);
   const reports = await Promise.all(Array.from({ length: shards }, (_, i) => new Promise((resolve) => {
     let report = null;
-    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve(report ?? { failed: code }));
+    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve({ ...report, failed: code }));
   })));
   const done = reports.filter((r) => r.count);
   const count = done.reduce((all, r) => merge(all, r.count), {});
@@ -294,8 +298,10 @@ async function main() {
   const usd = Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, text(v)]));
   const books = totals.credited === totals.spendable + totals.held + totals.charged;
   const uncovered = Object.entries(WANTED).flatMap(([kind, names]) => names.filter((name) => !count[kind]?.[name]).map((name) => `${kind}: ${name}`));
-  const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
-  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
+  // A shard that reports and then fails dropped a failed reply. Its run lacks a step that it asked for.
+  const failed = reports.filter((r) => !r.count || r.failed !== 0).length;
+  const ok = !failed && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
+  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed };
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);
   if (!opt.state) fs.rmSync(state, { recursive: true, force: true });

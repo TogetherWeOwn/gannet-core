@@ -52,7 +52,11 @@ test('a read waits for a locked file', async (t) => {
     const db = new (require('node:sqlite').DatabaseSync)(${JSON.stringify(file)});
     db.exec('BEGIN EXCLUSIVE; INSERT INTO entry VALUES (2)');
     console.log('locked');
-    setTimeout(() => db.exec('COMMIT'), 500);`]);
+    process.stdin.once('data', () => setTimeout(() => db.exec('COMMIT'), 500));`]);
   await once(writer.stdout, 'data');
+  // The writer holds the lock until half a second after this, however late this process is.
+  writer.stdin.end('commit');
+  const began = performance.now();
   assert.deepEqual(new Runtime({ persist }).persisted('SELECT seq FROM entry').map((r) => r.seq), [1n, 2n]);
+  assert.ok(performance.now() - began > 250, 'the read did not have to wait');
 });
