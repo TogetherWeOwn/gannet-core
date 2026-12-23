@@ -14,6 +14,7 @@ Build the Worker first, as `scripts/check.sh` does.
 node replay/replay.mjs                                  # 4,000 requests, about a minute
 node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
 node replay/planted.mjs                                 # builds the copy, then tries 23 errors
+node replay/replay.mjs --late --shards 1                # only requests that lose their lease, in each operation
 ```
 
 The last line says `PASS` or `FAIL`. `target/replay/report.json` has the counts, the first differences, the cases that this run did not reach, and `trace`, a hash of the input. Two builds that print the same `trace` got the same customers. `--build DIR` chooses the build to test, so one checkout can replay an earlier Worker. `--seed` makes other customers.
@@ -22,7 +23,7 @@ A run of 100,000 requests or more also fails if it did not reach every case in `
 
 Set `--state` to a folder in memory, such as `/dev/shm/replay`, for a large run. Each request opens several local connections. If the report has `standstills in ms`, the machine stopped answering, and the differences after that moment prove nothing. The usual cause is a full connection table: look for `nf_conntrack: table full` in `dmesg` and raise `net.netfilter.nf_conntrack_max`.
 
-A machine that shares its cores can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. For a large run, use one shard for every two cores and `--lease-ms 8000`. This changes how long Core waits for a dead request. It changes no check. Keep it below 9,000, because Core gives up on a silent supplier after 10 seconds.
+A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. It answers the late operation with `409 stale_lease` or ends the stream with `lease_lost`, because an alarm may already have given the hold back or marked it pending. The replay accepts this only from a request that took at least as long as a lease. It then works out the hold, balance and rows that must follow, and counts the request as `lease lost on a slow machine`. For a large run, use one shard for every two cores and `--lease-ms 8000`. This changes how long Core waits for a dead request. It changes no check. Keep it below 9,000, because Core gives up on a silent supplier after 10 seconds.
 
 ## Who owns what
 
@@ -32,6 +33,7 @@ A machine that shares its cores can also stop for a few seconds. A healthy reque
 | What each supplier did and reports later | the simulated supplier, told by the trace | knows a price |
 | Balances, holds, charges, prices, bands, refusals | `oracle.mjs`, in whole picodollars | imports code or a constant from Core |
 | The order of requests that race | Core, by the sequence on its receipts | decides an amount |
+| Which operation came after its lease ended | Core, by the attempts it stored, which the supplier's log must confirm | decides an amount |
 | Comparing the two | `life.mjs` for answers, `replay.mjs` for stored rows | corrects either side |
 
 The oracle's prices come from the approved price list `2026-12-18`, typed in again by hand. It uses `BigInt` only. A race has no order until Core answers, so the replay takes the order from the receipts and then checks that each amount fits it. A refusal in a race must have been right at some moment of that race.
