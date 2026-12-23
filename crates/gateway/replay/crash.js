@@ -1,7 +1,8 @@
 // Test only. The built Worker, with crashes at exact points. A request key or a credit event that ends in `!op.point`
 // resets the account object once in that operation: `pre` before it starts, `mid` after its first transaction made every
 // write and before the commit, and `post` right after that commit, before any code that follows. `hangN` stops the whole
-// runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there.
+// runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there. `lateN` holds the
+// operation on attempt N until its lease has ended, and `laterN` until the alarm has also recovered the request.
 import Gateway, { Account as Built } from '../build/index.js';
 
 export * from '../build/index.js';
@@ -43,10 +44,10 @@ export const Account = new Proxy(Built, {
     const object = Reflect.construct(target, args, newTarget);
     const { fetch, alarm } = object;
 
-    const find = (key, op) => {
-      for (const [name, at, point, start] of (key ?? '').matchAll(/!([a-z/]+)\.(pre|mid|post|hang)(\d*)/g)) {
+    const find = (key, op, attempt) => {
+      for (const [name, at, point, n] of (key ?? '').matchAll(/!([a-z/]+)\.(pre|mid|post|hang|later|late)(\d*)/g)) {
         const id = `${state.id}/${key}${name}`;
-        if (at === op && !done.has(id) && (!start || start === env.STARTS)) return { id, point };
+        if (at === op && !done.has(id) && (!n || n === (point.startsWith('late') ? attempt : env.STARTS))) return { id, point, key };
       }
       return null;
     };
@@ -61,6 +62,11 @@ export const Account = new Proxy(Built, {
     const run = async (crash, work) => {
       if (!crash) return work();
       done.add(crash.id);
+      if (crash.point.startsWith('late')) {
+        const [{ ends }] = storage.sql.exec('SELECT lease_expires_ms AS ends FROM request WHERE request = ?', crash.key).toArray();
+        await new Promise((resolve) => setTimeout(resolve, ends - Date.now() + (crash.point === 'late' ? 5 : 500)));
+        return work();
+      }
       if (crash.point === 'pre') state.abort('crash before the operation');
       next.set(storage, crash.point);
       const answer = await work();
@@ -73,7 +79,7 @@ export const Account = new Proxy(Built, {
       if (op === 'leases/recover') return run(expired(), () => fetch.call(object, request));
       const body = await request.text();
       const input = body.includes('!') ? JSON.parse(body) : {};
-      return run(find(input.request ?? input.event, op), () => fetch.call(object, new Request(request, { body })));
+      return run(find(input.request ?? input.event, op, String(input.n ?? input.attempt?.split('#').at(-1))), () => fetch.call(object, new Request(request, { body })));
     };
     object.alarm = (...info) => run(expired(), () => alarm.apply(object, info));
     return object;

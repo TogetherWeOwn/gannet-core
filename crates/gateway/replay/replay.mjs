@@ -5,7 +5,8 @@
 //   node replay/replay.mjs [--requests 4000] [--seed gannet] [--shards N] [--lease-ms 3000] [--build DIR] [--out DIR]
 //
 // For the runner's own check, `--first` stops at the first difference, `--tamper` changes one stored picodollar
-// before the audit, and `--plant N` turns on one planted error in a build from planted.mjs.
+// before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays only requests that
+// lose their lease in each operation, as on a machine that stands still.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,7 +17,7 @@ import { startProvider } from '../test/provider.mjs';
 import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, sleep } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
-import { account, digest } from './trace.mjs';
+import { account, digest, late } from './trace.mjs';
 
 /// At most this many accounts use one runtime at the same time. Its power fails halfway and at the end. Then their files are
 /// compared and deleted, and the next group starts, so a longer replay needs no more memory.
@@ -43,16 +44,17 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false },
   },
 });
-const requests = Number(opt.requests);
+const requests = opt.late ? late().reduce((n, a) => n + a.requests, 0) : Number(opt.requests);
 const each = Number(opt.each ?? Math.min(400, Math.max(20, Math.ceil(requests / 100))));
 // Wrangler otherwise writes about 25 kB of its own trace for each request.
 process.env.X_LOCAL_OBSERVABILITY = 'false';
 
 /// The accounts of the whole replay. The last one stops at the exact number of requests.
 function* accounts() {
+  if (opt.late) return yield* late();
   for (let index = 0, left = requests; left > 0; index++) {
     const trace = account(opt.seed, index, Math.min(each, left));
     left -= trace.requests;
