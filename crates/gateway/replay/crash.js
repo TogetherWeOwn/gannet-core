@@ -3,15 +3,49 @@
 // write and before the commit, and `post` right after that commit, before any code that follows. `hangN` stops the whole
 // runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there. `lateN` holds the
 // operation on attempt N until its lease has ended, and holds the alarm until the operation is over. `laterN` holds it
-// until the alarm has ended the request. `/held` lists what was held, from the call and the stored row and not from the key.
+// until the alarm has ended the request, or for a minute. `/held` lists what was held, from the call and the stored row and not
+// from the key. With `WRONG_REPLIES`, the client gets a wrong reply to each lost lease. Core and its store do not change.
 import Gateway, { Account as Built } from '../build/index.js';
 
 export * from '../build/index.js';
 export default class extends Gateway {
   async fetch(request) {
-    return new URL(request.url).pathname === '/held' ? Response.json(held) : super.fetch(request);
+    const { pathname } = new URL(request.url);
+    if (pathname === '/held') return Response.json(held);
+    if (pathname !== '/v1/chat' || this.env.WRONG_REPLIES !== '1') return super.fetch(request);
+    const wrong = WRONG[(await request.clone().json()).request.split('!')[1]];
+    const right = await super.fetch(request);
+    if (!wrong) return right;
+    const text = await right.text();
+    const { status, headers } = right;
+    const lines = text.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const last = lines.at(-1);
+    const lost = last.error === 'stale_lease' || last.reason === 'lease_lost' || last.status?.cause === 'lease_expired';
+    return lost ? wrong({ status, headers, lines }) : new Response(text, { status, headers });
   }
 }
+
+const json = (status, body) => () => Response.json(body, { status });
+const again = ({ status, headers, lines }, change) => new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(''), { status, headers, ...change });
+const LOST = { type: 'stopped', reason: 'lease_lost' };
+/// A wrong reply for each operation that can come too late. Each one still says in some way that the lease is over.
+const WRONG = {
+  'attempt/refused.late1': json(503, { reason: 'lease_lost' }),
+  'attempt.late1': json(503, { reason: 'lease_lost' }),
+  'attempt.later1': json(200, LOST),
+  'attempt/refused.later1': (right) => again(right, { status: 503 }),
+  'attempt.late2': json(409, { reason: 'lease_lost' }),
+  'attempt.later2': json(409, { error: 'stale_lease', detail: 'another' }),
+  'attempt/refused.late2': json(502, { type: 'pending', status: { cause: 'lease_expired' } }),
+  'attempt/refused.later2': () => again({ status: 200, headers: { 'content-type': 'application/x-ndjson' }, lines: [{ type: 'accepted' }, LOST] }),
+  'release.late': json(429, { reason: 'lease_lost' }),
+  'release.later': json(409, { error: 'stale_lease' }),
+  'abandon.later': (right) => again(right, { status: 503 }),
+  'settle.late': ({ lines, ...right }) => again({ ...right, lines: lines.with(-1, { ...lines.at(-1), type: 'pending' }) }),
+  'settle.later': (right) => again(right, { status: 503 }),
+  'renew.late': ({ lines, ...right }) => again({ ...right, lines: lines.toSpliced(-1, 0, { type: 'receipt', receipt: {} }) }),
+  'renew.later': ({ lines, ...right }) => again({ ...right, lines: lines.with(-1, { error: 'stale_lease', detail: '' }) }),
+};
 
 const held = [];
 const done = new Set();
@@ -71,7 +105,7 @@ export const Account = new Proxy(Built, {
       let over;
       holding = { key, late: point === 'late', over: new Promise((resolve) => (over = resolve)), alarm: false };
       if (holding.late) for (let left; (left = row(key).ends - Date.now()) >= 0;) await new Promise((resolve) => setTimeout(resolve, left + 1));
-      // Without an alarm it goes on after a minute, and what it reports is then wrong.
+      // Without an alarm it goes on after a minute and reports that no alarm came, which the replay does not accept.
       else await new Promise((resolve) => { holding.ended = resolve; setTimeout(resolve, 60_000); });
       const { state, ends } = row(key);
       held.push({ ...call, state, expired: ends < Date.now(), alarm: holding.alarm });

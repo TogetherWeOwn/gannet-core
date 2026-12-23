@@ -9,11 +9,20 @@ const START_LIMITS = [[60, 2, 3], [3_600, 8, 6], [86_400, 24, 6]]; // The $100 p
 const CAUSES = { silent: 'missing_usage', died: 'stream_broken', over: 'stream_broken', error: 'upstream_uncertain', dropped: 'upstream_uncertain',
   wrong_model: 'substitution', gone: 'client_gone', cancel: 'cancelled' };
 const HANG = 3_600_000;
+const FIRST_BYTE_MS = 10_000; // How long Core waits for a supplier's first byte.
 /// What a difference says when the driver itself gave up on an account.
 export const STOPPED = 'the driver stopped';
 
+const JSON_TYPE = 'application/json';
+const STREAM_TYPE = 'application/x-ndjson';
+/// Endings where the supplier's answer never became a stream, and the reason that Core gives in synthetic mode.
+const UNCLEAR = { error: 'upstream_status', dropped: 'fetch_error' };
+const otherModel = (model) => Object.keys(MODELS).find((m) => m !== model);
+
 /// The stream ended, but the account object was gone when Core wanted to store that.
 const lostStatus = (answer) => answer.lines?.at(-1)?.type === 'pending' && answer.lines.at(-1).status === null;
+/// A reply that says the lease is over, in any form and with any status. `lateReply` then checks all of it.
+const saysLost = ({ lines }) => lines.at(-1)?.error === 'stale_lease' || lines.at(-1)?.reason === 'lease_lost' || lines.at(-1)?.status?.cause === 'lease_expired';
 const crashed = (answer) => answer.status === 500 && JSON.stringify(answer.json ?? answer.lines ?? answer.text).includes('crash ');
 const ended = (answer) => answer.lines?.find((l) => l.type === 'receipt')?.receipt;
 const machine = (item) => item.kind === 'machine';
@@ -153,7 +162,7 @@ export class Life {
     const extra = {
       reroute: {}, refuse: { reject: true }, silent: { no_usage: true }, died: { chunks: 2, gaps: { 2: 30 }, die_after: 2 }, error: { status: 500 }, dropped: { drop_before_start: true },
       twice_same: { usage_twice: 'same' }, twice_different: { usage_twice: 'different', usage: { input: i, output: o + 1, cached: c } },
-      wrong_model: { model: Object.keys(MODELS).find((m) => m !== model) }, gone: { chunks: 2, gaps: { 2: 6_000 } }, cancel: { chunks: 2, gaps: { 2: 9_000 } },
+      wrong_model: { model: otherModel(model) }, gone: { chunks: 2, gaps: { 2: 6_000 } }, cancel: { chunks: 2, gaps: { 2: 9_000 } },
       stall: { hang_ms: this.shard.lease + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
     }[ending];
     if (step.crash?.startsWith('renew.')) Object.assign(record, { chunks: 2, gaps: { 2: this.shard.lease + 2_000 } });
@@ -226,7 +235,6 @@ export class Life {
         this.expectCrash(at, true);
       }
       if (!lent) this.same('attempts without capacity', [], this.book.requests.get(ask.key).attempts);
-      this.accepted(ask, answer);
       return this.orphan(ask, { ...step, record }, second, answer);
     }
     if (point?.startsWith('late')) this.differ('late operation', 'a lost lease', answer.lines.at(-1));
@@ -261,7 +269,7 @@ export class Life {
     }
     if (step.ending === 'reroute') attempt(2, 'dispatched');
     const last = request.attempts.at(-1);
-    this.accepted(ask, answer);
+    if (!UNCLEAR[step.ending]) this.same('accepted', [200, this.accepted(ask)], [answer.status, reply(answer).lines[0]]);
     if (['ok', 'reroute', 'twice_same', 'twice_different'].includes(step.ending)) {
       const usage = step.ending === 'twice_different' ? [step.usage[0], step.usage[1] + 1, step.usage[2]] : step.usage;
       const event = eventOf('settle', ask.key);
@@ -281,7 +289,7 @@ export class Life {
       }
       return this.tally('answers', 'settled');
     }
-    if (step.ending === 'stall') return this.orphan(ask, step);
+    if (step.ending === 'stall') return this.orphan(ask, step, null, answer);
     if (op === 'abandon') {
       this.fired.add(ask.key);
       const { status } = answer.lines.at(-1) ?? {};
@@ -292,11 +300,17 @@ export class Life {
     return this.unresolved(ask, step, answer, op === 'abandon');
   }
 
-  accepted({ key }, answer) {
-    if (answer.status !== 200) return;
+  /// The first line of a stream.
+  accepted({ key }) {
     const { attempts, band, receipts } = this.book.requests.get(key);
-    const { recv_ts: _, g_ts: __, ...accepted } = answer.lines[0] ?? {};
-    this.same('accepted', { type: 'accepted', request: key, attempt: attempts.at(-1)?.attempt, route: attempts.at(-1)?.route, band, hold: receipts[0] }, accepted);
+    return { type: 'accepted', request: key, attempt: attempts.at(-1)?.attempt, route: attempts.at(-1)?.route, band, hold: receipts[0] };
+  }
+
+  /// The whole reply to a request that Core could not settle: a `502` if the supplier's answer was unclear, else the end of its stream.
+  pendingReply(ask, step, { failure = UNCLEAR[step.ending], cause = CAUSES[step.ending], status = this.statusOf(this.book.requests.get(ask.key)) } = {}) {
+    if (failure) return { status: 502, content: JSON_TYPE, failure, lines: [{ type: 'pending', status }] };
+    const wrong = step.ending === 'wrong_model' ? [{ type: 'stopped', reason: 'substitution', expected: step.model, got: otherModel(step.model) }] : [];
+    return { status: 200, content: STREAM_TYPE, failure: null, lines: [this.accepted(ask), ...wrong, { type: 'pending', cause, status }] };
   }
 
   refused({ reason, band }, answer) {
@@ -326,10 +340,7 @@ export class Life {
     this.book.pending(ask.key, eventOf('pending', ask.key), CAUSES[step.ending]);
     this.tally('answers', 'pending');
     this.record(request, step);
-    if (step.ending !== 'gone' && !lost) {
-      const line = answer.status === 502 ? bodyOf(answer) : answer.lines.at(-1);
-      this.same('pending', this.statusOf(request), view(line?.status));
-    }
+    if (step.ending !== 'gone' && !lost) this.same('pending', this.pendingReply(ask, step), reply(answer));
     return this.check(ask);
   }
 
@@ -340,13 +351,12 @@ export class Life {
   async lapsed(ask, step, answer) {
     if (step.ending === 'gone') for (let i = 0; i < 30 && (await this.status(ask.key)).json?.state === 'active'; i++) await sleep(200);
     const ms = step.ending === 'gone' ? performance.now() - answer.began : answer.ms;
-    const last = answer.lines.at(-1);
-    const told = last?.error === 'stale_lease' || last?.reason === 'lease_lost' || last?.status?.cause === 'lease_expired';
+    const told = saysLost(answer);
     if (!(ms >= this.shard.lease) || !(told || crashed(answer) || lostStatus(answer) || step.ending === 'gone')) return null;
     const { state, cause, attempts } = (await this.status(ask.key)).json;
     if (!told && state !== 'active' && state !== 'released' && cause !== 'lease_expired') return null;
     const request = this.book.requests.get(ask.key);
-    const seen = [1, 2].map((n) => this.provider.log.filter((e) => e.attempt === `${this.name}/${ask.key}#${n}`).map((e) => e.ev));
+    const seen = [1, 2].map((n) => this.seen(`${ask.key}#${n}`));
     const asked = seen.filter((events) => events.length).length;
     // A crash right after an attempt was stored leaves one that no supplier saw.
     const fits = (attempts.length === asked || (crashed(answer) && attempts.length === asked + 1))
@@ -359,15 +369,20 @@ export class Life {
     return end.includes('start') && !end.includes('reject') ? step.record : 'not_started';
   }
 
+  /// What the supplier logged about one attempt.
+  seen(attempt) {
+    return this.provider.log.filter((e) => e.attempt === `${this.name}/${attempt}`).map((e) => e.ev);
+  }
+
   /// What `--late` asked for must be what the account object held: this operation on this attempt, with the lease over and the
-  /// alarm not yet or already done. All that comes before it must be stored, and nothing of it.
+  /// alarm not yet or already done. The attempts and refusals before it must be stored, and nothing of it.
   async held({ key }, step, attempts) {
     const [, op, order, n] = /!(attempt\/refused|\w+)\.(late|later)(\d?)$/.exec(key) ?? [];
     if (!op) return;
     const holds = JSON.parse((await get(`${this.base}/held`, 60_000)).text).filter((h) => h.account === this.name && h.request === key);
     // The machine stood still before the request came that far.
     if (!holds.length) return this.tally('lost before its hold', this.name);
-    // Each attempt is stored twice: when it starts and when it is refused.
+    // An attempt is one write when it starts, and a refusal that Core still accepted is one more.
     const writes = { attempt: 2 * n - 2, 'attempt/refused': 2 * n - 1, release: step.ending === 'refuse' ? 4 : 0 }[op] ?? 1;
     const attempt = op === 'settle' ? 1 : n ? Number(n) : null;
     const state = order === 'late' ? 'active' : writes % 2 ? 'pending' : 'released';
@@ -380,12 +395,13 @@ export class Life {
   async orphan(ask, step, crash, answer) {
     if (crash) this.tally('crashes', crash);
     this.expire(ask, step);
-    if (answer) this.stale(ask, answer);
+    if (answer) this.lateReply(ask, step, answer);
     await this.recover(ask);
     return this.check(ask);
   }
 
-  /// What Core must store when the lease ends: the hold goes back if every supplier that was asked refused.
+  /// What Core must store when the lease ends: the hold goes back if every stored attempt is also stored as refused. A supplier's
+  /// refusal that came too late to be stored does not count, so that request stays pending.
   expire({ key }, step) {
     const request = this.book.requests.get(key);
     this.tally('answers', 'recovered');
@@ -395,11 +411,26 @@ export class Life {
     return this.book.pending(key, eventOf('pending', key), 'lease_expired');
   }
 
-  /// What Core told the client of a request that lost its lease.
-  stale({ key }, answer) {
-    const last = answer.lines.at(-1);
-    if (last?.error === 'stale_lease') this.same('stale lease', [409, { error: 'stale_lease', detail: '' }], [answer.status, bodyOf(answer)]);
-    if (last?.status?.cause === 'lease_expired') this.same('pending', this.statusOf(this.book.requests.get(key)), view(last.status));
+  /// The whole reply to a request that lost its lease. What the last supplier did decides which one is right. If it refused, or
+  /// none was asked, only `409 stale_lease`. If its answer was unclear, only a `502`. If it sent a stream, only that stream, and it
+  /// ends with `stopped`, or with `pending` if it had to end in that way without the lost lease too.
+  lateReply(ask, step, answer) {
+    if (step.crash && crashed(answer)) return;
+    const got = reply(answer);
+    const { attempts } = this.book.requests.get(ask.key);
+    const last = attempts.at(-1);
+    const expected = () => {
+      if (got.failure === 'timeout' && last && answer.ms >= FIRST_BYTE_MS) return this.pendingReply(ask, step, { failure: 'timeout' });
+      if (!last || this.seen(last.attempt).includes('reject')) return { status: 409, content: JSON_TYPE, failure: null, lines: [{ error: 'stale_lease', detail: '' }] };
+      if (UNCLEAR[step.ending]) return this.pendingReply(ask, step);
+      const accepted = { status: 200, content: STREAM_TYPE, failure: null, lines: [this.accepted(ask)] };
+      if (step.ending === 'gone' && answer.dropped_ts) return accepted; // The client left and saw no end.
+      // A crash while it settles looks to Core like a broken stream.
+      const cause = /^settle\.(pre|mid|post)/.test(step.crash) ? 'stream_broken' : step.ending === 'gone' ? null : CAUSES[step.ending];
+      if (cause && got.lines.at(-1)?.type === 'pending') return this.pendingReply(ask, step, { cause, ...(step.crash && lostStatus(answer) && { status: null }) });
+      return { ...accepted, lines: [...accepted.lines, { type: 'stopped', reason: 'lease_lost' }] };
+    };
+    this.same('reply after a lost lease', expected(), got);
   }
 
   async recover({ key }) {
@@ -412,7 +443,7 @@ export class Life {
 
   /// What each supplier will say about the attempts of a pending request.
   record(request, { record, usage, model, input, output, ending }) {
-    const other = Object.keys(MODELS).find((m) => m !== model);
+    const other = otherModel(model);
     const report = ([i, o, c], name = model) => ({ state: 'completed', model: name, usage: { input: i, output: o, cached: c } });
     request.record = { kind: record, usage };
     const evidence = {
@@ -484,7 +515,7 @@ export class Life {
     const answers = await Promise.all(asks.map((ask, i) => this.send(ask, { scenario: this.scenario(chats[i]) })));
     const events = [];
     const waiting = [];
-    const late = answers.map((a) => a.ms >= this.shard.lease && (a.lines.at(-1)?.error === 'stale_lease' || a.lines.at(-1)?.reason === 'lease_lost'));
+    const late = answers.map((a) => a.ms >= this.shard.lease && saysLost(a));
     if (late.includes(true)) await this.recover(asks[0]);
     const stored = await Promise.all(asks.map((ask, i) => late[i] && this.status(ask.key).then((r) => r.json.receipts)));
     answers.forEach((answer, i) => {
@@ -497,7 +528,7 @@ export class Life {
         const { hold } = answer.lines[0];
         events.push({ at: hold.sequence, ask, got: hold });
         const receipt = ended(answer);
-        if (receipt) events.push({ at: receipt.sequence, ask, got: receipt, usage: step.usage });
+        if (receipt) events.push({ at: receipt.sequence, ask, got: receipt, usage: step.usage, answer });
         else this.differ('race', 'a receipt', answer.lines.at(-1));
       } else if (got?.outcome === 'denied' && !events.some((e) => e.at === got.receipt.sequence)) events.push({ at: got.receipt.sequence, ask, got: got.receipt });
       else waiting.push({ ask, answer, got });
@@ -510,12 +541,11 @@ export class Life {
       }
     };
     justified();
-    for (const { ask, got, usage, lost } of events.sort((a, b) => a.at - b.at)) {
+    for (const { ask, got, usage, answer, lost } of events.sort((a, b) => a.at - b.at)) {
       if (lost) {
         const record = await this.lapsed(ask, lost.step, lost.answer);
-        this.accepted(ask, lost.answer);
         this.same('race', this.expire(ask, { ...lost.step, record }), got);
-        this.stale(ask, lost.answer);
+        this.lateReply(ask, lost.step, lost.answer);
         justified();
         continue;
       }
@@ -526,6 +556,7 @@ export class Life {
         const request = book.requests.get(ask.key);
         if (usage) request.attempts.push({ attempt: `${ask.key}#1`, n: 1, route: ROUTES[ask.item.model][0], outcome: 'completed' });
         this.same('race', expected, got);
+        if (usage) this.same('accepted', [200, this.accepted(ask)], [answer.status, reply(answer).lines[0]]);
         this.tally('answers', request.state);
       }
       justified();
@@ -695,7 +726,7 @@ export class Life {
     if (answer.lines.at(-1)?.type === 'receipt') this.differ('power cut', 'no ending', answer.lines.at(-1));
     const record = await this.lapsed(ask, plain, answer);
     if (!record) request.attempts.push({ attempt: `${ask.key}#1`, n: 1, route: ROUTES[step.model][0], outcome: 'dispatched' });
-    return this.orphan(ask, { ...plain, record: record ?? 'completed' });
+    return this.orphan(ask, { ...plain, record: record ?? 'completed' }, null, record && answer);
   }
 }
 
@@ -708,6 +739,11 @@ function leaves(expected, got, path = '$') {
 }
 const brief = (v) => (v === undefined ? 'nothing' : JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? String(x) : x)).slice(0, 160));
 
+/// All that the client saw except times and lines that carry only content or keep the connection open.
+const reply = ({ status, headers, lines }) => ({
+  status, content: headers?.['content-type'] ?? null, failure: headers?.['x-synthetic-failure'] ?? null,
+  lines: lines.filter((l) => l.type !== 'chunk' && l.type !== 'keepalive').map(({ recv_ts: _, g_ts: __, ...line }) => ('status' in line ? { ...line, status: view(line.status) } : line)),
+});
 const bodyOf = (answer) => {
   const { recv_ts: _, ...body } = answer.body ?? {};
   return body;
