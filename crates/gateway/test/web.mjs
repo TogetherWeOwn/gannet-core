@@ -56,7 +56,8 @@ export async function t5_web(t) {
     t.check(`rc.4 reads denial for ${request}`, denied.status === 402
       && denied.json?.spendable === ZERO && equal(history, [denied.json]), denied.status);
   }
-  await hold(owner, 'alice-only');
+  const hidden = await hold(owner, 'alice-only');
+  t.check('another member has a denial to hide', hidden.json?.status === 'denied', hidden.status);
   const missing = await api.listReceipts('alice-only').catch((e) => e);
   t.check('rc.4 gets an ordinary 404 for another member’s receipt',
     missing instanceof ApiError && missing.status === 404 && missing.code === 'unknown_request', missing.status);
@@ -122,7 +123,8 @@ export const t5_web_work = (t) => metered(t, 'web-work', async (t) => {
 
   // Bob has three requests. Alice has more than one dashboard lists.
   for (const request of ['bob-open', 'bob-settled']) await hold(bob, request);
-  await hold(bob, 'bob-denied', '999999.000000000000');
+  const denied = await hold(bob, 'bob-denied', '999999.000000000000');
+  t.check('one of them is a denial', denied.json?.status === 'denied', denied.status);
   await settle('bob-settled');
   await several(25, (i) => hold(alice, 'early-' + i));
 

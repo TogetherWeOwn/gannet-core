@@ -464,7 +464,9 @@ export class Life {
   async recover({ key }) {
     for (let i = 0; i < 6; i++) {
       await sleep(i ? 500 : this.shard.lease + 150);
-      await system(this.base, 'leases/recover', this.name);
+      const { status } = await system(this.base, 'leases/recover', this.name);
+      // A planted crash in the recovery answers 500, and the next round tries again.
+      if (![200, 500].includes(status)) this.differ('recovery', '200, or 500 after a crash', status);
       if ((await this.status(key)).json?.state !== 'active') break;
     }
   }

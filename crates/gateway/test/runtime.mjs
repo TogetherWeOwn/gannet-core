@@ -25,6 +25,33 @@ export const SUPPLIER_VARS = Object.fromEntries(Object.entries(SUPPLIER_KEYS)
   .map(([route, key]) => [`SUPPLIER_KEY_${route.toUpperCase().replaceAll('-', '_')}`, key]));
 export const CANARY = `canary-${crypto.randomBytes(8).toString('hex')}`;
 
+/// Failed replies that no test has read. A test that drops one runs without the setup it asked for, and can pass for
+/// another reason. The runner fails that case. Any other program fails at exit.
+const unread = new Set();
+export function takeUnread() {
+  const calls = [...unread].map((e) => e.stack);
+  unread.clear();
+  return calls;
+}
+process.on('exit', () => {
+  for (const call of takeUnread()) {
+    console.error(`A failed reply was never read. Check it where the call is made. ${call}`);
+    process.exitCode ||= 1;
+  }
+});
+/// Counts a failed reply as read once the test uses any part of it.
+function watched(what, reply) {
+  if (!(reply.status >= 400)) return reply;
+  const failure = new Error(`${what}: ${reply.status}`);
+  unread.add(failure);
+  return new Proxy(reply, {
+    get(target, key) {
+      if (key !== 'then') unread.delete(failure); // `await` asks every value for `then`.
+      return target[key];
+    },
+  });
+}
+
 export class Runtime {
   constructor({ name, config, persist, port, vars, logDir }) {
     Object.assign(this, { name, config, persist, port, vars, logDir, starts: 0 });
@@ -189,14 +216,14 @@ async function signed(base, pathname, account, body, key, opts) {
   const message = ['gannet-system-v1', 'POST', pathname, opts.signedAccount ?? account, at, nonce, sha256(opts.signedBody ?? payload)].join('\n');
   const signature = opts.signature ?? crypto.createHmac('sha256', opts.key ?? key).update(message).digest('hex');
   const headers = { 'content-type': 'application/json', 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature };
-  return withJson(await request('POST', base + pathname, headers, payload));
+  return watched(pathname, withJson(await request('POST', base + pathname, headers, payload)));
 }
 
 /// A `/v1` call with an API key, or with no `Authorization` header when `token` is null.
 export async function user(base, pathname, token, body, method = 'POST', extra = {}) {
   const headers = { 'content-type': 'application/json', ...extra };
   if (token != null) headers.authorization = `Bearer ${token}`;
-  return withJson(await request(method, base + pathname, headers, text(body)));
+  return watched(pathname, withJson(await request(method, base + pathname, headers, text(body))));
 }
 
 /// Each account's default key: the owner's, scope `all`. Tokens stay in memory only.
@@ -235,7 +262,7 @@ export async function chat(base, account, body, opts = {}) {
   if (opts.scenario) headers['x-synthetic-scenario'] = JSON.stringify(opts.scenario);
   if (opts.fault) headers['x-gannet-fault'] = opts.fault;
   if (opts.clock != null) headers['x-gannet-clock-ms'] = String(opts.clock);
-  return new Promise((resolve, reject) => {
+  const reply = await new Promise((resolve, reject) => {
     const out = { lines: [], chunks: 0, bytes: 0, sent_ts: now() };
     const req = http.request(base + '/v1/chat', { method: 'POST', headers, agent: false }, (res) => {
       out.status = res.statusCode;
@@ -303,4 +330,5 @@ export async function chat(base, account, body, opts = {}) {
     req.on('error', (e) => (out.dropped_ts ? resolve(out) : reject(e)));
     req.end(JSON.stringify(body));
   });
+  return watched('/v1/chat', reply);
 }
