@@ -29,10 +29,10 @@ const GROUP = 64;
 /// A machine that is only busy takes up to about 250 ms, and that must not excuse a slow Worker.
 const BEAT_MS = 25;
 const STILL_MS = 400;
-/// When the first stop of `--stop` comes, and how long the runtime then works between two stops. With `--slow`, the first is in
-/// the middle of each delay. The second comes after all of them, as it could hold back an alarm until Core has taken the operation.
-const FIRST_STOP_MS = 1_500;
-const BETWEEN_MS = 4_000;
+/// How long the runtime works before each stop of `--stop`. With `--slow`, the first stop is in the middle of each delay. The
+/// second comes after all of them, as it could hold back an alarm until Core has taken the operation.
+const WORKS_MS = 1_500;
+const WORKS_SLOW_MS = 4_000;
 const SHOWN = 20;
 /// A replay of this size must have done everything in WANTED at least once.
 const FULL = 100_000;
@@ -146,7 +146,7 @@ class Shard {
   async freeze(ms) {
     const signal = (name) => { try { process.kill(-this.rt.child.pid, name); } catch {} };
     while (!this.sent) {
-      await sleep(this.count.stops ? BETWEEN_MS : FIRST_STOP_MS);
+      await sleep(opt.slow && this.count.stops ? WORKS_SLOW_MS : WORKS_MS);
       // Not while it starts.
       if (!(await get(`${this.rt.base('direct')}/beat`, 1_000).then(() => true, () => false))) continue;
       signal('SIGSTOP');

@@ -91,7 +91,7 @@ for (const [name, ...options] of [['a slow Worker is a difference in every accou
 
 // The other side of the same rule. These stops are longer than a lease, so a correct Worker loses some, and that is no difference.
 test('a machine that stands still leaves no difference', () => {
-  const { status, text, count } = replay('real-stops', '--requests', '300', '--stop', '3500');
+  const { status, text, count } = replay('real-stops', '--requests', '400', '--stop', '3500');
   assert.equal(status, 0, text);
   assert.ok(count.answers['lease lost on a slow machine'] > 0, text);
 });
