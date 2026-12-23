@@ -8,6 +8,7 @@
 // before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays one account
 // for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
 // setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
+// `--missing-abandon` makes the Worker forget each client that leaves.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -45,7 +46,7 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false },
   },
 });
 const requests = opt.late ? late().reduce((n, a) => n + a.requests, 0) : Number(opt.requests);
@@ -93,7 +94,7 @@ class Shard {
     const [config, worker] = ['wrangler.toml', 'worker.js'].map((f) => path.join(this.dir, f));
     fs.writeFileSync(worker, fs.readFileSync(path.join(import.meta.dirname, 'crash.js'), 'utf8').replaceAll('../build/index.js', path.join(path.resolve(opt.build), 'index.js')));
     fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', worker).replaceAll('18788', String(port + 2000)));
-    const vars = { CLOCK: 'controlled', LEASE_MS: opt['lease-ms'], SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, WRONG_REPLIES: opt['wrong-replies'] ? '1' : '0', ...SUPPLIER_VARS };
+    const vars = { CLOCK: 'controlled', LEASE_MS: opt['lease-ms'], SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, WRONG_REPLIES: opt['wrong-replies'] ? '1' : '0', MISSING_ABANDON: opt['missing-abandon'] ? '1' : '0', ...SUPPLIER_VARS };
     this.rt = new Runtime({ name: `replay-${this.index}`, config, persist: path.join(this.dir, 'state'), port, vars, logDir: this.dir });
     Object.defineProperty(vars, 'STARTS', { enumerable: true, get: () => this.rt.starts });
     await this.rt.start();

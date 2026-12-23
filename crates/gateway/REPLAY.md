@@ -13,7 +13,7 @@ Build the Worker first, as `scripts/check.sh` does.
 ```sh
 node replay/replay.mjs                                  # 4,000 requests, about a minute
 node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
-node replay/planted.mjs                                 # builds the copy, then tries 23 errors
+node replay/planted.mjs                                 # builds the copy, then tries 24 errors
 node replay/replay.mjs --late --shards 1                # one account for each operation that is held past its lease
 ```
 
@@ -23,7 +23,7 @@ A run of 100,000 requests or more also fails if it did not reach every case in `
 
 Set `--state` to a folder in memory, such as `/dev/shm/replay`, for a large run. Each request opens several local connections. If the report has `standstills in ms`, the machine stopped answering, and the differences after that moment prove nothing. The usual cause is a full connection table: look for `nf_conntrack: table full` in `dmesg` and raise `net.netfilter.nf_conntrack_max`.
 
-A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. An alarm may already have given the hold back or marked it pending. The replay accepts this only from a request that took at least as long as a lease, and it compares the whole reply. What the last supplier did decides which reply is right:
+A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. An alarm may already have given the hold back or marked it pending. The replay accepts this only from a request that took at least as long as a lease, by the client's clock, and it compares the whole reply. What the last supplier did decides which reply is right:
 
 | The last supplier | The only right reply |
 | --- | --- |
@@ -31,9 +31,11 @@ A machine that shares its cores or has a slow disk can also stop for a few secon
 | gave no clear answer, or none within 10 seconds | `502` with the stored `pending` status |
 | sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status |
 
+A client that left sees no reply and can't say how long its request took. The Worker must then tell Core, with an `abandon`, unless Core refuses a renewal first. The replay accepts a lost lease only if the account object saw one of the two after the lease had ended. If neither came, the Worker forgot the client, and that is a difference.
+
 The replay then works out the hold, balance and rows that must follow, and counts the request as `lease lost on a slow machine`.
 
-`--late` makes this happen in each operation, once before the alarm and once after it, with one account for each case. Each account also sends the credits, and for a burst the chats, that its case needs, and a healthy request after it. Only `abandon` has no case before the alarm, because Core still takes it then. The account object reports what it held: the operation, the attempt, the stored state, and whether the alarm had ended the request. Before the alarm, `crash.js` keeps the alarm waiting. After it, the operation waits for that alarm, but for a minute at most. If no alarm came, the account object reports that, and the run fails. The report has one line for each account in `count.held`. If the machine stood still before a request came as far as its operation, the run fails with `lost before its hold` and proves nothing. `test/late-replay.mjs` then repeats it up to two times. It also runs `--late --wrong-replies`, where the client gets a wrong reply to each lost lease while Core and its store stay right. Every account must then differ in that reply and in nothing else.
+`--late` makes this happen in each operation, once before the alarm and once after it, with one account for each case. Each account also sends the credits, and for a burst the chats, that its case needs, and a healthy request after it. Core still takes an `abandon` before the alarm, so that request must end as if it was in time. One more account has a client that just leaves. The account object reports what it held: the operation, the attempt, the stored state, and whether the alarm had ended the request. Before the alarm, `crash.js` keeps the alarm waiting. After it, the operation waits for that alarm, but for a minute at most. If no alarm came, the account object reports that, and the run fails. The report has one line for each account in `count.held`. If the machine stood still before a request came as far as its operation, the run fails with `lost before its hold` and proves nothing. `test/late-replay.mjs` then repeats it up to two times. It also runs `--late --wrong-replies`, where the client gets a wrong reply to each lost lease while Core and its store stay right. Every account that gets such a reply must then differ in it and in nothing else. With `--late --missing-abandon`, no `abandon` of a client that left arrives, and each of those accounts must differ.
 
 For a large run, use one shard for every two cores and `--lease-ms 8000`. This changes how long Core waits for a dead request. It changes no check. Keep it below 9,000, because Core gives up on a silent supplier after 10 seconds.
 

@@ -143,7 +143,7 @@ export class Life {
     const began = performance.now();
     try {
       const answer = await chat(this.base, this.name, JSON.parse(ask.body), { clock: ask.clock, headers, scenario, ...options });
-      return Object.assign(answer, { began, ms: performance.now() - began });
+      return Object.assign(answer, { ms: performance.now() - began });
     } catch (error) {
       return { status: String(error), lines: [] };
     }
@@ -237,7 +237,10 @@ export class Life {
       if (!lent) this.same('attempts without capacity', [], this.book.requests.get(ask.key).attempts);
       return this.orphan(ask, { ...step, record }, second, answer);
     }
-    if (point?.startsWith('late')) this.differ('late operation', 'a lost lease', answer.lines.at(-1));
+    // Core still takes an `abandon` that comes before the alarm, so this one goes on as if it was in time.
+    const taken = at === 'abandon.late';
+    if (taken) await this.held(ask, step, (await this.status(ask.key)).json.attempts);
+    else if (point?.startsWith('late')) this.differ('late operation', 'a lost lease', answer.lines.at(-1));
     if (!lent) {
       this.tally('answers', 'burst_no_capacity');
       return this.released(ask, step, op === 'release' ? point : null, answer, (receipt) => {
@@ -290,14 +293,14 @@ export class Life {
       return this.tally('answers', 'settled');
     }
     if (step.ending === 'stall') return this.orphan(ask, step, null, answer);
-    if (op === 'abandon') {
+    if (op === 'abandon' && !taken) {
       this.fired.add(ask.key);
       const { status } = answer.lines.at(-1) ?? {};
       this.expectCrash(at, crashed(answer) || status === null);
       if (point !== 'post') return this.orphan(ask, step);
     }
     await options.cancelled;
-    return this.unresolved(ask, step, answer, op === 'abandon');
+    return this.unresolved(ask, step, answer, op === 'abandon' && !taken);
   }
 
   /// The first line of a stream.
@@ -349,12 +352,13 @@ export class Life {
   /// what the last supplier will say. Only Core knows which operation came too late, as only Core knows the order of a race.
   /// Its stored attempts show it, and the suppliers' own log must agree with them.
   async lapsed(ask, step, answer) {
-    if (step.ending === 'gone') for (let i = 0; i < 30 && (await this.status(ask.key)).json?.state === 'active'; i++) await sleep(200);
-    const ms = step.ending === 'gone' ? performance.now() - answer.began : answer.ms;
     const told = saysLost(answer);
-    if (!(ms >= this.shard.lease) || !(told || crashed(answer) || lostStatus(answer) || step.ending === 'gone')) return null;
+    const left = answer.dropped_ts && !told;
+    if (left) for (let i = 0; i < 30 && (await this.status(ask.key)).json?.state === 'active'; i++) await sleep(200);
+    else if (!(answer.ms >= this.shard.lease) || !(told || crashed(answer) || lostStatus(answer))) return null;
     const { state, cause, attempts } = (await this.status(ask.key)).json;
     if (!told && state !== 'active' && state !== 'released' && cause !== 'lease_expired') return null;
+    if (left && !(await this.cameLate(ask))) return null;
     const request = this.book.requests.get(ask.key);
     const seen = [1, 2].map((n) => this.seen(`${ask.key}#${n}`));
     const asked = seen.filter((events) => events.length).length;
@@ -367,6 +371,17 @@ export class Life {
     if (step.ending !== 'stall') this.tally('answers', 'lease lost on a slow machine');
     const end = seen[attempts.length - 1] ?? [];
     return end.includes('start') && !end.includes('reject') ? step.record : 'not_started';
+  }
+
+  /// A client that left can't say how long its request took. Core must hear of it from the writer: an `abandon`, or a renewal that
+  /// it refuses first. The account object says whether one came after the lease had ended. If none came, the Worker forgot the
+  /// request, and the lease ended for that reason. The alarm can be first, so this waits.
+  async cameLate({ key }) {
+    for (let i = 0; i < 30; i++) {
+      if (JSON.parse((await get(`${this.base}/late`, 60_000)).text).some((l) => l.account === this.name && l.request === key)) return true;
+      await sleep(200);
+    }
+    return false;
   }
 
   /// What the supplier logged about one attempt.

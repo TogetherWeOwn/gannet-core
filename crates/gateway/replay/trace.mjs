@@ -167,9 +167,10 @@ export function late() {
     ['ok', 'attempt.late1'], ['refuse', 'attempt/refused.late1'], ['refuse', 'attempt.late2'], ['refuse', 'attempt/refused.late2'], ['refuse', 'release.late'],
     ['reroute', 'attempt/refused.late1'], ['reroute', 'attempt.late2'], ['error', 'abandon.late'], ['dropped', 'abandon.late'], ['ok', 'settle.late'], ['ok', 'renew.late'], ['burst', 'release.late'], ['race', 'attempt.late1'], ['copies', 'attempt.late1'],
   ];
-  // Core still takes an `abandon` that comes before the alarm.
+  // Core still takes an `abandon` that comes before the alarm, so no lease is lost there. The last account has a client that just leaves.
+  const taken = [['error', 'abandon.late'], ['dropped', 'abandon.late'], ['gone', 'abandon.late'], ['gone', 'abandon.later'], ['gone', null]];
   const orders = ([kind, crash]) => [crash, crash.replace('.late', '.later')].filter((crash) => crash !== 'abandon.late').map((crash) => [kind, crash]);
-  return cases.flatMap(orders).map(([kind, crash], i) => {
+  return [...cases.flatMap(orders), ...taken].map(([kind, crash], i) => {
     let clock = START;
     const chat = (key, more = {}) => ({ key, model: 'qwen3.8-27b', words: null, input: 900, output: 700, clock: (clock += 1_000), ending: 'ok', usage: [500, 300, 400], record: 'completed', crash: null, copies: 1, ...more });
     const steps = [['monthly', 1e12], ['wallet', 1e12]].map(([source, pico], n) => ({ op: 'credit', event: `credit-${n}`, source, amount: usd(pico), crash: null, copies: 1, changed: false }));

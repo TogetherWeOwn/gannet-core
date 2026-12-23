@@ -9,9 +9,12 @@ import { late } from '../replay/trace.mjs';
 import { ROOT } from './runtime.mjs';
 
 const NAMES = { late: 'before', later: 'after' };
-/// What each account must have held, by the account object's own report.
-const wanted = Object.fromEntries(late().map(({ name, steps }) => {
-  const { crash } = steps.flatMap((s) => s.chats ?? s).find((s) => s.crash);
+const cases = late().map(({ name, steps }) => {
+  const { key, ending, crash } = steps.flatMap((s) => s.chats ?? s).find((s) => s.key === 'r1');
+  return { name, key, crash, gone: ending === 'gone', race: steps.some((s) => s.op === 'race') };
+});
+/// What each account must have held, by the account object's own report. One client only leaves, and nothing is held.
+const wanted = Object.fromEntries(cases.filter((c) => c.crash).map(({ name, crash }) => {
   const [, op, order, n] = /^(.+)\.(late|later)(\d?)$/.exec(crash);
   const attempt = op === 'settle' ? 1 : n;
   return [`${name}: ${op}${attempt ? ` ${attempt}` : ''} ${NAMES[order]} the alarm`, 1];
@@ -34,17 +37,36 @@ test('a lease lost in any operation leaves no difference', () => {
   }
 });
 
-// Only the reply is wrong, so each account must differ there and nowhere else. `crash.js` lists the wrong replies. The first is
+// Only the reply is wrong, so each account must differ there and nowhere else. A client that left sees no reply, and
+// Core takes an `abandon` before the alarm, so those have none. `crash.js` lists the wrong replies. The first is
 // `503 {"reason":"lease_lost"}` instead of `409 stale_lease`, which the replay once accepted.
 test('a wrong reply to a lost lease is a difference in every account', () => {
+  const replies = cases.filter((c) => !c.gone && c.crash !== 'abandon.late');
+  const races = replies.filter((c) => c.race).length;
   for (let left = 2; ; left--) {
     const { status, text, count, failed } = replay('late-wrong-replies', '--wrong-replies');
     if (left && !failed && count['lost before its hold']) continue;
     assert.equal(status, 1, text);
     assert.deepEqual(count.held, wanted);
-    const races = late().filter(({ steps }) => steps.some((s) => s.op === 'race')).length;
-    assert.deepEqual(count['kinds of difference'], { 'chat: reply after a lost lease': late().length - races, 'race: reply after a lost lease': races }, text);
-    assert.equal(count['accounts with a difference'], late().length);
+    assert.deepEqual(count['kinds of difference'], { 'chat: reply after a lost lease': replies.length - races, 'race: reply after a lost lease': races }, text);
+    assert.equal(count['accounts with a difference'], replies.length);
+    return;
+  }
+});
+
+// The Worker must tell Core that a client left. If it does not, the lease ends on a healthy machine too, and that is no lost lease.
+test('a client that left and that the Worker forgot is a difference', () => {
+  const gone = cases.filter((c) => c.gone).map((c) => c.name);
+  const healthy = cases.find((c) => c.gone && !c.crash).name;
+  for (let left = 2; ; left--) {
+    const { status, text, count, failed, differences } = replay('late-missing-abandon', '--missing-abandon');
+    // A machine that stands still can really lose the lease before the client leaves.
+    if (left && !failed && count['standstills in ms']) continue;
+    assert.equal(status, 1, text);
+    assert.deepEqual([...new Set(differences.map((d) => d.account))].sort(), gone.sort(), text);
+    assert.equal(count['accounts with a difference'], gone.length);
+    const [first] = differences.filter((d) => d.account === healthy);
+    assert.deepEqual([first.what, first.differences[0]], ['status', { path: '$.1.cause', expected: '"client_gone"', got: '"lease_expired"' }]);
     return;
   }
 });
