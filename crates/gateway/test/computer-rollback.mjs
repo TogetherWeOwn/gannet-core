@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user, web } from './runtime.mjs';
 
 const old = earlier('0d4dce4c29ba80c5d961220e3b0674fa7fcb8834');
@@ -15,10 +16,12 @@ const persist = path.join(dir,'working');
 const prior = path.join(dir,'closed');
 const account = 'acct_rollback';
 const inventory = { accounts:[account], pots:[] };
-const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY, WEB_KEY }, logDir:dir });
+const rt = new Runtime({ name:'rollback', config:old, persist, port:18817, vars:{ CLOCK:'controlled', SYSTEM_KEY, WEB_KEY, WRITER_TERM:'1' }, logDir:dir });
 const base = () => rt.base('direct');
 const halt = async () => { rt.kill(); await sleep(450); };
 const start = async config => { rt.config = config; await rt.start(); };
+const registry = async (op,body) => { const r = await system(base(),op,'term',body); return { status:r.status, body:r.json }; };
+const adopt = () => migrate(path.join(rt.persist,'v3','do'),registry);
 const control = async (op,body) => {
   const r = await system(base(),op,account,body);
   assert.equal(r.status,200,op + ': ' + r.status);
@@ -48,6 +51,8 @@ try {
   await halt();
   fs.cpSync(persist,prior,{recursive:true});
   await start('wrangler.toml');
+  await get('/v1/balance',503);
+  await adopt();
   assert.deepEqual(await get('/v1/balance'),before);
   await control('computers/control',{at:4});
   const create = {op:'create',size:'default',seconds:3600,max_fee:'0.000000000000'};
@@ -113,6 +118,16 @@ try {
   assert.equal((await guard(base(),inventory)).ready,true);
   const listed = (await dashboard()).requests;
   assert.deepEqual(listed.map(r => r.request),['c','b','a']);
+  assert.equal((await system(base(),'capacity/pause','billing',{paused:true})).status,200);
+  assert.equal((await registry('term/release',{})).body.error,'still_open');
+  await halt();
+  rt.vars.WRITER_TERM = '2';
+  await start('wrangler.toml');
+  await get('/v1/balance',503);
+  assert.deepEqual(await registry('term/release',{}),{status:409,body:{error:'unreconciled',unreconciled:3,uncompared:0}});
+  await adoptAll(path.join(persist,'v3','do'),registry);
+  await get('/v1/balance',503);
+  assert.deepEqual(await registry('term/release',{}),{status:200,body:{phase:'released',left:0,refused:[]}});
   await halt();
   assert.equal(scan(persist,inventory).ready,true);
   await start(old);
@@ -127,7 +142,21 @@ try {
   for (let i = 0; i < 120; i++) await control('ledger/credit',{event:'many-' + i,credit:{source:'wallet',amount:'0.000000000001'}});
   const after = await control('ledger/credit',{event:'after',credit:{source:'wallet',amount:'1.000000000000'}});
   await halt();
+  rt.vars.WRITER_TERM = '3';
+  // Every balance starts at the last receipt. One that the entries don't add up to must not come into service.
+  rt.persist = path.join(dir,'differs');
+  fs.cpSync(persist,rt.persist,{recursive:true});
+  rt.edit(db => assert.equal(db.prepare("UPDATE entry SET receipt = json_set(receipt, '$.balance.wallet', '900.000000000000') WHERE event_key = 'during-end'").run().changes,1));
   await start('wrangler.toml');
+  await assert.rejects(adopt(),{actual:409});
+  await get('/v1/balance',503);
+  await halt();
+  rt.persist = persist;
+  await start('wrangler.toml');
+  await get('/v1/balance',503);
+  await adopt();
+  // This read comes before any change, so it adds up everything after the last receipt.
+  assert.deepEqual(await get('/v1/balance'),after);
   const back = await dashboard();
   assert.deepEqual(back.balance,after);
   assert.deepEqual(back.requests.slice(1),listed);
@@ -142,6 +171,7 @@ try {
   // A pre-upgrade backup without the later events stays isolated.
   rt.persist = prior;
   await start('wrangler.toml');
+  await adopt();
   assert.deepEqual(await get('/v1/balance'),before);
   assert.equal((await get('/v1/computers')).runs.length,0);
   assert.notDeepEqual(before,after);

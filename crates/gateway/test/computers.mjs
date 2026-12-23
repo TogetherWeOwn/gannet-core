@@ -654,7 +654,8 @@ async function boundedWork(t) {
   t.check('a request that finds too many ended jobs shows only the open ones', true);
 
   // A supplier record without a job stops every start and the whole inventory. A Stop needs only its own job.
-  await change(1, "INSERT INTO gateway_meta SELECT 'vm1/attempt/ghost', v FROM gateway_meta WHERE k = 'vm1/attempt/live0'");
+  await change(3, 'UPDATE tenure SET open = 1', "INSERT INTO gateway_meta SELECT 'vm1/attempt/ghost', v FROM gateway_meta WHERE k = 'vm1/attempt/live0'",
+    'UPDATE tenure SET open = 0');
   for (const refused of [await owner(''), await owner('?max_bytes=1', 'more', create())]) {
     assert.deepEqual([refused.status, refused.json.error], [503, 'computer_evidence_missing']);
   }

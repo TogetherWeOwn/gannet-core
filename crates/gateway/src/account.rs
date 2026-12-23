@@ -13,6 +13,8 @@ use gannet_core::access::policy::{self, BurstAsk};
 use gannet_core::access::{
     AccessError, AccountKind, ApiKey, DisplayName, KeyId, Role, Scope, UserId,
 };
+use gannet_core::api::from_wire;
+use gannet_core::billing::{ChargeRead, Notification, Owner, StripeLink};
 use gannet_core::catalog::{Catalog, Item, PRICE_VERSION, Usage};
 use gannet_core::money::Amount;
 use gannet_core::receipt::{
@@ -26,14 +28,16 @@ use worker::{
     durable_object,
 };
 
-use crate::access;
 use crate::exact::{self, int};
 use crate::ledger::{Credit, Hold, Ledger, LedgerError, M1_SCHEMA};
 use crate::limits::{self, Band, Limits, WINDOW_MS};
+use crate::{access, billing, writer};
 
-const SCHEMA_VERSION: &str = "2";
+pub(crate) const SCHEMA_VERSION: &str = "2";
 /// A system nonce is kept longer than any signature time can still be accepted.
 const NONCE_KEEP_MS: i64 = 900_000;
+/// How long an alarm waits while this deployment may not write.
+const CLOSED_MS: i64 = 5_000;
 const GATEWAY_SCHEMA: &str = "
 CREATE TABLE gateway_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) STRICT;
 CREATE TABLE system_nonce (nonce TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) STRICT;
@@ -403,6 +407,8 @@ impl Fail {
                     LedgerError::UsageExceedsHold => (422, "usage_exceeds_hold"),
                     LedgerError::Overflow => (422, "overflow"),
                     LedgerError::UnsafeInteger => (422, "unsafe_integer"),
+                    LedgerError::BillingReconciliation => (409, "billing_reconciliation"),
+                    LedgerError::BooksDiffer => (409, "books_differ"),
                     LedgerError::WrongAccount => (403, "wrong_account"),
                     LedgerError::Invariant | LedgerError::Storage(_) => (500, "storage"),
                     _ => (400, "invalid_request"),
@@ -419,6 +425,26 @@ impl Fail {
     }
 }
 
+fn stored(sql: &SqlStorage) -> Result<bool, Fail> {
+    writer::exists(sql, "type = 'table' AND name = 'gateway_meta'")
+}
+
+/// Whether the Worker from before billing may serve this account.
+fn check_downgrade(
+    sql: &SqlStorage,
+    account: &AccountId,
+    ledger: &Ledger,
+    now: i64,
+) -> Result<(), Fail> {
+    if !computers::guarded(sql, account, ledger, now)? {
+        return Err(Fail::Http(409, "computers_require_recovery"));
+    }
+    if !access::guarded(sql)? {
+        return Err(Fail::Http(409, "unsafe_downgrade"));
+    }
+    billing::check_downgrade(sql)
+}
+
 pub fn json<T: Serialize>(status: u16, body: &T) -> worker::Result<Response> {
     let text = serde_json::to_string(body).map_err(|e| worker::Error::RustError(e.to_string()))?;
     let mut resp = Response::ok(text)?.with_status(status);
@@ -430,7 +456,8 @@ pub fn json<T: Serialize>(status: u16, body: &T) -> worker::Result<Response> {
 pub struct Account {
     state: State,
     env: Env,
-    ready: Cell<bool>,
+    /// The claim of this object on its store. Zero until the store is open.
+    claim: Cell<i64>,
 }
 
 impl DurableObject for Account {
@@ -438,7 +465,7 @@ impl DurableObject for Account {
         Account {
             state,
             env,
-            ready: Cell::new(false),
+            claim: Cell::new(0),
         }
     }
 
@@ -455,9 +482,17 @@ impl DurableObject for Account {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        let next = self
-            .recover_expired()
-            .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
+        let next = match self.open(false).await {
+            Ok(true) => match self.recover_expired() {
+                // Nothing is written from a wrong balance. The alarm waits until the rows agree.
+                Err(Fail::Ledger(LedgerError::BooksDiffer)) => Ok(Some(self.now() + CLOSED_MS)),
+                next => next,
+            },
+            Ok(false) => Ok(None),
+            // The work waits for the deployment that may write, so the alarm has to stay set.
+            Err(_) => Ok(Some(self.now() + CLOSED_MS)),
+        }
+        .map_err(|_| worker::Error::RustError("account recovery failed".into()))?;
         if let Some(at) = next {
             self.arm(at)
                 .await
@@ -485,66 +520,102 @@ impl Account {
     }
 
     fn tx<T: 'static>(&self, f: impl FnOnce() -> Result<T, Fail> + 'static) -> Result<T, Fail> {
-        transaction(&self.state, f)
+        writer::change(&self.state, self.claim.get(), f)
     }
 
-    fn ensure_schema(&self) -> Result<(), Fail> {
-        if self.ready.get() {
-            return Ok(());
-        }
+    /// Makes this object the writer of its store and tells whether there is one. Only `create` may
+    /// start a new one. A call for an unknown account leaves nothing behind.
+    async fn open(&self, create: bool) -> Result<bool, Fail> {
         let sql = self.sql();
-        let tables: Vec<NameRow> = sql
-            .exec(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
-                None,
-            )?
-            .to_array()?;
-        if tables.is_empty() {
-            let access_schema = access::schema();
-            let schema: Vec<String> = [M1_SCHEMA, &access_schema, GATEWAY_SCHEMA]
-                .into_iter()
-                .flat_map(statements)
-                .map(str::to_owned)
-                .collect();
-            self.tx(move || {
-                for stmt in &schema {
-                    sql.exec(stmt, None)?;
+        if self.claim.get() != 0 {
+            // A read needs the claim too. Another writer, a closure or a release may have ended it.
+            writer::check(&sql, self.claim.get())?;
+            return Ok(true);
+        }
+        if stored(&sql)? {
+            if billing::load(&sql)?.is_some() && !crate::synthetic(&self.env) {
+                return Err(Fail::Http(503, "sandbox_required"));
+            }
+        } else if !create {
+            return Ok(false);
+        }
+        let grant = writer::admit(&self.state, &self.env, "ACCOUNT", stored(&sql)?).await?;
+        let claim = transaction(&self.state, move || {
+            let stored = stored(&sql)?;
+            let differs = |against: writer::Against| billing::differs(&sql, &against);
+            writer::claim(&sql, &grant, stored, writer::ACCOUNT, differs, || {
+                if !stored {
+                    let access_schema = access::schema();
+                    for part in [M1_SCHEMA, &access_schema, GATEWAY_SCHEMA] {
+                        for stmt in statements(part) {
+                            sql.exec(stmt, None)?;
+                        }
+                    }
+                    sql.exec(
+                        "INSERT INTO gateway_meta (k, v) VALUES ('schema', ?1)",
+                        vec![SCHEMA_VERSION.into()],
+                    )?;
+                    billing::count(&sql)?;
                 }
-                sql.exec(
-                    "INSERT INTO gateway_meta (k, v) VALUES ('schema', ?1)",
-                    vec![SCHEMA_VERSION.into()],
-                )?;
-                Ok(())
-            })?;
-        } else {
-            let version: Vec<ValueRow> = self
-                .sql()
-                .exec("SELECT v FROM gateway_meta WHERE k = 'schema'", None)?
-                .to_array()?;
-            if version.first().map(|r| r.v.as_str()) != Some(SCHEMA_VERSION) {
-                return Err(Fail::Http(503, "schema_mismatch"));
-            }
-        }
-        let sql = self.sql();
-        self.tx(move || access::upgrade(&sql))?;
-        self.ready.set(true);
-        Ok(())
+                access::upgrade(&sql)
+            })
+        })?;
+        self.claim.set(claim);
+        Ok(true)
     }
 
-    /// Whether a system `create` has bound this object to `account`. Never writes.
-    fn created(&self, account: &AccountId) -> Result<bool, Fail> {
-        if !self.ready.get() {
-            let tables: Vec<NameRow> = self
-                .sql()
-                .exec(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'gateway_meta'",
-                    None,
-                )?
-                .to_array()?;
-            if tables.is_empty() {
-                return Ok(false);
+    /// Closes the account to every Worker and tells what it holds. An object without an account has
+    /// nothing to close, but it keeps the number, so that the registry can account for it.
+    fn close(&self, order: writer::Order) -> Result<Response, Fail> {
+        let sql = self.sql();
+        let closed = transaction(&self.state, move || {
+            let stored = stored(&sql)?;
+            let layout = || {
+                if stored {
+                    access::upgrade(&sql)?;
+                    billing::count(&sql)?;
+                }
+                Ok(stored)
+            };
+            let books = || billing::books(&sql);
+            writer::close(&sql, &order, stored, writer::ACCOUNT, layout, books)
+        })?;
+        Ok(json(200, &closed)?)
+    }
+
+    /// Reads the rows of the account again and closes it if they disagree with its admission.
+    fn verify(&self, admission: writer::Admission) -> Result<Response, Fail> {
+        let sql = self.sql();
+        let verdict = transaction(&self.state, move || {
+            let differs = |against: writer::Against| billing::differs(&sql, &against);
+            writer::verify(&sql, &admission, stored(&sql)?, differs)
+        })?;
+        Ok(json(200, &verdict)?)
+    }
+
+    /// Gives the account back to the Worker from before billing, if that one can read it.
+    fn release(&self, term: i64, now: i64) -> Result<Response, Fail> {
+        writer::release(&self.state, term, move |sql| {
+            if !stored(sql)? {
+                return Ok(());
             }
-            self.ensure_schema()?;
+            let rows: Vec<NameRow> = sql
+                .exec("SELECT account AS name FROM access_account", None)?
+                .to_array()?;
+            if let Some(NameRow { name }) = rows.into_iter().next() {
+                let account =
+                    AccountId::parse(name).map_err(|_| Fail::Http(503, "schema_mismatch"))?;
+                check_downgrade(sql, &account, &Ledger::open(sql, &account, now)?, now)?;
+            }
+            Ok(())
+        })?;
+        Ok(json(200, &())?)
+    }
+
+    /// Whether a system `create` has bound this object to `account`. Never writes to an unknown one.
+    async fn created(&self, account: &AccountId) -> Result<bool, Fail> {
+        if !self.open(false).await? {
+            return Ok(false);
         }
         let rows: Vec<NameRow> = self
             .sql()
@@ -555,23 +626,23 @@ impl Account {
 
     /// Records a verified system call's nonce once. Only `create` may reach an object
     /// that no account owns yet.
-    fn nonce(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
+    async fn nonce(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
         #[derive(Deserialize)]
         struct In {
             nonce: String,
             op: String,
         }
         let input: In = serde_json::from_str(body)?;
-        if input.op != "create" && !self.created(account)? {
+        if input.op != "create" && !self.created(account).await? {
             return Err(Fail::Http(404, "unknown_account"));
         }
-        self.ensure_schema()?;
+        self.open(true).await?;
         let sql = self.sql();
         self.tx(move || remember_nonce(&sql, &input.nonce, now))?;
         Ok(json(200, &serde_json::json!({}))?)
     }
 
-    fn create(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
+    async fn create(&self, account: &AccountId, body: &str, now: i64) -> Result<Response, Fail> {
         #[derive(Deserialize)]
         struct In {
             kind: AccountKind,
@@ -580,7 +651,7 @@ impl Account {
         }
         let input: In = serde_json::from_str(body)?;
         let name = DisplayName::parse(input.name).map_err(|_| Fail::Http(400, "invalid_name"))?;
-        self.ensure_schema()?;
+        self.open(true).await?;
         let sql = self.sql();
         let id = account.clone();
         self.tx(move || {
@@ -600,11 +671,24 @@ impl Account {
         let op = url.path().trim_start_matches('/');
         let now = self.now();
         match op {
-            "nonce" => return self.nonce(account, body, now),
-            "create" => return self.create(account, body, now),
+            // Only the registry of terms calls these. They have no system or bearer route.
+            op if op.starts_with("term/") => {
+                return writer::obey(&self.state, &self.claim, || match op {
+                    "term/fence" => {
+                        writer::fence(&self.state, serde_json::from_str(body)?)?;
+                        Ok(json(200, &())?)
+                    }
+                    "term/close" => self.close(serde_json::from_str(body)?),
+                    "term/verify" => self.verify(serde_json::from_str(body)?),
+                    "term/release" => self.release(serde_json::from_str(body)?, now),
+                    _ => Err(Fail::Http(404, "unknown_op")),
+                });
+            }
+            "nonce" => return self.nonce(account, body, now).await,
+            "create" => return self.create(account, body, now).await,
             _ => {}
         }
-        if !self.created(account)? {
+        if !self.created(account).await? {
             return Err(match token {
                 Some(_) => AccessError::Unauthenticated.into(),
                 None => Fail::Http(404, "unknown_account"),
@@ -694,7 +778,7 @@ impl Account {
                 if !access::may_read(&sql, &reader, &input.request)? {
                     return Err(Fail::Http(404, "unknown_request"));
                 }
-                Ok(json(200, &status(&sql, &ledger, &input.request)?)?)
+                Ok(json(200, &status(&sql, &ledger, now, &input.request)?)?)
             }
             "cancel" => {
                 let (key, _) = caller()?;
@@ -708,13 +792,16 @@ impl Account {
                         "UPDATE request SET cancel_requested = 1 WHERE request = ?1 AND state = 'active'",
                         vec![input.request.as_str().into()],
                     )?;
-                    status(&sql, &ledger, &input.request)
+                    status(&sql, &ledger, now, &input.request)
                 })?;
                 Ok(json(200, &status)?)
             }
             "balance" => {
-                caller()?;
-                Ok(json(200, &ledger.balance()?)?)
+                let (_, reader) = caller()?;
+                Ok(json(
+                    200,
+                    &billing::shown(&sql, &ledger, now, reader.role)?,
+                )?)
             }
             "ledger/hold" => {
                 // M4's `Account::hold` for the M1 vectors: authorize, cap, hold, record spend.
@@ -768,6 +855,120 @@ impl Account {
                 Ok(json(receipt_status(&receipt), &receipt)?)
             }
             // ---- system operations: the Worker verified the caller's signature and nonce
+            "billing/owner" | "billing/preflight" if crate::synthetic(&self.env) => {
+                let command: Owner = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_billing_request"))?;
+                let at = billing::clock(now, self.controlled_clock(), command.clock_ms)?;
+                let preflight = op == "billing/preflight";
+                let view = self.tx(move || {
+                    access::billing_owner(&sql, &command.by, &command.generation)?;
+                    let reference = command.action.key().map(|key| format!("owner {key}"));
+                    billing::apply(&sql, &ledger, id, at, preflight, reference, |book, ctx| {
+                        book.owner(ctx, command)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            "billing/stripe-link" if crate::synthetic(&self.env) => {
+                let link: StripeLink = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_stripe_link"))?;
+                crate::stripe::check_route(&self.env, &link)?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("stripe {}", link.invoice));
+                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
+                        book.register_stripe(ctx, link)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            // These two operations have no system or bearer route. Only the
+            // receiver can read a registration or supply a verified delivery.
+            "stripe/link" if crate::synthetic(&self.env) => {
+                let key: String = from_wire(body.as_bytes())?;
+                let link = self.tx(move || {
+                    billing::load(&sql)?
+                        .and_then(|b| {
+                            let (link, paid) = b.stripe_purchase(&key)?;
+                            let (unpaid, since) = (b.stripe_unpaid(&key), b.stripe_returns(&key)?);
+                            let (refunds, reread) =
+                                (b.stripe_refunds(&key)?, b.has_open_refund(&key));
+                            Some((link, paid, unpaid, since, refunds, reread))
+                        })
+                        .ok_or(Fail::Http(409, "unlinked_purchase"))
+                })?;
+                Ok(json(200, &link)?)
+            }
+            "stripe/apply" if crate::synthetic(&self.env) => {
+                let (link, event, read): (StripeLink, Option<Notification>, ChargeRead) =
+                    from_wire(body.as_bytes())?;
+                let (view, refused) = self.tx(move || {
+                    let reference = match &event {
+                        Some(event) => format!("event {}", event.delivery),
+                        None => format!("charge {}", link.charge),
+                    };
+                    let mut refused = None;
+                    let view = billing::apply(
+                        &sql,
+                        &ledger,
+                        id,
+                        now,
+                        false,
+                        Some(reference),
+                        |book, ctx| {
+                            let (view, error) = book.notify_stripe(ctx, &link, event, &read)?;
+                            refused = error;
+                            Ok(view)
+                        },
+                    )?;
+                    Ok((view, refused))
+                })?;
+                // A new return is stored even when its event is refused. The refusal
+                // still has to reach the processor, so that it repeats the delivery.
+                if let Some(error) = refused {
+                    return Err(Fail::Http(409, error.code()));
+                }
+                Ok(json(200, &view)?)
+            }
+            "billing/event" if crate::synthetic(&self.env) => {
+                let event: Notification = from_wire(body.as_bytes())
+                    .map_err(|_| Fail::Http(400, "invalid_billing_request"))?;
+                if event.account != id {
+                    return Err(Fail::Http(409, "wrong_account"));
+                }
+                let at = billing::clock(now, self.controlled_clock(), event.clock_ms)?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("event {}", event.delivery));
+                    billing::apply(&sql, &ledger, id, at, false, reference, |book, ctx| {
+                        book.notify(ctx, event)
+                    })
+                })?;
+                Ok(json(200, &view)?)
+            }
+            "billing/stock" if crate::synthetic(&self.env) => {
+                let stock =
+                    self.tx(move || Ok(billing::load(&sql)?.unwrap_or_default().stock()))?;
+                Ok(json(200, &stock)?)
+            }
+            // Only the seat pool calls this. It has no system or bearer route.
+            "billing/close-checkout" if crate::synthetic(&self.env) => {
+                let (attempt, revision): (u64, u64) = from_wire(body.as_bytes())?;
+                let view = self.tx(move || {
+                    let reference = Some(format!("seats {attempt}"));
+                    billing::apply(&sql, &ledger, id, now, false, reference, |book, ctx| {
+                        book.close_checkout(ctx, revision)
+                    })
+                })?;
+                Ok(json(200, &view.stock)?)
+            }
+            "billing/report" if crate::synthetic(&self.env) => {
+                let report = self.tx(move || {
+                    billing::load(&sql)?
+                        .unwrap_or_default()
+                        .report()
+                        .map_err(|e| Fail::Http(409, e.code()))
+                })?;
+                Ok(json(200, &report)?)
+            }
             "members/add" => {
                 #[derive(Deserialize)]
                 struct In {
@@ -816,12 +1017,7 @@ impl Account {
                 Ok(json(200, &serde_json::json!({}))?)
             }
             "downgrade/check" => {
-                if !computers::guarded(&sql, &id, &ledger, now)? {
-                    return Err(Fail::Http(409, "computers_require_recovery"));
-                }
-                if !access::guarded(&sql)? {
-                    return Err(Fail::Http(409, "unsafe_downgrade"));
-                }
+                check_downgrade(&sql, &id, &ledger, now)?;
                 Ok(json(200, &serde_json::json!({ "guarded": true }))?)
             }
             "caps/member" => {
@@ -910,7 +1106,10 @@ impl Account {
                     credit: Credit,
                 }
                 let input: In = serde_json::from_str(body)?;
-                let balance = self.tx(move || Ok(ledger.credit(&input.event, &input.credit)?))?;
+                let balance = self.tx(move || {
+                    billing::require_unmanaged(&sql)?;
+                    Ok(ledger.credit(&input.event, &input.credit)?)
+                })?;
                 Ok(json(200, &balance)?)
             }
             "ledger/settle" => {
@@ -1016,20 +1215,8 @@ impl Account {
                 let plan: Plan = serde_json::from_str(body)?;
                 let limits = plan.limits().ok_or(Fail::Http(400, "unknown_plan"))?;
                 self.tx(move || {
-                    sql.exec(
-                        "INSERT INTO plan (id, seat_price, members, purchased, burst_enabled, burst_cap)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5)
-                         ON CONFLICT (id) DO UPDATE SET seat_price = excluded.seat_price, members = excluded.members,
-                           purchased = excluded.purchased, burst_enabled = excluded.burst_enabled, burst_cap = excluded.burst_cap",
-                        vec![
-                            plan.seat_price.to_string().into(),
-                            int(to_i64(plan.members)?),
-                            int(to_i64(plan.purchased)?),
-                            int(0),
-                            int(0),
-                        ],
-                    )?;
-                    access::set_allowance(&sql, plan.burst_enabled, plan.burst_cap)
+                    billing::require_unmanaged(&sql)?;
+                    set_plan(&sql, &plan)
                 })?;
                 Ok(json(200, &limits)?)
             }
@@ -1185,7 +1372,7 @@ impl Account {
                         )?;
                         to_pending(&sql, &ledger, &input.request, input.cause, now)?;
                     }
-                    status(&sql, &ledger, &input.request)
+                    status(&sql, &ledger, now, &input.request)
                 })?;
                 Ok(json(200, &status)?)
             }
@@ -1196,7 +1383,6 @@ impl Account {
     /// The alarm and a stale renewal both land here. A lease past its expiry with no
     /// dispatched attempt releases; any dispatched attempt makes it pending.
     fn recover_expired(&self) -> Result<Option<i64>, Fail> {
-        self.ensure_schema()?;
         let sql = self.sql();
         let now = self.now();
         let account: Vec<NameRow> = sql
@@ -1832,7 +2018,12 @@ fn spend_sync(
     access::sync(sql, now, request, &ledger.receipts(request)?)
 }
 
-fn status(sql: &SqlStorage, ledger: &Ledger, request: &RequestKey) -> Result<RequestStatus, Fail> {
+fn status(
+    sql: &SqlStorage,
+    ledger: &Ledger,
+    now: i64,
+    request: &RequestKey,
+) -> Result<RequestStatus, Fail> {
     let row = request_row(sql, request)?.ok_or(Fail::Http(404, "unknown_request"))?;
     let state = parse_state(&row.state)?;
     let receipts = ledger.receipts(request)?;
@@ -1868,7 +2059,7 @@ fn status(sql: &SqlStorage, ledger: &Ledger, request: &RequestKey) -> Result<Req
         forwarded: row.forwarded,
         signal_aborted: row.signal_aborted.map(|v| v != 0),
         receipts,
-        balance: ledger.balance()?,
+        balance: billing::usable(sql, ledger, now)?,
         disputed,
         debited,
         remedy,
@@ -1967,7 +2158,22 @@ fn set_state(
     Ok(())
 }
 
-fn plan(sql: &SqlStorage) -> Result<Plan, Fail> {
+pub(crate) fn set_plan(sql: &SqlStorage, plan: &Plan) -> Result<(), Fail> {
+    sql.exec(
+        "INSERT INTO plan (id, seat_price, members, purchased, burst_enabled, burst_cap)
+         VALUES (1, ?1, ?2, ?3, 0, 0)
+         ON CONFLICT (id) DO UPDATE SET seat_price = excluded.seat_price, members = excluded.members,
+           purchased = excluded.purchased, burst_enabled = 0, burst_cap = 0",
+        vec![
+            plan.seat_price.to_string().into(),
+            int(to_i64(plan.members)?),
+            int(to_i64(plan.purchased)?),
+        ],
+    )?;
+    access::set_allowance(sql, plan.burst_enabled, plan.burst_cap)
+}
+
+pub(crate) fn plan(sql: &SqlStorage) -> Result<Plan, Fail> {
     let rows: Vec<PlanRow> = sql
         .exec(
             "SELECT seat_price, CAST(members AS TEXT) AS members, CAST(purchased AS TEXT) AS purchased
@@ -2048,11 +2254,6 @@ fn statements(schema: &str) -> impl Iterator<Item = &str> {
 #[derive(Deserialize)]
 struct NameRow {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct ValueRow {
-    v: String,
 }
 
 #[derive(Deserialize)]

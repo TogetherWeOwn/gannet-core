@@ -7,6 +7,7 @@ import path from 'node:path';
 import { body, last, std, usd, pico } from './cases.mjs';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { ask, streamed } from './prompt.mjs';
 import { reply, startProvider } from './provider.mjs';
 import { CANARY, PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system, user } from './runtime.mjs';
@@ -19,15 +20,29 @@ const inventory = { accounts: [account], pots: [] };
 const question = `What is the capital of France? ${CANARY}`;
 const rt = new Runtime({ name: 'rollback', persist, port: 18817, logDir: dir });
 const provider = await startProvider(18788, undefined, SUPPLIER_KEYS);
-let token;
+let token, term = 0;
 const base = () => rt.base('direct');
 const halt = async () => { rt.kill(); await sleep(450); };
 /// The previous Worker knows no supplier key, so it gets the open supplier it was built for.
 const start = async (old, vars) => {
   rt.config = old ? previous : 'wrangler.toml';
-  rt.vars = old ? { SYSTEM_KEY } : { SYSTEM_KEY, PROMPT_KEY, ...SUPPLIER_VARS, ...vars };
+  rt.vars = old ? { SYSTEM_KEY } : { SYSTEM_KEY, WRITER_TERM: String(term), PROMPT_KEY, ...SUPPLIER_VARS, ...vars };
   provider.auth.keys = old ? null : SUPPLIER_KEYS;
   await rt.start();
+};
+/// The previous Worker writes no store that this build has closed, and this build none that the other one may have changed.
+const registry = async (op, input) => { const r = await system(base(), op, 'term', input); return { status: r.status, body: r.json }; };
+const adopt = async (all = migrate) => {
+  term += 1;
+  await start(false);
+  assert.equal((await user(base(), '/v1/balance', token, null, 'GET')).status, 503);
+  await all(path.join(persist, 'v3', 'do'), registry);
+};
+const release = async () => {
+  assert.equal((await system(base(), 'capacity/pause', 'billing', { paused: true })).status, 200);
+  await halt();
+  await adopt(adoptAll);
+  assert.deepEqual(await registry('term/release', {}), { status: 200, body: { phase: 'released', left: 0, refused: [] } });
 };
 const get = async (target) => {
   const r = await user(base(), target, token, null, 'GET');
@@ -53,7 +68,7 @@ try {
   await halt();
   step('previous Worker: a count-only request settled');
 
-  await start(false);
+  await adopt();
   assert.deepEqual(await balance(), before);
   assert.deepEqual(await receipts('counted'), counted);
   const replay = await chat(base(), account, body('counted'), { token });
@@ -70,6 +85,7 @@ try {
   assert.deepEqual(Object.values(history).map((h) => h.at(-1).status), ['settled', 'pending', 'pending']);
   const held = await balance();
   assert.equal((await guard(base(), inventory)).ready, true);
+  await release();
   await halt();
   assert.equal(scan(persist, inventory).ready, true);
   step('this build: one prompt settled, one interrupted, one over-claimed; the downgrade guard passes');
@@ -91,7 +107,7 @@ try {
   await halt();
   step('previous Worker again: same receipts, a prompt is refused with no hold, pending money stays held, count-only still works');
 
-  await start(false);
+  await adopt();
   const first = await reconcile();
   assert.deepEqual(first.map((r) => [r.request, r.result?.applied ?? r.error]).sort(), [['claim', 422], ['cut', true]]);
   assert.deepEqual((await reconcile()).map((r) => r.request), ['claim']);

@@ -19,7 +19,8 @@ import * as T7M from './members.mjs';
 import * as T5O from './owner.mjs';
 import * as Prompt from './prompt.mjs';
 import { startProvider, now } from './provider.mjs';
-import { CANARY, PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
+import { billing } from './billing.mjs';
+import { BILLING_OWNER_KEY, CANARY, PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
 
 const { values: opt } = parseArgs({
   options: {
@@ -33,7 +34,7 @@ const OUT = path.resolve(opt.out);
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 const PROVIDER_PORT = 18788;
-const BARE = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY };
+const BARE = { FIRST_BYTE_TIMEOUT_MS: '1500', CLOCK: 'controlled', SYSTEM_KEY, WEB_KEY, BILLING_OWNER_KEY };
 const VARS = { ...BARE, PROMPT_KEY, ...SUPPLIER_VARS };
 const only = opt.only ? new Set(opt.only.split(',')) : null;
 const want = (name) => !only || only.has(name);
@@ -188,6 +189,7 @@ try {
     exact.vars = VARS;
     await exact.restart();
   }
+  if (want('t8_billing')) await runCase(exact, 'direct', 't8_billing', billing, provider);
   if (want('storage_rollback')) await runCase(exact, 'direct', 'storage_rollback', (t) => C.storage_rollback(t, fs), provider);
   exact.kill();
 
@@ -240,7 +242,7 @@ fs.writeFileSync(path.join(OUT, 'provider-log.json'), JSON.stringify(provider.lo
 
 // Credentials and prompts stay out of evidence: no key this run made, no API key token and
 // no prompt may appear in a file this run wrote, the persisted SQLite files included.
-const SECRETS = [SYSTEM_KEY, WEB_KEY, PROMPT_KEY, ...Object.values(SUPPLIER_KEYS), CANARY];
+const SECRETS = [SYSTEM_KEY, WEB_KEY, BILLING_OWNER_KEY, PROMPT_KEY, ...Object.values(SUPPLIER_KEYS), CANARY];
 const TOKEN = /gnt\.[a-z0-9_-]{1,64}\.[0-9a-f]{24}\.[0-9a-f]{64}/;
 const PIECE = 2 ** 26;
 const leaks = [];
