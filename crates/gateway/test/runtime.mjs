@@ -25,6 +25,9 @@ export const SUPPLIER_VARS = Object.fromEntries(Object.entries(SUPPLIER_KEYS)
   .map(([route, key]) => [`SUPPLIER_KEY_${route.toUpperCase().replaceAll('-', '_')}`, key]));
 export const CANARY = `canary-${crypto.randomBytes(8).toString('hex')}`;
 
+/// Opens a stored file, and waits while the runtime has it locked. Without a timeout SQLite throws "database is locked".
+export const openStore = (file, options) => new DatabaseSync(file, { timeout: 5000, ...options });
+
 /// Failed replies that no test has read. A test that drops one runs without the setup it asked for, and can pass for
 /// another reason. The runner fails that case. Any other program fails at exit.
 const unread = new Set();
@@ -125,7 +128,7 @@ export class Runtime {
   persisted(sql, ...params) {
     const rows = [];
     for (const f of this.sqliteFiles()) {
-      const db = new DatabaseSync(f, { readOnly: true, readBigInts: true });
+      const db = openStore(f, { readOnly: true, readBigInts: true });
       try {
         rows.push(...db.prepare(sql).all(...params));
       } catch (e) {
@@ -140,7 +143,7 @@ export class Runtime {
   /// Changes each account's file. The runtime must be stopped.
   edit(change) {
     for (const file of this.sqliteFiles()) {
-      const db = new DatabaseSync(file);
+      const db = openStore(file);
       try {
         if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gateway_meta'").get()) change(db);
       } finally {

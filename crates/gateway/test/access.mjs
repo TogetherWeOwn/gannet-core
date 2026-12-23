@@ -1,10 +1,9 @@
 // T5 on the Worker: M4 access inside the account object, proven against local workerd,
 // the persisted SQLite rows and the synthetic supplier's own log.
 import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { CHARGE, HOLD, MODEL, X, att, body, eventKey, fund, last, minus, pico, setPlan, settleRows, state, std, until, usd } from './cases.mjs';
 import { now } from './provider.mjs';
-import { chat, provision, request, sleep, system, user } from './runtime.mjs';
+import { chat, openStore, provision, request, sleep, system, user } from './runtime.mjs';
 
 const PLAN = { seat_price: '2000.000000000000', members: 8, purchased: 8 };
 const big = (_, v) => (typeof v === 'bigint' ? String(v) : v);
@@ -38,7 +37,7 @@ function fileOf(t, acct) {
   const key = `${t.rt.persist}|${acct}`;
   if (!files.has(key)) {
     for (const f of t.rt.sqliteFiles()) {
-      const db = new DatabaseSync(f, { readOnly: true });
+      const db = openStore(f, { readOnly: true });
       try {
         if (db.prepare('SELECT account FROM account').get()?.account === acct) files.set(key, f);
       } catch {} finally {
@@ -54,7 +53,7 @@ function fileOf(t, acct) {
 function q(t, acct, sql, ...params) {
   const f = fileOf(t, acct);
   if (!f) return [];
-  const db = new DatabaseSync(f, { readOnly: true, readBigInts: true });
+  const db = openStore(f, { readOnly: true, readBigInts: true });
   try {
     return db.prepare(sql).all(...params);
   } finally {

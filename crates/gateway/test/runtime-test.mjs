@@ -1,10 +1,15 @@
-// Tests runtime.mjs itself: a failed reply that nobody reads fails the program.
+// Tests runtime.mjs itself: a failed reply that nobody reads fails the program, and a read waits for a locked file.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
+import { Runtime } from './runtime.mjs';
 
 const program = async (source) => {
   const child = spawn(process.execPath, ['--input-type=module', '-e', source], { cwd: import.meta.dirname, env: { ...process.env, NODE_TEST_CONTEXT: '' } });
@@ -33,4 +38,21 @@ test('a failed reply must be read', async (t) => {
   assert.deepEqual([good, read], [{ code: 0, err: '' }, { code: 0, err: '' }]);
   assert.equal(thrown.code, 1);
   assert.doesNotMatch(thrown.err, /never read/);
+});
+
+test('a read waits for a locked file', async (t) => {
+  const persist = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-lock-'));
+  t.after(() => fs.rmSync(persist, { recursive: true, force: true }));
+  const file = path.join(persist, 'v3', 'do', 'object.sqlite');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE entry (seq INTEGER); INSERT INTO entry VALUES (1)');
+  db.close();
+  const writer = spawn(process.execPath, ['-e', `
+    const db = new (require('node:sqlite').DatabaseSync)(${JSON.stringify(file)});
+    db.exec('BEGIN EXCLUSIVE; INSERT INTO entry VALUES (2)');
+    console.log('locked');
+    setTimeout(() => db.exec('COMMIT'), 500);`]);
+  await once(writer.stdout, 'data');
+  assert.deepEqual(new Runtime({ persist }).persisted('SELECT seq FROM entry').map((r) => r.seq), [1n, 2n]);
 });

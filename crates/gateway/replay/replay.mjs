@@ -14,10 +14,9 @@ import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { startProvider } from '../test/provider.mjs';
-import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, sleep } from '../test/runtime.mjs';
+import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, openStore, sleep } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
 import { account, digest, late, slow } from './trace.mjs';
@@ -215,7 +214,7 @@ class Shard {
     const lives = new Map(group.map((life) => [life.name, life]));
     const { totals } = this;
     for (const file of this.rt.sqliteFiles()) {
-      const db = new DatabaseSync(file, { readOnly: true, readBigInts: true });
+      const db = openStore(file, { readOnly: true, readBigInts: true });
       try {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'entry'").get()) continue;
         const name = db.prepare('SELECT account FROM account').get().account;
