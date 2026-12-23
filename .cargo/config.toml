@@ -1,0 +1,4 @@
+# Cargo names a crate's build files by its path inside the workspace, so two checkouts that share a target directory
+# also share those files, and older sources in one count as built by the other. scripts/shared-target.sh replays it.
+[build]
+build-dir = "target/build/{workspace-path-hash}"
