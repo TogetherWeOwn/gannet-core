@@ -21,6 +21,7 @@ mod relay;
 mod system;
 mod web;
 
+use std::convert::Infallible;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -42,7 +43,8 @@ use worker::{
 pub use account::Account;
 use account::{
     AbandonIn, AttemptIn, AttemptRef, Evidence, Fail, Lease, PendingCause, PendingItem,
-    ReconcileIn, Reconciled, RequestRef, RequestStatus, ReserveIn, Reserved, json, var_i64,
+    ReconcileIn, Reconciled, Renewed, RequestRef, RequestStatus, ReserveIn, Reserved, json,
+    var_i64,
 };
 pub use capacity::Capacity;
 use capacity::{AllocateIn, Allocation};
@@ -602,9 +604,11 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
         let outcome = {
             let send = Box::pin(sent.send_with_signal(&signal));
             let timeout = Box::pin(Delay::from(Duration::from_millis(first_byte_ms)));
-            match select(send, timeout).await {
-                Either::Left((result, _)) => Some(result),
-                Either::Right(_) => None,
+            let renewal = Box::pin(keep_lease(&gate, &request, epoch, faults));
+            match select(select(send, timeout), renewal).await {
+                Either::Left((Either::Left((result, _)), _)) => Some(result),
+                Either::Left((Either::Right(_), _)) => None,
+                Either::Right((never, _)) => match never {},
             }
         };
         let mut upstream = match outcome {
@@ -675,6 +679,23 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
             }),
         ),
         Err(e) => passthrough(e),
+    }
+}
+
+/// Renews the lease while a supplier owes its first byte, which may take longer than a lease.
+/// The caller drops this when the wait is over. A lost lease or a cancel shows in the caller's
+/// next operation.
+async fn keep_lease(gate: &Gate, request: &RequestKey, epoch: i64, faults: Faults) -> Infallible {
+    let every = Duration::from_millis(var_i64(&gate.env, "RENEW_MS", 1_000) as u64);
+    let lease = Lease {
+        request: request.clone(),
+        epoch,
+    };
+    loop {
+        Delay::from(every).await;
+        if !faults.stall_renewal && !faults.renew_on_chunks {
+            let _ = gate.call::<_, Renewed>("renew", &lease).await;
+        }
     }
 }
 
