@@ -44,6 +44,12 @@ jobs:
       - name: Install worker-build 0.8.7
         working-directory: crates/gateway
         run: cargo install worker-build --version 0.8.7 --locked
+      # Linux 6.16 raised the largest TCP receive buffer from 6 to 32 MiB. t3_slow_reader counts what those buffers
+      # hold as the supplier's lead, and the proxy path has three of them.
+      - name: Limit TCP receive buffers to 6 MiB
+        run: |
+          sysctl net.ipv4.tcp_rmem
+          sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 6291456"
       # Builds the exact and lossy-control Workers and runs every case, Worker T5 included,
       # and every drill against wrangler dev --local with synthetic suppliers.
       - run: crates/gateway/scripts/check.sh
