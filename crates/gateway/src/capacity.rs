@@ -662,6 +662,10 @@ impl Capacity {
             // A read needs the claim too. Another writer, a closure or a release may have ended it.
             return writer::check(&sql, self.claim.get());
         }
+        // A mistyped name must not reach the registry. No later term could explain it.
+        if !term::POOLS.iter().any(|pool| self.named(pool)) && !term::stand(&self.env) {
+            return Err(term::INVALID);
+        }
         let seats = self.seat_pool();
         let grant = writer::admit(&self.state, &self.env, "CAPACITY", stored(&sql)?).await?;
         let claim = transaction(&self.state, move || {

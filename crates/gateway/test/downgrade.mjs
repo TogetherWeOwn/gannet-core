@@ -357,8 +357,8 @@ try {
   results.old.restarted = await attempts('o2');
   const leaving = snapshot();
 
-  // A pool of another name, in a copy of the state. Neither the list nor an adoption with its true books lets it in, and
-  // so nobody is served there.
+  // A pool of another name, in a copy of the state. The list does not explain it, and an adoption with its true books is
+  // refused. So nobody is served there.
   cur.kill();
   await sleep(400);
   const odd = path.join(OUT, 'odd-pool'), other = 'acct_dg_other';
@@ -376,14 +376,14 @@ try {
   const kept = path.join(odd, 'v3', 'do'), accounts = await adoptAll(kept, registry);
   const show = async () => { const found = listing(kept), ids = (binding) => found.filter((o) => o.binding === binding).map((o) => o.id); return registry('term/inventory', { earlier_stopped: true, accounts, objects: { ACCOUNT: ids('ACCOUNT'), CAPACITY: ids('CAPACITY') } }); };
   const listed = await show();
-  const { body: { books } } = await registry('term/adopt', { binding: 'CAPACITY', name: other, books: null });
+  const { books } = listing(kept).find((o) => o.id === listed.body.unexplained?.CAPACITY?.[0]) ?? {};
   const adopted = await registry('term/adopt', { binding: 'CAPACITY', name: other, books });
   const again = await show();
   const told = await Promise.all(accounts.map((account) => system(cur.base('direct'), 'ledger/state', account, {})));
   const back = await registry('term/release', {});
   note({ listed, adopted, again, back });
   check('a pool of another name keeps the list incomplete', listed.status === 409 && listed.body.phase === 'closed' && listed.body.unexplained.CAPACITY.length === 1 && listed.body.unreconciled.length === 0, listed);
-  check('its own true books do not make it a pool of this deployment', again.status === 409 && again.body.phase === 'closed' && again.body.unnamed.some((s) => s.name === other), [adopted.status, again]);
+  check('its own true books do not make it a pool of this deployment', books?.headroom?.requests === '9' && adopted.status === 400 && adopted.body.error === 'invalid_store' && JSON.stringify(again) === JSON.stringify(listed), [adopted, again]);
   check('no account is served beside it', told.length === accounts.length && told.every((r) => r.status === 503 && r.json?.error === 'not_migrated'), told.map((r) => [r.status, r.json]));
   cur.kill();
   await sleep(400);

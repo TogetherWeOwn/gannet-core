@@ -38,6 +38,9 @@ use crate::{CallError, Gate, capacity, inventory};
 
 /// The name of the registry among the pools.
 pub const REGISTRY: &str = "term";
+/// The pools of a deployment. `term/inventory` explains no other one, so a record of one would keep
+/// every later term closed.
+pub const POOLS: [&str; 2] = [inventory::POT, capacity::POT];
 /// Two builds must not share a number.
 pub const BUILD: &str = "9cac851+term3";
 /// How many stores one call fences, compares or releases at most. The next call goes on.
@@ -49,6 +52,8 @@ const NOT_OPEN: Fail = Fail::Http(503, "term_not_open");
 const NOT_MIGRATED: Fail = Fail::Http(503, "not_migrated");
 const UNREGISTERED: Fail = Fail::Http(409, "unregistered_store");
 const UNREACHABLE: Fail = Fail::Http(503, "store_unreachable");
+/// No store of that name can be part of a deployment.
+pub const INVALID: Fail = Fail::Http(400, "invalid_store");
 
 /// `term` is the last one whose writer or message a store may still see, and 0 once the store
 /// confirmed the end of it. `admitted` is the closure whose books agreed, and 0 for a store that
@@ -100,6 +105,19 @@ struct Adoption {
     name: AccountId,
     /// What the operator expects there. Null for an object that holds nothing.
     books: Value,
+}
+
+impl Adoption {
+    /// Refuses a pool that this build does not have. Nothing may be stored for it, so this comes
+    /// before the call starts a term, takes a number or closes a store. An account can have any name.
+    fn known(self) -> Result<Self, Fail> {
+        let known = match self.binding.as_str() {
+            "ACCOUNT" => true,
+            "CAPACITY" => POOLS.contains(&self.name.as_str()),
+            _ => false,
+        };
+        known.then_some(self).ok_or(INVALID)
+    }
 }
 
 /// What the platform and the operator's own list say. Only the operator can know that no earlier
@@ -197,6 +215,12 @@ pub fn own(env: &Env) -> Result<i64, Fail> {
         .ok()
         .filter(|term| (1..=MAX_SAFE as i64).contains(term))
         .ok_or(Fail::Http(503, "invalid_term"))
+}
+
+/// Whether this is the test stand. Only that one has a controlled clock and no number, so it has
+/// nothing to migrate, and its cases may name pools of their own.
+pub fn stand(env: &Env) -> bool {
+    crate::synthetic(env) && controlled_clock(env) && env.var("WRITER_TERM").is_err()
 }
 
 fn gate(env: &Env, binding: &str, name: &str) -> Result<Gate, Fail> {
@@ -319,7 +343,7 @@ pub async fn serve(state: &State, env: &Env, op: &str, body: &str) -> Result<Res
             Ok(json(200, &registry.turn(|_, now| Ok(now))?)?)
         }
         "term/adopt" => {
-            let input = from_wire(body.as_bytes())?;
+            let input = from_wire::<Adoption>(body.as_bytes())?.known()?;
             let registry = own()?;
             registry.fence().await?;
             registry.adopt(input).await
@@ -435,11 +459,7 @@ impl Registry<'_> {
     ) -> Result<T, Fail> {
         let sql = self.state.storage().sql();
         let (term, build) = (self.term, self.build.clone());
-        // Only the test stand has a controlled clock. Without a number it has nothing to migrate.
-        let stand = crate::synthetic(self.env)
-            && controlled_clock(self.env)
-            && self.env.var("WRITER_TERM").is_err();
-        let first = if stand { "open" } else { "closed" };
+        let first = if stand(self.env) { "open" } else { "closed" };
         transaction(self.state, move || {
             let now = enter(&sql, term, &build, first)?;
             f(&sql, now)
@@ -511,11 +531,6 @@ impl Registry<'_> {
             books,
         } = input;
         let name = name.as_str().to_owned();
-        if !["ACCOUNT", "CAPACITY"].contains(&binding.as_str())
-            || (binding == "CAPACITY" && name == REGISTRY)
-        {
-            return Err(Fail::Http(400, "invalid_store"));
-        }
         let order = self.turn({
             let (binding, name) = (binding.clone(), name.clone());
             move |sql, now| {
@@ -684,7 +699,7 @@ impl Registry<'_> {
             for name in &listing.accounts {
                 records.insert(("ACCOUNT".into(), name.as_str().into()), false);
             }
-            for pool in [inventory::POT, capacity::POT] {
+            for pool in POOLS {
                 records.insert(("CAPACITY".into(), pool.into()), false);
             }
             let mut unnamed = Vec::new();

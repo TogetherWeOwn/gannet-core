@@ -1480,6 +1480,68 @@ async function gated(makeOwner) {
   } finally { await rt.close(); }
 }
 
+// An operator mistypes the name of a pool. The listing could never explain a record of it, so nothing is
+// stored for it, and the right call goes on at once. A record that is there already keeps every number
+// closed, until the registry and that pool are back at a moment before it.
+async function mistyped(makeOwner) {
+  const row = { ...wallet, tag: 'mistyped' }, account = accountFor(row), rt = runtime(plans.map(p => p.tier), [account]);
+  const adopt = (name, books, status) => rt.system('term', 'term/adopt', { binding: 'CAPACITY', name, books }, status), registry = () => rt.system('term', 'term/open');
+  const closed = async why => { for (const target of ['/v1/balance', '/v1/computers']) assert.equal((await rt.user(account, target, undefined, 503)).error, 'not_migrated', why); };
+  const pool = { headroom: null, proof: null, revoked: '0', allocations: '0', allocated: '0' };
+  // Each of these is refused, and no row of any object is another one afterwards.
+  const refused = async (why, calls) => {
+    const before = await rt.everything();
+    for (const call of calls) assert.equal((await call()).error, 'invalid_store', why);
+    assert.deepEqual(await rt.everything(), before, why);
+  };
+  const adoptions = ['biling', 'bursts', 'term', account].flatMap(name => [pool, null].map(books => () => adopt(name, books, 400)));
+  try {
+    await rt.start();
+    const paid = await begin(rt, row, makeOwner);
+    await pay(rt, paid);
+    await rt.user(account, '/v1/balance');
+    await rt.reopen('save');
+    // Without a number this is the test stand, and only that one may start a pool of another name. It
+    // leaves the record that an earlier revision left everywhere.
+    await rt.system('biling', 'capacity/guard');
+    for (const number of [2, 3]) {
+      await rt.deploy(number);
+      await rt.adopt();
+      const report = await rt.inventory([account], 409);
+      assert.deepEqual([report.phase, report.complete, report.unnamed], ['closed', false, [{ binding: 'CAPACITY', name: 'biling' }]]);
+      await refused('a record that is there', adoptions);
+      await closed('a record that is there');
+    }
+    // The higher number comes first. The older registry has fewer closures than the stores.
+    await rt.deploy(4);
+    assert.equal((await registry()).phase, 'closed');
+    await rt.rewind('biling');
+    assert.equal((await registry()).phase, 'closed');
+    await closed('put back');
+    assert.equal((await adopt('burst', null, 503)).error, 'closure_superseded');
+    await rt.migrate();
+    await paid.compare('paid', true);
+
+    await refused('a pool of another name while accounts are served', [['capacity/guard', {}], ['capacity/pause', { paused: true }], ['capacity/state', {}]].map(([op, body]) => () => rt.system('biling', op, body, 400)));
+    await refused('an adoption while accounts are served', adoptions);
+    await paid.compare('paid', true);
+    // The first call of a number does not even start it.
+    await rt.deploy(5);
+    await refused('the first call of a number', adoptions);
+    assert.deepEqual([(await registry()).phase, (await registry()).term], ['closed', 5]);
+    await refused('nothing is adopted yet', adoptions);
+    await rt.adopt();
+    await refused('everything is adopted', adoptions);
+    await closed('everything is adopted');
+    assert.equal((await rt.inventory([account])).phase, 'open');
+    await paid.compare('paid', true);
+    await rt.deploy(6);
+    await rt.migrate();
+    await paid.compare('paid', true);
+    console.log('M7 mistyped pools stored nothing before, during and after a take-over, and the right names went on under the same number. An older record of one kept two numbers closed until the registry and the pool were put back');
+  } finally { await rt.close(); }
+}
+
 // A replaced Worker still runs, and calls that began before the switch reach its objects. Only the
 // Worker that claimed a store last may change it.
 async function replaced(makeOwner) {
@@ -1597,6 +1659,7 @@ export async function runPaired(makeOwner) {
   await migrated(makeOwner);
   await overtaken(makeOwner);
   await gated(makeOwner);
+  await mistyped(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

@@ -1,7 +1,7 @@
 // Private in-process gateway. The only processor binding is a read-only record map.
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -267,6 +267,31 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     await start();
     return objects;
   }
+  // Every stored object with all of its rows, also the registry and the writers. Only the nonces of
+  // signed calls are left out.
+  async function everything() {
+    await stop();
+    const objects = {};
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => /[0-9a-f]{64}\.sqlite$/.test(f))) {
+      const db = new DatabaseSync(join(storage, file), { readBigInts: true });
+      try {
+        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all().map(t => t.name).filter(t => !/^(_cf_|system_nonce)/.test(t));
+        if (tables.length) objects[file] = Object.fromEntries(tables.map(t => [t, db.prepare('SELECT * FROM ' + t).all()]));
+      } finally { db.close(); }
+    }
+    await start();
+    return objects;
+  }
+  // Puts the registry back to the last checkpoint, and with it a pool that held nothing then.
+  async function rewind(pool) {
+    const pools = await mf.getDurableObjectNamespace('CAPACITY', 'gannet-gateway');
+    const [registry, undone] = ['term', pool].map(name => join('do', 'gannet-gateway-Capacity', pools.idFromName(name) + '.sqlite'));
+    await stop();
+    assert.deepEqual([backup, storage].map(at => [registry, undone].map(file => existsSync(join(at, file)))), [[true, false], [true, true]]);
+    for (const file of [registry, undone]) for (const rest of ['', '-wal', '-shm']) rmSync(join(storage, file + rest), { force: true });
+    for (const rest of ['', '-wal']) if (existsSync(join(backup, registry + rest))) cpSync(join(backup, registry + rest), join(storage, registry + rest));
+    await start();
+  }
   async function close() {
     try { await stop(); } finally { if (!beside) rmSync(root, { recursive: true, force: true }); }
     assert.equal(egress, 0);
@@ -346,5 +371,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, deploy, forget, forge, copy, adopt, migrate, inventory, closed, stored, close, system, web, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, deploy, forget, forge, copy, adopt, migrate, inventory, closed, stored, everything, rewind, close, system, web, user, owner, publish, send, records };
 }
