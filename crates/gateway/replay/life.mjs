@@ -3,6 +3,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { call, chat, get, provision, sleep, system } from '../test/runtime.mjs';
 import { Account, MODELS, eventOf, priceLines, text, usd } from './oracle.mjs';
+import { due } from './proof.mjs';
 
 const ROUTES = { 'deepseek-v4.1-flash-1214': ['syn-a', 'syn-b'], 'qwen3.8-27b': ['syn-qa', 'syn-qb'] };
 const START_LIMITS = [[60, 2, 3], [3_600, 8, 6], [86_400, 24, 6]]; // The $100 plan: seconds, starts, and how far a paid burst goes.
@@ -10,9 +11,6 @@ const CAUSES = { silent: 'missing_usage', died: 'stream_broken', over: 'stream_b
   wrong_model: 'substitution', gone: 'client_gone', cancel: 'cancelled' };
 const HANG = 3_600_000;
 const FIRST_BYTE_MS = 10_000; // How long Core waits for a supplier's first byte.
-const RENEW_MS = 1_000; // How long the writer of a stream waits before it renews its lease.
-/// For this part of a lease the machine can work normally and a healthy writer can still come too late.
-const IDLE = 1 / 3;
 /// What a difference says when the driver itself gave up on an account.
 export const STOPPED = 'the driver stopped';
 
@@ -142,7 +140,7 @@ export class Life {
 
   async send(ask, { scenario = {}, ...options } = {}) {
     this.shard.count.chat_calls += 1;
-    const headers = this.trace.plan.pot ? { 'x-synthetic-pot': this.pot } : {};
+    const headers = { 'x-replay-account': this.name, ...(this.trace.plan.pot && { 'x-synthetic-pot': this.pot }) };
     const began = performance.now();
     try {
       const answer = await chat(this.base, this.name, JSON.parse(ask.body), { clock: ask.clock, headers, scenario, ...options });
@@ -365,7 +363,7 @@ export class Life {
     const { state, cause, attempts } = (await this.status(ask.key)).json;
     if (!told && state !== 'active' && state !== 'released' && cause !== 'lease_expired') return null;
     if (left) for (let i = 0; i < 30 && !(answer.late = await this.lateOf(ask)); i++) await sleep(200);
-    if (!this.stoodStill(step, answer)) return null;
+    if (!this.excused(ask, step, answer)) return null;
     const request = this.book.requests.get(ask.key);
     const seen = [1, 2].map((n) => this.seen(`${ask.key}#${n}`));
     const asked = seen.filter((events) => events.length).length;
@@ -387,16 +385,16 @@ export class Life {
     return JSON.parse((await get(`${this.base}/late`, 60_000)).text).find((l) => l.account === this.name && l.request === key);
   }
 
-  /// Whether the machine is why this operation came too late. A slow Worker is late as well, so the time that passed proves
-  /// nothing. From the start of this lease until the operation was over, the machine must have stood still for all but the time
-  /// that a healthy writer needs. A stop at another time, or one that is shorter than the delay, excuses nothing.
-  stoodStill(step, { late, lines }) {
+  /// Whether a correct Worker would have lost this lease as well, by `proof.mjs`. A slow Worker is no excuse, and neither is a stop
+  /// that a correct one would have survived.
+  excused({ key }, step, { late }) {
     if (!late) return false;
-    const from = late.ends - this.shard.lease;
-    const idle = this.shard.idle(from, late.over, late.held);
-    const needs = this.shard.lease * IDLE + (lines[0]?.type === 'accepted' ? RENEW_MS : 0) + (this.scenario(step)['*'].hang_ms ?? 0);
-    if (idle > needs) this.differ('lost lease', `at most ${needs} ms without a standstill`, `${late.op} after ${late.over - from} ms, ${idle} ms without a standstill`);
-    return idle <= needs;
+    const { op, ends, over, attempts, renewed, gone, held } = late;
+    const from = ends - this.shard.lease;
+    const said = this.provider.log.filter((e) => e.attempt === `${this.name}/${key}#${attempts}` && e.ev !== 'close');
+    const correct = due(this.shard.beats, { op, from, renewed, attempts, supplier: said.at(-1)?.t, gone, held: held?.to, pot: !!this.trace.plan.pot, stalls: this.scenario(step)['*'].hang_ms });
+    if (correct < ends) this.differ('lost lease', `${op} within ${Math.round(correct - from)} ms, as from a correct Worker`, `${op} after ${over - from} ms`);
+    return correct >= ends;
   }
 
   /// What the supplier logged about one attempt.
@@ -545,7 +543,7 @@ export class Life {
     const answers = await Promise.all(asks.map((ask, i) => this.send(ask, { scenario: this.scenario(chats[i]) })));
     const events = [];
     const waiting = [];
-    const late = answers.map((a, i) => saysLost(a) && this.stoodStill(chats[i], a));
+    const late = answers.map((a, i) => saysLost(a) && this.excused(asks[i], chats[i], a));
     if (late.includes(true)) await this.recover(asks[0]);
     const stored = await Promise.all(asks.map((ask, i) => late[i] && this.status(ask.key).then((r) => r.json.receipts)));
     answers.forEach((answer, i) => {

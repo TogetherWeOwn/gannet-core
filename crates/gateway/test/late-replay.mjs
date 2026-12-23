@@ -71,9 +71,10 @@ test('a client that left and that the Worker forgot is a difference', () => {
   }
 });
 
-// A Worker that waits 4 s before an operation loses its lease on a healthy machine. That is its own fault, in each operation.
-// A stop of 1.5 s at the same time is too short to be the reason, also together with the second that a stream waits to renew.
-for (const [name, ...options] of [['a slow Worker is a difference in every account'], ['a stop of the machine does not hide a slow Worker', '--stop', '1500']]) {
+// A Worker that waits 3.5 s before an operation loses its lease on a healthy machine. That is its own fault, in each operation.
+// A stop of 1.7 s at the same time is too short to be the reason, also together with the second that a stream waits to renew. A
+// client that left once was excused by that second, although its `abandon` has nothing to wait for. `lease-proof.mjs` has exact times.
+for (const [name, ...options] of [['a slow Worker is a difference in every account'], ['a stop of the machine does not hide a slow Worker', '--stop', '1700']]) {
   test(name, () => {
     const accounts = slow();
     const races = accounts.filter((a) => a.steps.some((s) => s.op === 'race')).length;

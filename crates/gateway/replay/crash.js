@@ -4,10 +4,10 @@
 // runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there. `lateN` holds the
 // operation on attempt N until its lease has ended, and holds the alarm until the operation is over. `laterN` holds it
 // until the alarm has ended the request, or for a minute. `/held` lists what was held, from the call and the stored row and not
-// from the key. `slowN` delays the operation on attempt N by 4 s, as a slow Worker would, and nothing says so. `/late` lists
-// each operation of a writer that ended after its lease, with or without a hold. `/beat` answers at once. With
-// `MISSING_ABANDON`, no `abandon` of a client that left arrives. With `WRONG_REPLIES`, the client gets a wrong reply to each
-// lost lease. Core and its store do not change.
+// from the key. `slowN` delays the operation on attempt N by 3.5 s, as a slow Worker would, and nothing says so. `/late` lists
+// each operation of a writer that ended after its lease, with or without a hold, and what that writer had done and waited for.
+// `/beat` answers at once. With `MISSING_ABANDON`, no `abandon` of a client that left arrives. With `WRONG_REPLIES`, the client
+// gets a wrong reply to each lost lease. Core and its store do not change.
 import Gateway, { Account as Built } from '../build/index.js';
 
 export * from '../build/index.js';
@@ -17,8 +17,14 @@ export default class extends Gateway {
     if (pathname === '/held') return Response.json(held);
     if (pathname === '/late') return Response.json(late);
     if (pathname === '/beat') return new Response();
-    if (pathname !== '/v1/chat' || this.env.WRONG_REPLIES !== '1') return super.fetch(request);
-    const wrong = WRONG[(await request.clone().json()).request.split('!')[1]];
+    if (pathname !== '/v1/chat') return super.fetch(request);
+    const chat = request.clone().json();
+    request.signal.addEventListener('abort', async () => {
+      const found = Date.now();
+      gone.set(`${request.headers.get('x-replay-account')} ${(await chat).request}`, found);
+    });
+    if (this.env.WRONG_REPLIES !== '1') return super.fetch(request);
+    const wrong = WRONG[(await chat).request.split('!')[1]];
     const right = await super.fetch(request);
     // To rewrite a stream takes all of it, and then no client could leave in the middle.
     if (!wrong || (right.status === 200 && wrong === WRONG['abandon.later'])) return right;
@@ -55,9 +61,13 @@ const WRONG = {
 
 const held = [];
 const late = [];
+/// When the runtime found that the client of a request had left, by account and request.
+const gone = new Map();
+/// Requests whose lease started again with a renewal.
+const renewed = new Set();
 /// What the writer of a request can ask for. Each needs the lease.
 const WRITES = ['attempt', 'attempt/refused', 'settle', 'release', 'abandon', 'renew'];
-const SLOW_MS = 4_000;
+const SLOW_MS = 3_500;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const done = new Set();
 /// What happens in the next transaction of each storage.
@@ -160,7 +170,11 @@ export const Account = new Proxy(Built, {
         } finally {
           // A renewal in time moves the end of the lease, so this holds only if the operation came too late.
           const { ends } = (WRITES.includes(op) && row(input.request)) || {};
-          if (ends < Date.now()) late.push({ ...call, ends, over: Date.now() });
+          const id = `${call.account} ${call.request}`;
+          if (ends < Date.now()) {
+            const [{ attempts }] = storage.sql.exec('SELECT COUNT(*) AS attempts FROM attempt WHERE request = ?', input.request).toArray();
+            late.push({ ...call, ends, over: Date.now(), attempts, renewed: renewed.has(id), gone: input.cause === 'client_gone' ? gone.get(id) : undefined });
+          } else if (op === 'renew') renewed.add(id);
         }
       }, call);
     };

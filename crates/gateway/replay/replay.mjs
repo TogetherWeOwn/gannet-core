@@ -9,7 +9,7 @@
 // for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
 // setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
 // `--missing-abandon` makes the Worker forget each client that leaves. `--slow` plays one account for each operation, and the
-// Worker waits 4 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
+// Worker waits 3.5 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -25,10 +25,9 @@ import { account, digest, late, slow } from './trace.mjs';
 /// At most this many accounts use one runtime at the same time. Its power fails halfway and at the end. Then their files are
 /// compared and deleted, and the next group starts, so a longer replay needs no more memory.
 const GROUP = 64;
-/// A request that does nothing goes to the runtime this often. If its answer takes longer than STILL_MS, the machine stood still.
-/// A machine that is only busy takes up to about 250 ms, and that must not excuse a slow Worker.
+/// A request that does nothing goes to the runtime this often, and the replay keeps its times for so long.
 const BEAT_MS = 25;
-const STILL_MS = 400;
+const KEPT_MS = 120_000;
 /// How long the runtime works before each stop of `--stop`. With `--slow`, the first stop is in the middle of each delay. The
 /// second comes after all of them, as it could hold back an alarm until Core has taken the operation.
 const WORKS_MS = 1_500;
@@ -76,7 +75,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: new Set() });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [] });
   }
 
   differ(difference) {
@@ -113,34 +112,19 @@ class Shard {
     if (Number(opt.stop)) this.freeze(Number(opt.stop));
   }
 
-  /// Finds each time in which the machine stood still, for this process or for the runtime.
+  /// Measures how long a request without any work takes, all the time. A stop of this process counts too: the next one is late.
   beat() {
-    let due = Date.now();
+    let planned = Date.now();
     setInterval(() => {
-      const beat = { from: Math.min(due, Date.now()), to: null };
-      due = Date.now() + BEAT_MS;
-      this.beats.add(beat);
-      const end = (answered) => {
-        beat.to = Date.now();
-        if (!answered || beat.to - beat.from <= STILL_MS) this.beats.delete(beat);
-      };
-      get(`${this.rt.base('direct')}/beat`, 60_000).then(() => end(true), () => end(false));
+      const beat = { from: Math.min(planned, Date.now()), to: null };
+      planned = Date.now() + BEAT_MS;
+      this.beats.push(beat);
+      while (this.beats[0].from < beat.from - KEPT_MS) this.beats.shift();
+      get(`${this.rt.base('direct')}/beat`, 60_000).then(() => (beat.to = Date.now()), () => {
+        // This runtime was killed.
+        if (this.beats.includes(beat)) this.beats.splice(this.beats.indexOf(beat), 1);
+      });
     }, BEAT_MS);
-  }
-
-  /// For how many milliseconds between two times the machine did not stand still, and the test did not hold the request.
-  idle(from, to, held) {
-    const now = Date.now();
-    const stops = [...this.beats].map((b) => ({ from: b.from, to: b.to ?? now })).filter((b) => b.to - b.from > STILL_MS);
-    let idle = 0;
-    let at = from;
-    for (const stop of [...stops, ...(held ? [held] : [])].sort((a, b) => a.from - b.from)) {
-      if (stop.to <= at) continue;
-      if (stop.from >= to) break;
-      idle += Math.max(0, stop.from - at);
-      at = stop.to;
-    }
-    return idle + Math.max(0, to - at);
   }
 
   async freeze(ms) {
