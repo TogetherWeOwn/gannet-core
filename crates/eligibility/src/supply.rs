@@ -45,6 +45,10 @@ pub enum RouteCheck {
     ExactVersion,
     Capabilities,
     Context,
+    /// Verified by evidence that the published text describes what this route does with data, that
+    /// promised deletion works on it and that the supplier's terms are met. No named person has to
+    /// pass it. The same evidence serves every sale that counts this route for this pool and
+    /// service, and never another route.
     Privacy,
     Isolation,
     Region,

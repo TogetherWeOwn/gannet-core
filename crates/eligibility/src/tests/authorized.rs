@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::common::*;
-use super::{Live, NOW, proven};
+use super::{Live, NOW, proven, trusted};
 use crate::book::{Decision, Sale, SalesBook, Snapshot};
 use crate::evidence::{Basis, Evidence};
 use crate::launch::LaunchCheck;
@@ -314,6 +314,47 @@ fn authorization_a_trusted_refutation_outweighs_a_supporting_record() {
         preview_with(records, &usd20(), &world),
         Decision::Authorized
     );
+}
+
+/// One set of records decides two sales. Each privacy record serves both, and only for its scope.
+#[test]
+fn authorization_the_same_privacy_records_serve_every_sale_in_their_scope() {
+    let world = two_route_world(LIVE);
+    let mut records = proven(&SalesBook::default(), &usd100(), &world);
+    records.push(trusted(Claim::Tier(Tier::Usd20), Verdict::Supports));
+    let sales = [usd20(), sale("syn-buyer-2", Tier::Usd100, 1)];
+    for sale in &sales {
+        let decision = preview_with(records.clone(), sale, &world);
+        assert_eq!(decision, Decision::Authorized, "{}", sale.tier);
+    }
+
+    let privacy: Vec<usize> = (0..records.len())
+        .filter(|&i| {
+            matches!(
+                records[i].claim,
+                Claim::Launch(LaunchCheck::Privacy)
+                    | Claim::Route {
+                        check: RouteCheck::Privacy,
+                        ..
+                    }
+            )
+        })
+        .collect();
+    assert_eq!(privacy.len(), 5, "the launch and four routes");
+    for &i in &privacy {
+        let claim = &records[i].claim;
+        // The records for the other routes and the launch stay, and none of them stands in.
+        let mut missing = records.clone();
+        missing.remove(i);
+        let mut refuted = records.clone();
+        refuted[i].verdict = Verdict::Refutes;
+        for sale in &sales {
+            let decision = preview_with(missing.clone(), sale, &world);
+            assert_record_problem(&decision, claim, RecordProblem::Absent);
+            let decision = preview_with(refuted.clone(), sale, &world);
+            assert_record_problem(&decision, claim, RecordProblem::Refuted);
+        }
+    }
 }
 
 #[test]

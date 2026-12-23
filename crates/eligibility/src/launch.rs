@@ -8,6 +8,10 @@ pub enum LaunchCheck {
     PriceDisclosure,
     ProcessingApproval,
     SalesTerms,
+    /// Verified by evidence that the published text describes what the product does with data,
+    /// that promised deletion works and that platform terms are met. No named person has to pass
+    /// it. The same evidence serves every sale it covers, and missing or refuted evidence holds
+    /// each of them.
     Privacy,
     Support,
     Rollback,
