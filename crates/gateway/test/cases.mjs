@@ -175,6 +175,14 @@ export async function last_credit_race(t) {
     const ck = (name, ok, observed) => per[i].checks.push({ name, pass: !!ok, observed });
     const r = await call(t.base(), '/system/ledger/settle', f.acct, { request: f.winner, event: `${f.winner}-done`, usage: { tokens: { input: 0, output: 0, cached: 1 } } });
     ck('settle replay after restart is byte-identical', r.text === f.receipt, r.text === f.receipt ? 'identical' : r.text);
+    // A used event key answers for itself, whatever the request it now names has become.
+    const used = { event: `${f.winner}-done`, usage: { tokens: { input: 0, output: 0, cached: 1 } } };
+    const reused = await Promise.all([
+      call(t.base(), '/system/ledger/settle', f.acct, { ...used, request: f.loserReq }),
+      call(t.base(), '/system/ledger/release', f.acct, { request: f.loserReq, event: used.event }),
+      call(t.base(), '/system/ledger/settle', f.acct, { ...used, request: f.winner, usage: { tokens: { input: 0, output: 0, cached: 10 ** 13 } } }),
+    ]);
+    ck('its settle key conflicts on the denied request and on usage over the hold', reused.every((x) => x.status === 409 && x.json?.error === 'conflict'), reused.map((x) => [x.status, x.json?.error ?? x.json?.status]));
     const again = await call(t.base(), '/v1/ledger/hold', f.acct, { request: f.loserReq, item: { kind: 'model', model: MODEL }, max: per[i].credit });
     ck('the losing hold replays as the same denial', again.status === 402 && again.text === f.loser, again.status);
     const s = await state(t, f.acct);
