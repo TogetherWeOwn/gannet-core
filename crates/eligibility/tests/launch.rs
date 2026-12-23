@@ -171,3 +171,29 @@ fn t13_every_required_launch_check_holds_when_missing() {
         }
     }
 }
+
+#[test]
+fn t13_the_same_privacy_evidence_serves_every_tier_and_a_gap_in_it_holds_every_tier() {
+    let verified = full_world();
+    let mut missing = verified.clone();
+    missing.launch.remove(&LaunchCheck::Privacy);
+    let mut refuted = verified.clone();
+    refuted
+        .launch
+        .insert(LaunchCheck::Privacy, Evidence::Refuted);
+    let check = LaunchCheck::Privacy;
+    for tier in Tier::ALL {
+        let decision = preview(tier, &verified);
+        assert!(qualified(&decision), "{tier}: {decision}");
+        assert_eq!(
+            held_reasons(&preview(tier, &missing)),
+            [Reason::LaunchCheckMissing { check }],
+            "{tier}"
+        );
+        assert_eq!(
+            held_reasons(&preview(tier, &refuted)),
+            [Reason::LaunchCheckRefuted { check }],
+            "{tier}"
+        );
+    }
+}
