@@ -13,8 +13,9 @@ Build the Worker first, as `scripts/check.sh` does.
 ```sh
 node replay/replay.mjs                                  # 4,000 requests, about a minute
 node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
-node replay/planted.mjs                                 # builds the copy, then tries 24 errors
+node replay/planted.mjs                                 # builds the copy, then tries 27 errors
 node replay/replay.mjs --late --shards 1                # one account for each operation that is held past its lease
+node replay/replay.mjs --slow --shards 1                # the same for a Worker that is slow itself: this must fail
 ```
 
 The last line says `PASS` or `FAIL`. `target/replay/report.json` has the counts, the first differences, the cases that this run did not reach, and `trace`, a hash of the input. Two builds that print the same `trace` got the same customers. `--build DIR` chooses the build to test, so one checkout can replay an earlier Worker. `--seed` makes other customers.
@@ -23,7 +24,15 @@ A run of 100,000 requests or more also fails if it did not reach every case in `
 
 Set `--state` to a folder in memory, such as `/dev/shm/replay`, for a large run. Each request opens several local connections. If the report has `standstills in ms`, the machine stopped answering, and the differences after that moment prove nothing. The usual cause is a full connection table: look for `nf_conntrack: table full` in `dmesg` and raise `net.netfilter.nf_conntrack_max`.
 
-A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. An alarm may already have given the hold back or marked it pending. The replay accepts this only from a request that took at least as long as a lease, by the client's clock, and it compares the whole reply. What the last supplier did decides which reply is right:
+A machine that shares its cores or has a slow disk can also stop for a few seconds. A healthy request then loses its lease of 3 seconds, and Core rightly treats it as dead. An alarm may already have given the hold back or marked it pending. A slow Worker loses its lease as well, and that is an error. So the time that a request took proves nothing, and neither does an operation that came late. The replay needs proof for each request:
+
+- The account object names the first operation that came after this lease had ended, and when it was over.
+- Every 25 ms the replay sends a request that does nothing, `/beat`. While the answer takes more than 100 ms, the machine stands still.
+- From the start of the lease until that operation was over, the machine must have stood still for all but 500 ms. A stream gets 1 second more, because its writer waits that long before it renews. For a supplier that stalls on purpose, and for a hold of `--late`, their own time counts too.
+
+So a stop at another time excuses nothing, and neither does one that is shorter than the Worker's own delay. Without this proof the replay reports `lost lease`, and then compares the request as on any other machine.
+
+With the proof, it compares the whole reply. What the last supplier did decides which reply is right:
 
 | The last supplier | The only right reply |
 | --- | --- |
@@ -31,11 +40,13 @@ A machine that shares its cores or has a slow disk can also stop for a few secon
 | gave no clear answer, or none within 10 seconds | `502` with the stored `pending` status |
 | sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status |
 
-A client that left sees no reply and can't say how long its request took. The Worker must then tell Core, with an `abandon`, unless Core refuses a renewal first. The replay accepts a lost lease only if the account object saw one of the two after the lease had ended. If neither came, the Worker forgot the client, and that is a difference.
+A client that left sees no reply. The Worker must then tell Core, with an `abandon`, unless Core refuses a renewal first. The replay accepts a lost lease only if one of the two came, and with the same proof. If neither came, the Worker forgot the client, and that is a difference.
 
 The replay then works out the hold, balance and rows that must follow, and counts the request as `lease lost on a slow machine`.
 
 `--late` makes this happen in each operation, once before the alarm and once after it, with one account for each case. Each account also sends the credits, and for a burst the chats, that its case needs, and a healthy request after it. Core still takes an `abandon` before the alarm, so that request must end as if it was in time. One more account has a client that just leaves. The account object reports what it held: the operation, the attempt, the stored state, and whether the alarm had ended the request. Before the alarm, `crash.js` keeps the alarm waiting. After it, the operation waits for that alarm, but for a minute at most. If no alarm came, the account object reports that, and the run fails. The report has one line for each account in `count.held`. If the machine stood still before a request came as far as its operation, the run fails with `lost before its hold` and proves nothing. `test/late-replay.mjs` then repeats it up to two times. It also runs `--late --wrong-replies`, where the client gets a wrong reply to each lost lease while Core and its store stay right. Every account that gets such a reply must then differ in it and in nothing else. With `--late --missing-abandon`, no `abandon` of a client that left arrives, and each of those accounts must differ.
+
+`--slow` has one account for each operation that can lose a lease, and the Worker waits 4 seconds before it. Each account must differ. `--stop MS` freezes the whole runtime for so long, again and again, with 1.5 seconds between two stops. `test/late-replay.mjs` runs both sides: with stops of 1.8 seconds each slow account must still differ, and with stops of 3.5 seconds a correct Worker loses leases and nothing may differ.
 
 For a large run, use one shard for every two cores and `--lease-ms 8000`. This changes how long Core waits for a dead request. It changes no check. Keep it below 9,000, because Core gives up on a silent supplier after 10 seconds.
 
@@ -48,6 +59,7 @@ For a large run, use one shard for every two cores and `--lease-ms 8000`. This c
 | Balances, holds, charges, prices, bands, refusals | `oracle.mjs`, in whole picodollars | imports code or a constant from Core |
 | The order of requests that race | Core, by the sequence on its receipts | decides an amount |
 | Which operation came after its lease ended | Core, by the attempts it stored, which the supplier's log must confirm | decides an amount |
+| Whether the machine is why it came late | the replay's own clock and `/beat`, which `crash.js` answers without the Worker | asks the Worker |
 | Comparing the two | `life.mjs` for answers, `replay.mjs` for stored rows | corrects either side |
 
 The oracle's prices come from the approved price list `2026-12-18`, typed in again by hand. It uses `BigInt` only. A race has no order until Core answers, so the replay takes the order from the receipts and then checks that each amount fits it. A refusal in a race must have been right at some moment of that race.
@@ -67,6 +79,9 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 - Snapshots, forks, kept machines and lost stops of computers. `test/computers.mjs` has those.
 - Teams with several members and their own caps. `test/members.mjs` has those.
 - Corrections, which only the native ledger in `src/ledger.rs` has.
+- A slow Worker on a machine that stands still at the same time. If the stops cover all but 500 ms of its delay, or all but 1.5 seconds in a stream, the delay hides. A correct Worker would mostly have lost that lease too. Other requests in the run can still show it, and a run without a lost lease has nothing to hide.
+- A Worker that blocks the whole runtime, as in an endless loop. `/beat` then gets no answer either, so this looks like a machine that stands still.
+- A delay that costs no lease. A `settle` that is 4 seconds late still settles, because the stream keeps its lease. So does an `abandon` that comes before the alarm.
 - A crash inside the pot that lends burst capacity.
 - A change of prices. There is one price version.
 - Data from an older Worker. Every account starts empty. `test/denied-rollback.mjs` has denials from before an upgrade.

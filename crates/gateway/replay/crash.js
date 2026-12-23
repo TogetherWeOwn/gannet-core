@@ -4,7 +4,8 @@
 // runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there. `lateN` holds the
 // operation on attempt N until its lease has ended, and holds the alarm until the operation is over. `laterN` holds it
 // until the alarm has ended the request, or for a minute. `/held` lists what was held, from the call and the stored row and not
-// from the key. `/late` lists each `abandon` and `renew` that came after its lease had ended, with or without a hold. With
+// from the key. `slowN` delays the operation on attempt N by 4 s, as a slow Worker would, and nothing says so. `/late` lists
+// each operation of a writer that ended after its lease, with or without a hold. `/beat` answers at once. With
 // `MISSING_ABANDON`, no `abandon` of a client that left arrives. With `WRONG_REPLIES`, the client gets a wrong reply to each
 // lost lease. Core and its store do not change.
 import Gateway, { Account as Built } from '../build/index.js';
@@ -15,6 +16,7 @@ export default class extends Gateway {
     const { pathname } = new URL(request.url);
     if (pathname === '/held') return Response.json(held);
     if (pathname === '/late') return Response.json(late);
+    if (pathname === '/beat') return new Response();
     if (pathname !== '/v1/chat' || this.env.WRONG_REPLIES !== '1') return super.fetch(request);
     const wrong = WRONG[(await request.clone().json()).request.split('!')[1]];
     const right = await super.fetch(request);
@@ -53,6 +55,10 @@ const WRONG = {
 
 const held = [];
 const late = [];
+/// What the writer of a request can ask for. Each needs the lease.
+const WRITES = ['attempt', 'attempt/refused', 'settle', 'release', 'abandon', 'renew'];
+const SLOW_MS = 4_000;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const done = new Set();
 /// What happens in the next transaction of each storage.
 const next = new WeakMap();
@@ -90,9 +96,9 @@ export const Account = new Proxy(Built, {
     const { fetch, alarm } = object;
 
     const find = (key, op, attempt) => {
-      for (const [name, at, point, n] of (key ?? '').matchAll(/!([a-z/]+)\.(pre|mid|post|hang|later|late)(\d*)/g)) {
+      for (const [name, at, point, n] of (key ?? '').matchAll(/!([a-z/]+)\.(pre|mid|post|hang|later|late|slow)(\d*)/g)) {
         const id = `${state.id}/${key}${name}`;
-        if (at === op && !done.has(id) && (!n || n === (point.startsWith('late') ? attempt : env.STARTS))) return { id, point, key };
+        if (at === op && !done.has(id) && (!n || n === (/^(late|slow)/.test(point) ? attempt : env.STARTS))) return { id, point, key };
       }
       return null;
     };
@@ -110,13 +116,15 @@ export const Account = new Proxy(Built, {
       // The machine stood still and the lease is over already. Nothing is held, and the replay says so.
       const { state: now, ends: end } = row(key);
       if (now !== 'active' || end < Date.now()) return work();
+      const from = Date.now();
       let over;
       holding = { key, late: point === 'late', over: new Promise((resolve) => (over = resolve)), alarm: false };
-      if (holding.late) for (let left; (left = row(key).ends - Date.now()) >= 0;) await new Promise((resolve) => setTimeout(resolve, left + 1));
+      if (holding.late) for (let left; (left = row(key).ends - Date.now()) >= 0;) await wait(left + 1);
       // Without an alarm it goes on after a minute and reports that no alarm came, which the replay does not accept.
       else await new Promise((resolve) => { holding.ended = resolve; setTimeout(resolve, 60_000); });
       const { state, ends } = row(key);
       held.push({ ...call, state, expired: ends < Date.now(), alarm: holding.alarm });
+      call.held = { from, to: Date.now() };
       try {
         return await work();
       } finally {
@@ -128,6 +136,7 @@ export const Account = new Proxy(Built, {
       if (!crash) return work();
       done.add(crash.id);
       if (crash.point.startsWith('late')) return hold(crash, call, work);
+      if (crash.point === 'slow') return wait(SLOW_MS).then(work);
       if (crash.point === 'pre') state.abort('crash before the operation');
       next.set(storage, crash.point);
       const answer = await work();
@@ -139,17 +148,21 @@ export const Account = new Proxy(Built, {
       const op = new URL(request.url).pathname.slice(1);
       if (op === 'leases/recover') return run(expired(), () => fetch.call(object, request));
       const body = await request.text();
-      const closes = op === 'abandon' || op === 'renew'; // The last thing that a writer does when its client leaves.
-      const input = closes || body.includes('!') ? JSON.parse(body) : {};
+      const input = WRITES.includes(op) || body.includes('!') ? JSON.parse(body) : {};
       if (op === 'abandon' && input.cause === 'client_gone' && env.MISSING_ABANDON === '1') return new Response('missing', { status: 500 });
       const attempt = input.n ?? (input.attempt ? Number(input.attempt.split('#').at(-1)) : null);
       const call = { account: request.headers.get('x-gannet-account'), request: input.request, op, attempt };
       // A stale renewal of another request would recover the held one too.
       if (op === 'renew' && holding) await holding.over;
-      const answer = await run(find(input.request ?? input.event, op, String(attempt)), () => fetch.call(object, new Request(request, { body })), call);
-      // A renewal in time moves the end of the lease, so this holds only if the operation came too late.
-      if (closes && row(input.request)?.ends < Date.now()) late.push({ account: call.account, request: input.request, op });
-      return answer;
+      return run(find(input.request ?? input.event, op, String(attempt)), async () => {
+        try {
+          return await fetch.call(object, new Request(request, { body }));
+        } finally {
+          // A renewal in time moves the end of the lease, so this holds only if the operation came too late.
+          const { ends } = (WRITES.includes(op) && row(input.request)) || {};
+          if (ends < Date.now()) late.push({ ...call, ends, over: Date.now() });
+        }
+      }, call);
     };
     object.alarm = async (...info) => {
       if (holding?.late) await holding.over;

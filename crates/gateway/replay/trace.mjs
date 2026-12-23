@@ -170,21 +170,32 @@ export function late() {
   // Core still takes an `abandon` that comes before the alarm, so no lease is lost there. The last account has a client that just leaves.
   const taken = [['error', 'abandon.late'], ['dropped', 'abandon.late'], ['gone', 'abandon.late'], ['gone', 'abandon.later'], ['gone', null]];
   const orders = ([kind, crash]) => [crash, crash.replace('.late', '.later')].filter((crash) => crash !== 'abandon.late').map((crash) => [kind, crash]);
-  return [...cases.flatMap(orders), ...taken].map(([kind, crash], i) => {
-    let clock = START;
-    const chat = (key, more = {}) => ({ key, model: 'qwen3.8-27b', words: null, input: 900, output: 700, clock: (clock += 1_000), ending: 'ok', usage: [500, 300, 400], record: 'completed', crash: null, copies: 1, ...more });
-    const steps = [['monthly', 1e12], ['wallet', 1e12]].map(([source, pico], n) => ({ op: 'credit', event: `credit-${n}`, source, amount: usd(pico), crash: null, copies: 1, changed: false }));
-    const burst = kind === 'burst';
-    if (burst) for (let n = 1; n <= 5; n++) steps.push({ op: 'chat', ...chat(`b${n}`) });
-    if (kind === 'race' || kind === 'copies') {
-      const first = chat('r1', { crash });
-      steps.push({ op: 'race', mode: kind === 'race' ? 'distinct' : 'same', chats: [first, ...[2, 3].map((n) => (kind === 'race' ? chat(`r${n}`) : first))] });
-    } else steps.push({ op: 'chat', ...chat('r1', { ending: burst ? 'ok' : kind, crash, record: kind === 'dropped' ? 'not_started' : 'completed' }) });
-    steps.push({ op: 'reconcile', copies: 1 }, { op: 'chat', ...chat('after') }, { op: 'reconcile', copies: 1 });
-    const plan = burst ? { tier: 20, seats: 1, burst: usd(1e12), pot: [0, 0] } : { tier: 500, seats: 1 };
-    const keys = new Set(steps.flatMap((s) => s.chats ?? (s.op === 'chat' ? [s] : [])).map((c) => c.key));
-    return { name: `late${i}-${kind}`, profile: 'late', plan, steps, requests: keys.size };
-  });
+  return [...cases.flatMap(orders), ...taken].map(one('late'));
 }
+
+/// One account for each operation before which a slow Worker waits longer than a lease. The machine is healthy, so each must differ.
+export function slow() {
+  return [
+    ['ok', 'attempt.slow1'], ['refuse', 'attempt/refused.slow1'], ['refuse', 'attempt.slow2'], ['refuse', 'attempt/refused.slow2'], ['refuse', 'release.slow'], ['reroute', 'attempt/refused.slow1'], ['reroute', 'attempt.slow2'],
+    ['burst', 'release.slow'], ['error', 'abandon.slow'], ['dropped', 'abandon.slow'], ['cancel', 'abandon.slow'], ['gone', 'abandon.slow'], ['ok', 'renew.slow'], ['race', 'attempt.slow1'], ['copies', 'attempt.slow1'],
+  ].map(one('slow'));
+}
+
+/// An account with this one request, and with a healthy request after it.
+const one = (profile) => ([kind, crash], i) => {
+  let clock = START;
+  const chat = (key, more = {}) => ({ key, model: 'qwen3.8-27b', words: null, input: 900, output: 700, clock: (clock += 1_000), ending: 'ok', usage: [500, 300, 400], record: 'completed', crash: null, copies: 1, ...more });
+  const steps = [['monthly', 1e12], ['wallet', 1e12]].map(([source, pico], n) => ({ op: 'credit', event: `credit-${n}`, source, amount: usd(pico), crash: null, copies: 1, changed: false }));
+  const burst = kind === 'burst';
+  if (burst) for (let n = 1; n <= 5; n++) steps.push({ op: 'chat', ...chat(`b${n}`) });
+  if (kind === 'race' || kind === 'copies') {
+    const first = chat('r1', { crash });
+    steps.push({ op: 'race', mode: kind === 'race' ? 'distinct' : 'same', chats: [first, ...[2, 3].map((n) => (kind === 'race' ? chat(`r${n}`) : first))] });
+  } else steps.push({ op: 'chat', ...chat('r1', { ending: burst ? 'ok' : kind, crash, record: kind === 'dropped' ? 'not_started' : 'completed' }) });
+  steps.push({ op: 'reconcile', copies: 1 }, { op: 'chat', ...chat('after') }, { op: 'reconcile', copies: 1 });
+  const plan = burst ? { tier: 20, seats: 1, burst: usd(1e12), pot: [0, 0] } : { tier: 500, seats: 1 };
+  const keys = new Set(steps.flatMap((s) => s.chats ?? (s.op === 'chat' ? [s] : [])).map((c) => c.key));
+  return { name: `${profile}${i}-${kind}`, profile, plan, steps, requests: keys.size };
+};
 
 export const digest = (accounts) => accounts.reduce((hash, a) => hash.update(JSON.stringify(a) + '\n'), crypto.createHash('sha256')).digest('hex');

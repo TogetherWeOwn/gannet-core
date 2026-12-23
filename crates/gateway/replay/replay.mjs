@@ -8,7 +8,8 @@
 // before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays one account
 // for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
 // setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
-// `--missing-abandon` makes the Worker forget each client that leaves.
+// `--missing-abandon` makes the Worker forget each client that leaves. `--slow` plays one account for each operation, and the
+// Worker waits 4 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,11 +20,16 @@ import { startProvider } from '../test/provider.mjs';
 import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, sleep } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
-import { account, digest, late } from './trace.mjs';
+import { account, digest, late, slow } from './trace.mjs';
 
 /// At most this many accounts use one runtime at the same time. Its power fails halfway and at the end. Then their files are
 /// compared and deleted, and the next group starts, so a longer replay needs no more memory.
 const GROUP = 64;
+/// A request that does nothing goes to the runtime this often. If its answer takes longer than STILL_MS, the machine stood still.
+const BEAT_MS = 25;
+const STILL_MS = 100;
+/// The runtime works for so long between two stops of `--stop`.
+const BETWEEN_MS = 1_500;
 const SHOWN = 20;
 /// A replay of this size must have done everything in WANTED at least once.
 const FULL = 100_000;
@@ -46,17 +52,18 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
   },
 });
-const requests = opt.late ? late().reduce((n, a) => n + a.requests, 0) : Number(opt.requests);
+const cases = opt.late ? late() : opt.slow ? slow() : null;
+const requests = cases ? cases.reduce((n, a) => n + a.requests, 0) : Number(opt.requests);
 const each = Number(opt.each ?? Math.min(400, Math.max(20, Math.ceil(requests / 100))));
 // Wrangler otherwise writes about 25 kB of its own trace for each request.
 process.env.X_LOCAL_OBSERVABILITY = 'false';
 
 /// The accounts of the whole replay. The last one stops at the exact number of requests.
 function* accounts() {
-  if (opt.late) return yield* late();
+  if (cases) return yield* cases;
   for (let index = 0, left = requests; left > 0; index++) {
     const trace = account(opt.seed, index, Math.min(each, left));
     left -= trace.requests;
@@ -66,7 +73,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set() });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: new Set() });
   }
 
   differ(difference) {
@@ -99,6 +106,51 @@ class Shard {
     Object.defineProperty(vars, 'STARTS', { enumerable: true, get: () => this.rt.starts });
     await this.rt.start();
     this.watch();
+    this.beat();
+    if (Number(opt.stop)) this.freeze(Number(opt.stop));
+  }
+
+  /// Finds each time in which the machine stood still, for this process or for the runtime.
+  beat() {
+    let due = Date.now();
+    setInterval(() => {
+      const beat = { from: Math.min(due, Date.now()), to: null };
+      due = Date.now() + BEAT_MS;
+      this.beats.add(beat);
+      const end = (answered) => {
+        beat.to = Date.now();
+        if (!answered || beat.to - beat.from <= STILL_MS) this.beats.delete(beat);
+      };
+      get(`${this.rt.base('direct')}/beat`, 60_000).then(() => end(true), () => end(false));
+    }, BEAT_MS);
+  }
+
+  /// For how many milliseconds between two times the machine did not stand still, and the test did not hold the request.
+  idle(from, to, held) {
+    const now = Date.now();
+    const stops = [...this.beats].map((b) => ({ from: b.from, to: b.to ?? now })).filter((b) => b.to - b.from > STILL_MS);
+    let idle = 0;
+    let at = from;
+    for (const stop of [...stops, ...(held ? [held] : [])].sort((a, b) => a.from - b.from)) {
+      if (stop.to <= at) continue;
+      if (stop.from >= to) break;
+      idle += Math.max(0, stop.from - at);
+      at = stop.to;
+    }
+    return idle + Math.max(0, to - at);
+  }
+
+  async freeze(ms) {
+    const signal = (name) => { try { process.kill(-this.rt.child.pid, name); } catch {} };
+    while (!this.sent) {
+      await sleep(BETWEEN_MS);
+      // Not while it starts.
+      if (!(await get(`${this.rt.base('direct')}/beat`, 1_000).then(() => true, () => false))) continue;
+      signal('SIGSTOP');
+      await sleep(ms);
+      signal('SIGCONT');
+      this.count.stops = (this.count.stops ?? 0) + 1;
+    }
   }
 
   /// A machine that stands still makes leases end early, and the replay then differs for no fault of Core. Say so.

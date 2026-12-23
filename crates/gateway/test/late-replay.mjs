@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { late } from '../replay/trace.mjs';
+import { late, slow } from '../replay/trace.mjs';
 import { ROOT } from './runtime.mjs';
 
 const NAMES = { late: 'before', later: 'after' };
@@ -22,13 +22,13 @@ const wanted = Object.fromEntries(cases.filter((c) => c.crash).map(({ name, cras
 
 function replay(name, ...options) {
   const out = path.join(ROOT, 'target', name);
-  const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(ROOT, 'replay/replay.mjs'), '--late', '--shards', '1', '--out', out, ...options], { encoding: 'utf8' });
+  const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(ROOT, 'replay/replay.mjs'), '--shards', '1', '--out', out, ...options], { encoding: 'utf8' });
   return { status, text: stdout.slice(-4000) + stderr, ...JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8')) };
 }
 
 test('a lease lost in any operation leaves no difference', () => {
   for (let left = 2; ; left--) {
-    const { status, text, count, failed } = replay('late-replay');
+    const { status, text, count, failed } = replay('late-replay', '--late');
     // On a machine that stands still a request can lose its lease before the operation to hold. That run proves nothing.
     if (left && !failed && !count.differences && count['lost before its hold']) continue;
     assert.equal(status, 0, text);
@@ -44,7 +44,7 @@ test('a wrong reply to a lost lease is a difference in every account', () => {
   const replies = cases.filter((c) => !c.gone && c.crash !== 'abandon.late');
   const races = replies.filter((c) => c.race).length;
   for (let left = 2; ; left--) {
-    const { status, text, count, failed } = replay('late-wrong-replies', '--wrong-replies');
+    const { status, text, count, failed } = replay('late-wrong-replies', '--late', '--wrong-replies');
     if (left && !failed && count['lost before its hold']) continue;
     assert.equal(status, 1, text);
     assert.deepEqual(count.held, wanted);
@@ -59,7 +59,7 @@ test('a client that left and that the Worker forgot is a difference', () => {
   const gone = cases.filter((c) => c.gone).map((c) => c.name);
   const healthy = cases.find((c) => c.gone && !c.crash).name;
   for (let left = 2; ; left--) {
-    const { status, text, count, failed, differences } = replay('late-missing-abandon', '--missing-abandon');
+    const { status, text, count, failed, differences } = replay('late-missing-abandon', '--late', '--missing-abandon');
     // A machine that stands still can really lose the lease before the client leaves.
     if (left && !failed && count['standstills in ms']) continue;
     assert.equal(status, 1, text);
@@ -69,4 +69,29 @@ test('a client that left and that the Worker forgot is a difference', () => {
     assert.deepEqual([first.what, first.differences[0]], ['status', { path: '$.1.cause', expected: '"client_gone"', got: '"lease_expired"' }]);
     return;
   }
+});
+
+// A Worker that waits 4 s before an operation loses its lease on a healthy machine. That is its own fault, in each operation.
+// A stop of 1.8 s at the same time is too short to be the reason, also together with the second that a stream waits to renew.
+for (const [name, ...options] of [['a slow Worker is a difference in every account'], ['a stop of the machine does not hide a slow Worker', '--stop', '1800']]) {
+  test(name, () => {
+    const accounts = slow();
+    const races = accounts.filter((a) => a.steps.some((s) => s.op === 'race')).length;
+    for (let left = 2; ; left--) {
+      const { status, text, count, failed } = replay('slow-worker', '--slow', ...options);
+      // The machine itself stood still for long enough to lose one of the leases. That run proves nothing.
+      if (left && !failed && count.answers['lease lost on a slow machine']) continue;
+      assert.equal(status, 1, text);
+      const { 'chat: lost lease': chats, 'race: lost lease': raced } = count['kinds of difference'];
+      assert.deepEqual([chats, raced, count['accounts with a difference']], [accounts.length - races, races, accounts.length], text);
+      return;
+    }
+  });
+}
+
+// The other side of the same rule. These stops are longer than a lease, so a correct Worker loses some, and that is no difference.
+test('a machine that stands still leaves no difference', () => {
+  const { status, text, count } = replay('real-stops', '--requests', '300', '--stop', '3500');
+  assert.equal(status, 0, text);
+  assert.ok(count.answers['lease lost on a slow machine'] > 0, text);
 });

@@ -10,6 +10,9 @@ const CAUSES = { silent: 'missing_usage', died: 'stream_broken', over: 'stream_b
   wrong_model: 'substitution', gone: 'client_gone', cancel: 'cancelled' };
 const HANG = 3_600_000;
 const FIRST_BYTE_MS = 10_000; // How long Core waits for a supplier's first byte.
+const RENEW_MS = 1_000; // How long the writer of a stream waits before it renews its lease.
+/// For so long in one lease the machine can work normally and a healthy writer can still come too late.
+const IDLE_MS = 500;
 /// What a difference says when the driver itself gave up on an account.
 export const STOPPED = 'the driver stopped';
 
@@ -143,7 +146,10 @@ export class Life {
     const began = performance.now();
     try {
       const answer = await chat(this.base, this.name, JSON.parse(ask.body), { clock: ask.clock, headers, scenario, ...options });
-      return Object.assign(answer, { ms: performance.now() - began });
+      Object.assign(answer, { ms: performance.now() - began });
+      // Asked at once, because a power cut forgets it.
+      if (saysLost(answer) || crashed(answer) || lostStatus(answer)) answer.late = await this.lateOf(ask).catch(() => null);
+      return answer;
     } catch (error) {
       return { status: String(error), lines: [] };
     }
@@ -202,7 +208,7 @@ export class Life {
     this.tally('endings', step.ending);
     const ask = this.remember(step);
     const [crash, second] = (step.crash ?? '').split('!');
-    const at = this.fired.has(ask.key) ? '' : crash;
+    const at = this.fired.has(ask.key) || crash.includes('.slow') ? '' : crash; // A slow Worker is no excuse.
     const [op, point] = at.split('.');
     const { book } = this;
     const verdict = book.decide(ask);
@@ -348,17 +354,18 @@ export class Life {
   }
 
   /// A machine that stands still for as long as a lease ends the lease of a healthy request. From then on Core refuses each
-  /// operation of its writer, because an alarm may already have ended the request. Returns null if that did not happen, else
-  /// what the last supplier will say. Only Core knows which operation came too late, as only Core knows the order of a race.
-  /// Its stored attempts show it, and the suppliers' own log must agree with them.
+  /// operation of its writer, because an alarm may already have ended the request. Returns null if that did not happen, and then
+  /// the request must end as on any other machine. Else returns what the last supplier will say. Only Core knows which operation
+  /// came too late, as only Core knows the order of a race. Its stored attempts show it, and the suppliers' own log must agree.
   async lapsed(ask, step, answer) {
     const told = saysLost(answer);
     const left = answer.dropped_ts && !told;
     if (left) for (let i = 0; i < 30 && (await this.status(ask.key)).json?.state === 'active'; i++) await sleep(200);
-    else if (!(answer.ms >= this.shard.lease) || !(told || crashed(answer) || lostStatus(answer))) return null;
+    else if (!(told || crashed(answer) || lostStatus(answer))) return null;
     const { state, cause, attempts } = (await this.status(ask.key)).json;
     if (!told && state !== 'active' && state !== 'released' && cause !== 'lease_expired') return null;
-    if (left && !(await this.cameLate(ask))) return null;
+    if (left) for (let i = 0; i < 30 && !(answer.late = await this.lateOf(ask)); i++) await sleep(200);
+    if (!this.stoodStill(step, answer)) return null;
     const request = this.book.requests.get(ask.key);
     const seen = [1, 2].map((n) => this.seen(`${ask.key}#${n}`));
     const asked = seen.filter((events) => events.length).length;
@@ -373,15 +380,23 @@ export class Life {
     return end.includes('start') && !end.includes('reject') ? step.record : 'not_started';
   }
 
-  /// A client that left can't say how long its request took. Core must hear of it from the writer: an `abandon`, or a renewal that
-  /// it refuses first. The account object says whether one came after the lease had ended. If none came, the Worker forgot the
-  /// request, and the lease ended for that reason. The alarm can be first, so this waits.
-  async cameLate({ key }) {
-    for (let i = 0; i < 30; i++) {
-      if (JSON.parse((await get(`${this.base}/late`, 60_000)).text).some((l) => l.account === this.name && l.request === key)) return true;
-      await sleep(200);
-    }
-    return false;
+  /// The first operation of a request that came after its lease had ended, by the account object's own report. A client that left
+  /// can't say that its lease was lost. Core must hear of it from the writer: an `abandon`, or a renewal that it refuses first. If
+  /// none comes, the Worker forgot the request, and the lease ended for that reason.
+  async lateOf({ key }) {
+    return JSON.parse((await get(`${this.base}/late`, 60_000)).text).find((l) => l.account === this.name && l.request === key);
+  }
+
+  /// Whether the machine is why this operation came too late. A slow Worker is late as well, so the time that passed proves
+  /// nothing. From the start of this lease until the operation was over, the machine must have stood still for all but the time
+  /// that a healthy writer needs. A stop at another time, or one that is shorter than the delay, excuses nothing.
+  stoodStill(step, { late, lines }) {
+    if (!late) return false;
+    const from = late.ends - this.shard.lease;
+    const idle = this.shard.idle(from, late.over, late.held);
+    const needs = IDLE_MS + (lines[0]?.type === 'accepted' ? RENEW_MS : 0) + (this.scenario(step)['*'].hang_ms ?? 0);
+    if (idle > needs) this.differ('lost lease', `at most ${needs} ms without a standstill`, `${late.op} after ${late.over - from} ms, ${idle} ms without a standstill`);
+    return idle <= needs;
   }
 
   /// What the supplier logged about one attempt.
@@ -530,7 +545,7 @@ export class Life {
     const answers = await Promise.all(asks.map((ask, i) => this.send(ask, { scenario: this.scenario(chats[i]) })));
     const events = [];
     const waiting = [];
-    const late = answers.map((a) => a.ms >= this.shard.lease && saysLost(a));
+    const late = answers.map((a, i) => saysLost(a) && this.stoodStill(chats[i], a));
     if (late.includes(true)) await this.recover(asks[0]);
     const stored = await Promise.all(asks.map((ask, i) => late[i] && this.status(ask.key).then((r) => r.json.receipts)));
     answers.forEach((answer, i) => {
