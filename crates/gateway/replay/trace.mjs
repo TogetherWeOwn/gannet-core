@@ -165,7 +165,7 @@ export function account(seed, index, requests) {
 export function late() {
   const cases = [
     ['ok', 'attempt.late1'], ['refuse', 'attempt/refused.late1'], ['refuse', 'attempt.late2'], ['refuse', 'attempt/refused.late2'], ['refuse', 'release.late'],
-    ['reroute', 'attempt/refused.late1'], ['reroute', 'attempt.late2'], ['error', 'abandon.late'], ['dropped', 'abandon.late'], ['burst', 'release.late'], ['race', 'attempt.late1'], ['copies', 'attempt.late1'],
+    ['reroute', 'attempt/refused.late1'], ['reroute', 'attempt.late2'], ['error', 'abandon.late'], ['dropped', 'abandon.late'], ['ok', 'settle.late'], ['ok', 'renew.late'], ['burst', 'release.late'], ['race', 'attempt.late1'], ['copies', 'attempt.late1'],
   ];
   // Core still takes an `abandon` that comes before the alarm.
   const orders = ([kind, crash]) => [crash, crash.replace('.late', '.later')].filter((crash) => crash !== 'abandon.late').map((crash) => [kind, crash]);

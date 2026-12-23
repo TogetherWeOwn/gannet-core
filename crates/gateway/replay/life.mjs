@@ -156,6 +156,7 @@ export class Life {
       wrong_model: { model: Object.keys(MODELS).find((m) => m !== model) }, gone: { chunks: 2, gaps: { 2: 6_000 } }, cancel: { chunks: 2, gaps: { 2: 9_000 } },
       stall: { hang_ms: this.shard.lease + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
     }[ending];
+    if (step.crash?.startsWith('renew.')) Object.assign(record, { chunks: 2, gaps: { 2: this.shard.lease + 2_000 } });
     const all = { '*': { ...record, ...extra } };
     if (ending === 'reroute') all[ROUTES[model][0]] = { reject: true };
     return all;
@@ -198,7 +199,7 @@ export class Life {
     const verdict = book.decide(ask);
     const options = { scenario: this.scenario(step) };
     if (step.ending === 'gone') options.dropAfter = 1;
-    if (step.ending === 'stall') options.fault = 'stall-renewal';
+    if (step.ending === 'stall' || at.startsWith('settle.late')) options.fault = 'stall-renewal';
     if (step.ending === 'cancel') options.onLine = (line) => { if (line.type === 'chunk') options.cancelled = call(this.base, '/v1/cancel', this.name, { request: ask.key }); };
     let answer = await this.crowd(ask, options, step.copies ?? 1, others);
     if (op === 'reserve') {
@@ -224,6 +225,7 @@ export class Life {
         this.fired.add(ask.key);
         this.expectCrash(at, true);
       }
+      if (!lent) this.same('attempts without capacity', [], this.book.requests.get(ask.key).attempts);
       this.accepted(ask, answer);
       return this.orphan(ask, { ...step, record }, second, answer);
     }
@@ -350,6 +352,14 @@ export class Life {
     const fits = (attempts.length === asked || (crashed(answer) && attempts.length === asked + 1))
       && attempts.every((a, i) => (a.outcome === 'refused' ? seen[i].includes('reject') : i === attempts.length - 1));
     if (!fits) this.differ('attempts of a lost lease', seen, attempts);
+    // An operation that `--late` held must have stored nothing, nor anything that comes after it.
+    const [, held, op, n = 1] = /!((attempt\/refused|\w+)\.later?(\d?))$/.exec(ask.key)?.map((v) => v || undefined) ?? [];
+    if (held) {
+      const most = { attempt: 2 * n - 2, 'attempt/refused': 2 * n - 1, release: step.ending === 'refuse' ? 4 : 0 }[op] ?? 1;
+      const stored = attempts.reduce((sum, a) => sum + (a.outcome === 'refused' ? 2 : 1), 0);
+      if (stored > most) this.differ('a late operation was stored', held, attempts);
+      this.tally('held past the lease', held);
+    }
     request.attempts = attempts.map((a, i) => ({ attempt: `${ask.key}#${i + 1}`, n: i + 1, route: ROUTES[step.model][i], outcome: a.outcome === 'refused' ? 'refused' : 'dispatched' }));
     if (step.ending !== 'stall') this.tally('answers', 'lease lost on a slow machine');
     const end = seen[attempts.length - 1] ?? [];

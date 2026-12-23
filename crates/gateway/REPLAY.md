@@ -14,7 +14,7 @@ Build the Worker first, as `scripts/check.sh` does.
 node replay/replay.mjs                                  # 4,000 requests, about a minute
 node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
 node replay/planted.mjs                                 # builds the copy, then tries 23 errors
-node replay/replay.mjs --late --shards 1                # only requests that lose their lease, in each operation
+node replay/replay.mjs --late --shards 1                # only requests whose operations are held past their lease
 ```
 
 The last line says `PASS` or `FAIL`. `target/replay/report.json` has the counts, the first differences, the cases that this run did not reach, and `trace`, a hash of the input. Two builds that print the same `trace` got the same customers. `--build DIR` chooses the build to test, so one checkout can replay an earlier Worker. `--seed` makes other customers.
