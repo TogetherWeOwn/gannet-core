@@ -11,6 +11,7 @@ import { t6_cancel_admission } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { t5_entry_points, t5_entry_points_outside_synthetic_mode, t5_former_owner, t5_isolation } from './isolation.mjs';
 import { storageCompatibility } from './compatibility.mjs';
+import { takeUnread } from './runtime.mjs';
 import * as T5 from './access.mjs';
 import { t5_web, t5_web_work } from './web.mjs';
 import * as T10 from './burst.mjs';
@@ -85,6 +86,7 @@ async function runCase(rt, route, name, fn, provider) {
   } catch (e) {
     error = String(e?.stack ?? e);
   }
+  for (const call of takeUnread()) t.check('every failed reply is read where the call is made', false, call);
   const r = { runtime: rt.name, mode: rt.mode, route, case: name, ms: Math.round(now() - t0), error, checks, notes, value };
   r.pass = !error && checks.length > 0 && checks.every((c) => c.pass);
   results.push(r);

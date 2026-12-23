@@ -8,16 +8,16 @@
 // before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays one account
 // for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
 // setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
-// `--missing-abandon` makes the Worker forget each client that leaves. `--slow` plays one account for each operation, and the
+// `--missing-abandon` makes the Worker forget each client that leaves. `--dropped-reply` makes each account drop a refused
+// recovery call when it opens. `--slow` plays one account for each operation, and the
 // Worker waits 3.5 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { startProvider } from '../test/provider.mjs';
-import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, sleep } from '../test/runtime.mjs';
+import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, openStore, sleep, takeUnread } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
 import { account, digest, late, slow } from './trace.mjs';
@@ -54,7 +54,7 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, 'dropped-reply': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
   },
 });
 const cases = opt.late ? late() : opt.slow ? slow() : null;
@@ -75,7 +75,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [] });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [], drops: opt['dropped-reply'] });
   }
 
   differ(difference) {
@@ -205,7 +205,11 @@ class Shard {
     this.sent ??= new Promise(() => {
       this.count['accounts with a difference'] = this.wrong.size;
       this.rt.kill();
-      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => process.exit(0));
+      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => {
+        // `--first` stops while accounts still wait for replies. Nobody can read those, but a step that had ended dropped its own.
+        if (opt.first && this.wrong.size) takeUnread((step) => step && !step.over);
+        process.exit(0);
+      });
     });
     return this.sent;
   }
@@ -215,7 +219,7 @@ class Shard {
     const lives = new Map(group.map((life) => [life.name, life]));
     const { totals } = this;
     for (const file of this.rt.sqliteFiles()) {
-      const db = new DatabaseSync(file, { readOnly: true, readBigInts: true });
+      const db = openStore(file, { readOnly: true, readBigInts: true });
       try {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'entry'").get()) continue;
         const name = db.prepare('SELECT account FROM account').get().account;
@@ -287,7 +291,7 @@ async function main() {
   const args = process.argv.slice(2).concat('--shards', String(shards), '--state', state);
   const reports = await Promise.all(Array.from({ length: shards }, (_, i) => new Promise((resolve) => {
     let report = null;
-    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve(report ?? { failed: code }));
+    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve({ ...report, failed: code }));
   })));
   const done = reports.filter((r) => r.count);
   const count = done.reduce((all, r) => merge(all, r.count), {});
@@ -295,13 +299,15 @@ async function main() {
   const usd = Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, text(v)]));
   const books = totals.credited === totals.spendable + totals.held + totals.charged;
   const uncovered = Object.entries(WANTED).flatMap(([kind, names]) => names.filter((name) => !count[kind]?.[name]).map((name) => `${kind}: ${name}`));
-  const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
-  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
+  // A shard that reports and then fails dropped a failed reply. Its run lacks a step that it asked for.
+  const failed = reports.filter((r) => !r.count || r.failed !== 0).length;
+  const ok = !failed && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
+  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed };
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);
   if (!opt.state) fs.rmSync(state, { recursive: true, force: true });
   console.log(JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2));
-  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}`);
+  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}${failed ? `. ${failed} of ${shards} shards did not finish, or dropped a failed reply` : ''}`);
   process.exitCode = ok ? 0 : 1;
 }
 

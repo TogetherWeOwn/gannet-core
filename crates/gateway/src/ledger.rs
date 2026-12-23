@@ -5,7 +5,7 @@
 //!
 //! - A hold may reserve a burst surcharge that only the wallet pays (workbook
 //!   "Overage": the base uses monthly credit then wallet, the surcharge uses the wallet).
-//! - `mark_pending` on a settled or released hold is an error, not the resolution.
+//! - A new `mark_pending` on a settled or released hold is an error, not the resolution.
 
 use gannet_core::catalog::{Catalog, Item, PriceError, Usage};
 use gannet_core::money::{Amount, Overflow};
@@ -171,7 +171,7 @@ enum Found {
         split: Split,
         receipt: Receipt,
     },
-    Denied(Receipt),
+    Answered(Receipt),
 }
 
 #[derive(Deserialize)]
@@ -367,8 +367,12 @@ impl Ledger {
         if band != Band::Base {
             payload["band"] = json!(band);
         }
-        let (hold_seq, held, hold) = match self.find_hold(request)? {
-            Found::Denied(receipt) => return Ok(receipt),
+        if fee.is_some() {
+            payload["computer_fee"] = json!(fee);
+        }
+        let fingerprint = fingerprint(payload);
+        let (hold_seq, held, hold) = match self.find_hold(request, event, &fingerprint)? {
+            Found::Answered(receipt) => return Ok(receipt),
             Found::Held {
                 seq,
                 split,
@@ -384,7 +388,6 @@ impl Ledger {
                 return Err(LedgerError::UsageMismatch);
             }
             total = total.checked_add(amount)?;
-            payload["computer_fee"] = json!(extra);
         }
         if total > held.total {
             return Err(LedgerError::UsageExceedsHold);
@@ -408,7 +411,7 @@ impl Ledger {
         )?;
         let entry = Entry {
             event_key: event.as_str(),
-            fingerprint: fingerprint(payload),
+            fingerprint,
             kind: Kind::Settle,
             hold_seq: Some(hold_seq),
             deltas: Deltas {
@@ -433,8 +436,9 @@ impl Ledger {
         reason: ReleaseReason,
     ) -> Result<Receipt, LedgerError> {
         let payload = json!({ "op": "release", "request": request, "reason": reason });
-        let (hold_seq, held, hold) = match self.find_hold(request)? {
-            Found::Denied(receipt) => return Ok(receipt),
+        let fingerprint = fingerprint(payload);
+        let (hold_seq, held, hold) = match self.find_hold(request, event, &fingerprint)? {
+            Found::Answered(receipt) => return Ok(receipt),
             Found::Held {
                 seq,
                 split,
@@ -443,7 +447,7 @@ impl Ledger {
         };
         let entry = Entry {
             event_key: event.as_str(),
-            fingerprint: fingerprint(payload),
+            fingerprint,
             kind: Kind::Release,
             hold_seq: Some(hold_seq),
             deltas: Deltas {
@@ -467,8 +471,9 @@ impl Ledger {
         reason: PendingReason,
     ) -> Result<Receipt, LedgerError> {
         let payload = json!({ "op": "pending", "request": request, "reason": reason });
-        let (hold_seq, held, hold) = match self.find_hold(request)? {
-            Found::Denied(receipt) => return Ok(receipt),
+        let fingerprint = fingerprint(payload);
+        let (hold_seq, held, hold) = match self.find_hold(request, event, &fingerprint)? {
+            Found::Answered(receipt) => return Ok(receipt),
             Found::Held {
                 seq,
                 split,
@@ -480,7 +485,7 @@ impl Ledger {
         }
         let entry = Entry {
             event_key: event.as_str(),
-            fingerprint: fingerprint(payload),
+            fingerprint,
             kind: Kind::Pending,
             hold_seq: Some(hold_seq),
             deltas: Deltas::default(),
@@ -641,19 +646,8 @@ impl Ledger {
     /// The unique indexes in schema.sql still guard every insert; these reads give the
     /// replay answer without parsing SQLite error text.
     fn insert(&self, entry: &Entry<'_>) -> Result<Inserted, LedgerError> {
-        let existing: Vec<ExistingRow> = self
-            .sql
-            .exec(
-                "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1 ORDER BY seq LIMIT 1",
-                vec![entry.event_key.into()],
-            )?
-            .to_array()?;
-        if let Some(row) = existing.into_iter().next() {
-            return if row.fingerprint == entry.fingerprint {
-                Ok(Inserted::Existing(row.receipt))
-            } else {
-                Err(LedgerError::Conflict)
-            };
+        if let Some(receipt) = self.prior(entry.event_key, &entry.fingerprint)? {
+            return Ok(Inserted::Existing(receipt));
         }
         if let Some(hold_seq) = entry.hold_seq
             && let Some(receipt) = self.resolution(hold_seq, entry.kind)?
@@ -683,6 +677,26 @@ impl Ledger {
         Ok(Inserted::New(row.seq))
     }
 
+    /// What an event key already recorded. The same key with another payload is a conflict.
+    fn prior(
+        &self,
+        event_key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Option<String>>, LedgerError> {
+        let existing: Vec<ExistingRow> = self
+            .sql
+            .exec(
+                "SELECT fingerprint, receipt FROM entry WHERE event_key = ?1 ORDER BY seq LIMIT 1",
+                vec![event_key.into()],
+            )?
+            .to_array()?;
+        match existing.into_iter().next() {
+            None => Ok(None),
+            Some(row) if row.fingerprint == fingerprint => Ok(Some(row.receipt)),
+            Some(_) => Err(LedgerError::Conflict),
+        }
+    }
+
     fn resolution(&self, hold_seq: i64, kind: Kind) -> Result<Option<String>, LedgerError> {
         let kinds = match kind {
             Kind::Pending => "kind = 'pending'",
@@ -700,7 +714,19 @@ impl Ledger {
         Ok(rows.into_iter().next().map(|r| r.receipt))
     }
 
-    fn find_hold(&self, request: &RequestKey) -> Result<Found, LedgerError> {
+    /// The hold that a new `event` acts on. This is the only way to read a hold, and it answers a
+    /// used event key first, so no operation can judge a repeat by what the hold has become since.
+    fn find_hold(
+        &self,
+        request: &RequestKey,
+        event: &EventKey,
+        fingerprint: &str,
+    ) -> Result<Found, LedgerError> {
+        if let Some(receipt) = self.prior(event.as_str(), fingerprint)? {
+            return Ok(Found::Answered(parse(
+                &receipt.ok_or(LedgerError::Invariant)?,
+            )?));
+        }
         let rows: Vec<HoldRow> = self
             .sql
             .exec(
@@ -716,7 +742,7 @@ impl Ledger {
                 split: held,
                 receipt,
             }),
-            Status::Denied { .. } => Ok(Found::Denied(receipt)),
+            Status::Denied { .. } => Ok(Found::Answered(receipt)),
             _ => Err(LedgerError::Invariant),
         }
     }
