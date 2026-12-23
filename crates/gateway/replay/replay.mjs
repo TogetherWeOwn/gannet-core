@@ -8,7 +8,8 @@
 // before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays one account
 // for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
 // setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
-// `--missing-abandon` makes the Worker forget each client that leaves. `--slow` plays one account for each operation, and the
+// `--missing-abandon` makes the Worker forget each client that leaves. `--dropped-reply` makes each account drop a refused
+// recovery call when it opens. `--slow` plays one account for each operation, and the
 // Worker waits 3.5 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
@@ -53,7 +54,7 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, 'dropped-reply': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
   },
 });
 const cases = opt.late ? late() : opt.slow ? slow() : null;
@@ -74,7 +75,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [] });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [], drops: opt['dropped-reply'] });
   }
 
   differ(difference) {
@@ -205,8 +206,8 @@ class Shard {
       this.count['accounts with a difference'] = this.wrong.size;
       this.rt.kill();
       process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => {
-        // `--first` stops while other accounts still wait for replies. Nobody can read those.
-        if (opt.first && this.wrong.size) takeUnread();
+        // `--first` stops while accounts still wait for replies. Nobody can read those, but a step that had ended dropped its own.
+        if (opt.first && this.wrong.size) takeUnread((step) => step && !step.over);
         process.exit(0);
       });
     });
@@ -306,7 +307,7 @@ async function main() {
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);
   if (!opt.state) fs.rmSync(state, { recursive: true, force: true });
   console.log(JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2));
-  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}`);
+  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}${failed ? `. ${failed} of ${shards} shards did not finish, or dropped a failed reply` : ''}`);
   process.exitCode = ok ? 0 : 1;
 }
 

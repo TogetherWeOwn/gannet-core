@@ -92,6 +92,6 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 
 ## Errors it must catch
 
-`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run that did not finish, or that ran while the machine stood still, never counts as a catch. It is repeated up to two times.
+`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run that did not finish, that dropped a failed reply, or that ran while the machine stood still never counts as a catch. It is repeated up to two times.
 
 When you add a rule about money, add an error that breaks it.

@@ -120,7 +120,7 @@ function replay({ name, args, build: dir = 'build', clean }, lane) {
       const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
       const [first] = report.differences;
       // Such a run proves nothing about the ledger.
-      const broken = report.failed ? 'a runtime did not finish' : report.count['standstills in ms'] && 'the machine stood still';
+      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : report.count['standstills in ms'] && 'the machine stood still';
       const caught = !broken && first && first.what !== STOPPED;
       resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
     });

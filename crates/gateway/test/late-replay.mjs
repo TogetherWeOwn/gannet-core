@@ -71,6 +71,17 @@ test('a client that left and that the Worker forgot is a difference', () => {
   }
 });
 
+// The replay must not pass, and must not count as a catch, if a step dropped a failed reply. Each account drops one when it
+// opens. `--first` stops at a wrong reply later on. It excuses only the replies that the accounts still wait for then.
+test('a dropped failed reply fails the replay, also before a stop at the first difference', () => {
+  const stop = ['--late', '--wrong-replies', '--first'];
+  const [dropped, mixed, stopped] = [['--requests', '20', '--dropped-reply'], [...stop, '--dropped-reply'], stop].map((options) => replay('dropped-reply', ...options));
+  assert.deepEqual([dropped.status, dropped.failed, dropped.count.differences], [1, 1, 0], dropped.text);
+  assert.match(dropped.text, /never read.*leases\/recover\/none: 404/);
+  assert.deepEqual([mixed.status, mixed.failed, mixed.count.differences > 0], [1, 1, true], mixed.text);
+  assert.deepEqual([stopped.status, stopped.failed, stopped.count.differences > 0], [1, 0, true], stopped.text);
+});
+
 // A Worker that waits 3.5 s before an operation loses its lease on a healthy machine. That is its own fault, in each operation.
 // A stop of 1.7 s at the same time is too short to be the reason, also together with the second that a stream waits to renew. A
 // client that left once was excused by that second, although its `abandon` has nothing to wait for. `lease-proof.mjs` has exact times.

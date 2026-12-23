@@ -1,7 +1,7 @@
 // Lives one account of the trace against the real Worker. After each step the oracle says what the answer must be, and
 // `differ` records anything else. Only the order of racing requests comes from Core, from the sequence on its receipts.
 import { isDeepStrictEqual } from 'node:util';
-import { call, chat, get, provision, sleep, system } from '../test/runtime.mjs';
+import { call, chat, get, provision, sleep, steps, system } from '../test/runtime.mjs';
 import { Account, MODELS, eventOf, priceLines, text, usd } from './oracle.mjs';
 import { due } from './proof.mjs';
 
@@ -69,6 +69,7 @@ export class Life {
   // ---- the account's life
 
   async open() {
+    if (this.shard.drops) await system(this.base, 'leases/recover/none', this.name);
     const { plan } = this.trace;
     await provision(this.base, this.name);
     const { tier, seats } = plan;
@@ -90,15 +91,23 @@ export class Life {
     return `pot-${this.name}`;
   }
 
+  /// Runs one step. A failed reply that nobody has read when its step ends was dropped. `--first` stops in the middle of steps,
+  /// and a step that it cut short never ends.
+  async whole(work) {
+    const step = { over: false };
+    await steps.run(step, work);
+    step.over = !this.shard.sent;
+  }
+
   async live() {
-    await this.open();
+    await this.whole(() => this.open());
     for (const step of this.trace.steps) {
       const began = performance.now();
-      await this[step.op](step);
+      await this.whole(() => this[step.op](step));
       this.shard.time(step.op, performance.now() - began);
       this.step += 1;
     }
-    this.same('final balance', this.book.balance(), (await call(this.base, '/v1/balance', this.name, null, 'GET')).json);
+    await this.whole(async () => this.same('final balance', this.book.balance(), (await call(this.base, '/v1/balance', this.name, null, 'GET')).json));
   }
 
   async credit({ event, source, amount, crash, copies, changed }) {
@@ -303,7 +312,7 @@ export class Life {
       this.expectCrash(at, crashed(answer) || status === null);
       if (point !== 'post') return this.orphan(ask, step);
     }
-    await options.cancelled;
+    if (options.cancelled) this.same('cancel', 200, (await options.cancelled).status);
     return this.unresolved(ask, step, answer, op === 'abandon' && !taken);
   }
 
@@ -688,7 +697,7 @@ export class Life {
     const { book } = this;
     this.starts ??= [];
     this.at = (this.at ?? 1_000_000) + idle;
-    const control = (at) => system(this.base, 'computers/control', this.name, { at, spare: true });
+    const control = async (at) => this.same('clock', 200, (await system(this.base, 'computers/control', this.name, { at, spare: true })).status);
     const post = (request, action) => call(this.base, '/v1/computers', this.name, { request, action });
     await control(this.at);
     let fee = 0n;

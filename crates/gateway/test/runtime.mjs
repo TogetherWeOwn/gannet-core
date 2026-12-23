@@ -1,6 +1,7 @@
 // Starts, kills and restarts `wrangler dev --local`, and speaks to it on both paths:
 // "proxy" is wrangler's public dev port, "direct" is the entry socket of the workerd
 // process that runs the Worker and the Durable Object.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -31,10 +32,13 @@ export const openStore = (file, options) => new DatabaseSync(file, { timeout: 50
 /// Failed replies that no test has read. A test that drops one runs without the setup it asked for, and can pass for
 /// another reason. The runner fails that case. Any other program fails at exit.
 const unread = new Set();
-export function takeUnread() {
-  const calls = [...unread].map((e) => e.stack);
-  unread.clear();
-  return calls;
+/// The step that makes a call, for a program that can stop in the middle of one.
+export const steps = new AsyncLocalStorage();
+/// Takes the failed replies that nobody has read, or only those of the steps that `from` picks.
+export function takeUnread(from = () => true) {
+  const calls = [...unread].filter((e) => from(e.step));
+  for (const e of calls) unread.delete(e);
+  return calls.map((e) => e.stack);
 }
 process.on('exit', () => {
   for (const call of takeUnread()) {
@@ -45,7 +49,7 @@ process.on('exit', () => {
 /// Counts a failed reply as read once the test uses any part of it.
 function watched(what, reply) {
   if (!(reply.status >= 400)) return reply;
-  const failure = new Error(`${what}: ${reply.status}`);
+  const failure = Object.assign(new Error(`${what}: ${reply.status}`), { step: steps.getStore() });
   unread.add(failure);
   return new Proxy(reply, {
     get(target, key) {
