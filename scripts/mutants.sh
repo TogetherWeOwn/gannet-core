@@ -3,6 +3,8 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 export CARGO_TARGET_DIR="$root/target/mutants"
+# Every mutant is a new path. One build directory lets them share compiled dependencies, and cp dates each file now.
+export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 survivors=0
