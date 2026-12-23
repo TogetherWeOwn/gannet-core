@@ -642,6 +642,38 @@ export async function lease_timer_renewal(t) {
   }
 }
 
+/// The shipped 10 s for a first byte is longer than the 3 s lease. The other cases allow only 1.5 s.
+export async function lease_slow_first_byte(t) {
+  const { vars } = t.rt;
+  t.rt.vars = { ...vars, FIRST_BYTE_TIMEOUT_MS: '10000' };
+  await t.rt.restart();
+  const run = async (name, scenario, fault) => {
+    const acct = t.acct(name);
+    await fund(t, acct, 'monthly', X);
+    const r = await chat(t.base(), acct, body(`${name}-1`), { scenario, fault });
+    const { entries } = await state(t, acct);
+    return { r, s: await status(t, acct, `${name}-1`), kinds: entries.map((e) => e.kind).join() };
+  };
+  const slow = { reject: true, hang_ms: 4500 };
+  try {
+    const [answers, refuses, reroutes, dead] = await Promise.all([
+      run('slowok', std({ hang_ms: 4500 })),
+      run('slowno', { 'syn-a': slow, 'syn-b': slow }),
+      run('slowre', { ...std(), 'syn-a': slow }),
+      run('slowdead', { 'syn-a': slow, 'syn-b': slow }, 'stall-renewal'),
+    ]);
+    t.check('a first byte after 4.5 s settles once', answers.kinds === 'credit,hold,settle' && last(answers.r, 'receipt')?.receipt.charged.total === CHARGE, [answers.kinds, answers.r.lines.at(-1)]);
+    t.check('two refusals after 4.5 s each return no_supply and the whole hold', refuses.r.status === 503 && refuses.r.body?.type === 'no_supply'
+      && refuses.kinds === 'credit,hold,release' && refuses.s.balance.spendable === X, [refuses.r.status, refuses.r.body, refuses.kinds]);
+    t.check('a refusal after 4.5 s is replaced once', reroutes.kinds === 'credit,hold,settle' && reroutes.s.attempts.map((a) => a.outcome).join() === 'refused,completed', [reroutes.kinds, reroutes.s.attempts]);
+    t.check('without renewal the late refusal is a stale writer', dead.r.status === 409 && dead.r.body?.error === 'stale_lease', [dead.r.status, dead.r.body]);
+    pendingChecks(t, dead.s, 'lease_expired', X);
+  } finally {
+    t.rt.vars = vars;
+    await t.rt.restart();
+  }
+}
+
 export async function lease_chunk_renewal_control(t) {
   const { r, s } = await gap(t, 'gapctl', { 3: 4500 }, 'renew-on-chunks');
   t.check('chunk-driven renewal loses a healthy stream at a 4.5 s gap', last(r, 'stopped')?.reason === 'lease_lost', last(r, 'stopped'));
