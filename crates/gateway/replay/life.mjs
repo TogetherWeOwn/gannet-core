@@ -1,7 +1,7 @@
 // Lives one account of the trace against the real Worker. After each step the oracle says what the answer must be, and
 // `differ` records anything else. Only the order of racing requests comes from Core, from the sequence on its receipts.
 import { isDeepStrictEqual } from 'node:util';
-import { call, chat, provision, sleep, system } from '../test/runtime.mjs';
+import { call, chat, get, provision, sleep, system } from '../test/runtime.mjs';
 import { Account, MODELS, eventOf, priceLines, text, usd } from './oracle.mjs';
 
 const ROUTES = { 'deepseek-v4.1-flash-1214': ['syn-a', 'syn-b'], 'qwen3.8-27b': ['syn-qa', 'syn-qb'] };
@@ -352,18 +352,28 @@ export class Life {
     const fits = (attempts.length === asked || (crashed(answer) && attempts.length === asked + 1))
       && attempts.every((a, i) => (a.outcome === 'refused' ? seen[i].includes('reject') : i === attempts.length - 1));
     if (!fits) this.differ('attempts of a lost lease', seen, attempts);
-    // An operation that `--late` held must have stored nothing, nor anything that comes after it.
-    const [, held, op, n = 1] = /!((attempt\/refused|\w+)\.later?(\d?))$/.exec(ask.key)?.map((v) => v || undefined) ?? [];
-    if (held) {
-      const most = { attempt: 2 * n - 2, 'attempt/refused': 2 * n - 1, release: step.ending === 'refuse' ? 4 : 0 }[op] ?? 1;
-      const stored = attempts.reduce((sum, a) => sum + (a.outcome === 'refused' ? 2 : 1), 0);
-      if (stored > most) this.differ('a late operation was stored', held, attempts);
-      this.tally('held past the lease', held);
-    }
+    await this.held(ask, step, attempts);
     request.attempts = attempts.map((a, i) => ({ attempt: `${ask.key}#${i + 1}`, n: i + 1, route: ROUTES[step.model][i], outcome: a.outcome === 'refused' ? 'refused' : 'dispatched' }));
     if (step.ending !== 'stall') this.tally('answers', 'lease lost on a slow machine');
     const end = seen[attempts.length - 1] ?? [];
     return end.includes('start') && !end.includes('reject') ? step.record : 'not_started';
+  }
+
+  /// What `--late` asked for must be what the account object held: this operation on this attempt, with the lease over and the
+  /// alarm not yet or already done. All that comes before it must be stored, and nothing of it.
+  async held({ key }, step, attempts) {
+    const [, op, order, n] = /!(attempt\/refused|\w+)\.(late|later)(\d?)$/.exec(key) ?? [];
+    if (!op) return;
+    const holds = JSON.parse((await get(`${this.base}/held`, 60_000)).text).filter((h) => h.account === this.name && h.request === key);
+    // The machine stood still before the request came that far.
+    if (!holds.length) return this.tally('lost before its hold', this.name);
+    // Each attempt is stored twice: when it starts and when it is refused.
+    const writes = { attempt: 2 * n - 2, 'attempt/refused': 2 * n - 1, release: step.ending === 'refuse' ? 4 : 0 }[op] ?? 1;
+    const attempt = op === 'settle' ? 1 : n ? Number(n) : null;
+    const state = order === 'late' ? 'active' : writes % 2 ? 'pending' : 'released';
+    this.same('held operation', [{ account: this.name, request: key, op, attempt, state, expired: true, alarm: order === 'later' }], holds);
+    this.same('writes before the held operation', writes, attempts.reduce((sum, a) => sum + (a.outcome === 'refused' ? 2 : 1), 0));
+    for (const h of holds) this.tally('held', `${h.account}: ${h.op}${h.attempt ? ` ${h.attempt}` : ''} ${h.alarm ? 'after' : 'before'} the alarm`);
   }
 
   /// Nobody runs this request any more. Its lease ends, and Core decides alone.

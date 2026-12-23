@@ -254,7 +254,7 @@ async function main() {
   const usd = Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, text(v)]));
   const books = totals.credited === totals.spendable + totals.held + totals.charged;
   const uncovered = Object.entries(WANTED).flatMap(([kind, names]) => names.filter((name) => !count[kind]?.[name]).map((name) => `${kind}: ${name}`));
-  const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !(requests >= FULL && uncovered.length);
+  const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
   const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);

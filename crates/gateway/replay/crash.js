@@ -2,12 +2,18 @@
 // resets the account object once in that operation: `pre` before it starts, `mid` after its first transaction made every
 // write and before the commit, and `post` right after that commit, before any code that follows. `hangN` stops the whole
 // runtime in the same place as `mid`, if this is its Nth start, so that the runner can kill it there. `lateN` holds the
-// operation on attempt N until its lease has ended, and `laterN` until the alarm has also recovered the request.
+// operation on attempt N until its lease has ended, and holds the alarm until the operation is over. `laterN` holds it
+// until the alarm has ended the request. `/held` lists what was held, from the call and the stored row and not from the key.
 import Gateway, { Account as Built } from '../build/index.js';
 
 export * from '../build/index.js';
-export default Gateway;
+export default class extends Gateway {
+  async fetch(request) {
+    return new URL(request.url).pathname === '/held' ? Response.json(held) : super.fetch(request);
+  }
+}
 
+const held = [];
 const done = new Set();
 /// What happens in the next transaction of each storage.
 const next = new WeakMap();
@@ -59,14 +65,27 @@ export const Account = new Proxy(Built, {
         return null; // No table yet.
       }
     };
-    const run = async (crash, work) => {
+    const row = (key) => storage.sql.exec('SELECT state, lease_expires_ms AS ends FROM request WHERE request = ?', key).toArray()[0];
+    let holding = null; // The request that is held, and what waits for it or ends its wait.
+    const hold = async ({ point, key }, call, work) => {
+      let over;
+      holding = { key, late: point === 'late', over: new Promise((resolve) => (over = resolve)), alarm: false };
+      if (holding.late) for (let left; (left = row(key).ends - Date.now()) >= 0;) await new Promise((resolve) => setTimeout(resolve, left + 1));
+      // Without an alarm it goes on after a minute, and what it reports is then wrong.
+      else await new Promise((resolve) => { holding.ended = resolve; setTimeout(resolve, 60_000); });
+      const { state, ends } = row(key);
+      held.push({ ...call, state, expired: ends < Date.now(), alarm: holding.alarm });
+      try {
+        return await work();
+      } finally {
+        holding = null;
+        over();
+      }
+    };
+    const run = async (crash, work, call) => {
       if (!crash) return work();
       done.add(crash.id);
-      if (crash.point.startsWith('late')) {
-        const [{ ends }] = storage.sql.exec('SELECT lease_expires_ms AS ends FROM request WHERE request = ?', crash.key).toArray();
-        await new Promise((resolve) => setTimeout(resolve, ends - Date.now() + (crash.point === 'late' ? 5 : 500)));
-        return work();
-      }
+      if (crash.point.startsWith('late')) return hold(crash, call, work);
       if (crash.point === 'pre') state.abort('crash before the operation');
       next.set(storage, crash.point);
       const answer = await work();
@@ -79,9 +98,24 @@ export const Account = new Proxy(Built, {
       if (op === 'leases/recover') return run(expired(), () => fetch.call(object, request));
       const body = await request.text();
       const input = body.includes('!') ? JSON.parse(body) : {};
-      return run(find(input.request ?? input.event, op, String(input.n ?? input.attempt?.split('#').at(-1))), () => fetch.call(object, new Request(request, { body })));
+      const attempt = input.n ?? (input.attempt ? Number(input.attempt.split('#').at(-1)) : null);
+      const call = { account: request.headers.get('x-gannet-account'), request: input.request, op, attempt };
+      // A stale renewal of another request would recover the held one too.
+      if (op === 'renew' && holding) await holding.over;
+      return run(find(input.request ?? input.event, op, String(attempt)), () => fetch.call(object, new Request(request, { body })), call);
     };
-    object.alarm = (...info) => run(expired(), () => alarm.apply(object, info));
+    object.alarm = async (...info) => {
+      if (holding?.late) await holding.over;
+      const waiting = holding;
+      const active = () => row(waiting.key).state === 'active';
+      const before = waiting && active();
+      const answer = await run(expired(), () => alarm.apply(object, info));
+      if (before && !active()) {
+        waiting.alarm = true;
+        waiting.ended?.();
+      }
+      return answer;
+    };
     return object;
   },
 });
