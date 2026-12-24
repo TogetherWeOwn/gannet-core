@@ -27,6 +27,13 @@ export const SUPPLIER_VARS = Object.fromEntries(Object.entries(SUPPLIER_KEYS)
   .map(([route, key]) => [`SUPPLIER_KEY_${route.toUpperCase().replaceAll('-', '_')}`, key]));
 export const CANARY = `canary-${crypto.randomBytes(8).toString('hex')}`;
 
+/// For `--shard 2/4`: says which items the second of four shards takes. Together the shards take each item once.
+export function sharded(option) {
+  const [, shard, shards] = (/^(\d+)\/(\d+)$/.exec(option) ?? []).map(Number);
+  if (!(shard >= 1 && shard <= shards)) throw new Error(`--shard takes a value like 2/4, not ${option}`);
+  return (i) => i % shards === shard - 1;
+}
+
 /// Opens a stored file, and waits while the runtime has it locked. Without a timeout SQLite throws "database is locked".
 export const openStore = (file, options) => new DatabaseSync(file, { timeout: 5000, ...options });
 

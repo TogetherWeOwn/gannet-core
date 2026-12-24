@@ -1,7 +1,7 @@
 // Runs every M5 acceptance case against `wrangler dev --local`: the real Rust Worker,
 // its SQLite Durable Object and the JS binding between them. Exits non-zero on failure.
 //
-//   node test/run.mjs [--out DIR] [--only name,name] [--routes direct,proxy] [--no-lossy]
+//   node test/run.mjs [--out DIR] [--only name,name] [--routes direct,proxy] [--shard 2/4] [--no-lossy]
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -20,13 +20,14 @@ import * as T5O from './owner.mjs';
 import * as Prompt from './prompt.mjs';
 import { startProvider, now } from './provider.mjs';
 import { billing } from './billing.mjs';
-import { BILLING_OWNER_KEY, CANARY, PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, call, system, web } from './runtime.mjs';
+import { BILLING_OWNER_KEY, CANARY, PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, call, sharded, system, web } from './runtime.mjs';
 
 const { values: opt } = parseArgs({
   options: {
     out: { type: 'string', default: path.join(ROOT, '.test-run') },
     only: { type: 'string' },
     routes: { type: 'string', default: 'direct,proxy' },
+    shard: { type: 'string', default: '1/1' },
     'no-lossy': { type: 'boolean', default: false },
   },
 });
@@ -68,8 +69,11 @@ const PROMPT_CASES = ['prompt_two_questions', 'prompt_refused_before_hold', 'pro
 const ONCE = ['t7_all_tiers'];
 
 const results = [];
+const mine = sharded(opt.shard);
+let turn = 0;
 
 async function runCase(rt, route, name, fn, provider) {
+  if (!mine(turn++)) return;
   const checks = [];
   const notes = [];
   const t = {

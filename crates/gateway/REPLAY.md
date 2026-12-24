@@ -93,6 +93,6 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 
 ## Errors it must catch
 
-`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. For the errors in the billing stop it runs the drill. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run does not count as a catch if it did not finish, if a completed step left a failed reply unread, or if the machine stood still. It is repeated up to two times. `--first` stops at the first difference and excuses the unread replies of steps still in progress. That run still fails because of its difference, and it can count as a catch.
+`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. For the errors in the billing stop it runs the drill. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run does not count as a catch if it did not finish, if a completed step left a failed reply unread, or if the machine stood still. It is repeated up to two times. `--first` stops at the first difference and excuses the unread replies of steps still in progress. That run still fails because of its difference, and it can count as a catch. `--shard 2/5` tries the second of every five cases. Each shard also replays without an error first, because it has its own build and machine.
 
 When you add a rule about money, add an error that breaks it.

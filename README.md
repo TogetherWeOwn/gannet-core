@@ -44,9 +44,11 @@ cargo test --locked --test transport          # stored receipts through the pack
 GANNET_EVIDENCE_DIR=/some/dir cargo test      # keep each test's SQLite files for inspection
 ```
 
-GitHub Actions runs `scripts/check.sh` as the check `gannet-core-check` on every pull request,
-merge queue group and push to `main`. It has no path filter, so a change to issue forms alone
-still gets the check.
+GitHub Actions runs all of `scripts/check.sh` on every pull request, merge queue group and push to
+`main`: one job runs `scripts/check.sh --without-mutants`, and five share the mutants with
+`scripts/mutants.sh 1/5` to `5/5`. The check `gannet-core-check` passes only if all six did. It has
+no path filter, so a change to issue forms alone still gets the check. `gannet-gateway-check` does
+the same for the parts of `crates/gateway/scripts/check.sh`.
 
 The check `gannet-replay` runs when the library or the gateway changes. It replays simulated
 customers against an independent ledger. See [the replay](crates/gateway/REPLAY.md).

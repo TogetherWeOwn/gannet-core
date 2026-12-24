@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
+# mutants.sh [2/5]: every mutant, or the second of five shards that together run each mutant once.
 set -euo pipefail
+
+if ! [[ ${1:-1/1} =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || ((BASH_REMATCH[1] > BASH_REMATCH[2])); then
+  echo "usage: $0 [shard/shards], for example 2/5" >&2
+  exit 2
+fi
+shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 export CARGO_TARGET_DIR="$root/target/mutants"
@@ -8,13 +15,57 @@ export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 survivors=0
+load=()
+for ((i = 0; i < shards; i++)); do load+=(0); done
+
+copy_sources() {
+  mkdir -p "$1"
+  (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 cp --parents -t "$1")
+}
+
+# Point the consumer's import at the package directory of the copy instead of the tarball.
+link_client() {
+  mkdir -p "$1/tests/node/node_modules/@gannet"
+  ln -s ../../../../packages/contract "$1/tests/node/node_modules/@gannet/contract"
+}
+
+compile_time() {
+  sed -nE 's/^ +(Finished .* in .*)/  \1/p' "$1"
+}
+
+# A failing test catches a mutant only if the original passes on the same machine. check.sh tests the original before it
+# runs every mutant, but a shard has a machine of its own.
+if ((shards > 1)); then
+  original="$work/original"
+  copy_sources "$original"
+  if ! (cd "$original" && cargo test --locked && link_client . && node --test tests/node/client.test.js) >"$original.log" 2>&1; then
+    tail -n 30 "$original.log" >&2
+    echo "the original fails its tests on this machine" >&2
+    exit 1
+  fi
+  echo "the original passes its tests on this machine"
+  compile_time "$original.log"
+fi
 
 # mutate <name> <file> <from> <to> [cargo|node]: the mutant must fail that runner's tests.
 mutate() {
   local name=$1 file=$2 from=$3 to=$4 runner=${5:-cargo}
+  # Each mutant goes to the shard with the least work so far. The full suite takes about five times as long as the
+  # access suites, and the client's tests take under a second.
+  local cost=5 least=0 i
+  if [[ $runner == node ]]; then
+    cost=0
+  elif [[ $file == src/access/* ]]; then
+    cost=1
+  fi
+  for ((i = 1; i < shards; i++)); do
+    if ((load[i] < load[least])); then least=$i; fi
+  done
+  load[least]=$((load[least] + cost))
+  if ((least != shard - 1)); then return 0; fi
+
   local copy="$work/$name" log="$work/$name.log"
-  mkdir -p "$copy"
-  (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 cp --parents -t "$copy")
+  copy_sources "$copy"
 
   local text rest count
   text=$(cat "$copy/$file"; printf x)
@@ -30,9 +81,7 @@ mutate() {
   echo "== mutant $name: $file"
   local run=(cargo test --locked --no-fail-fast) failed='^test result: FAILED'
   if [[ $runner == node ]]; then
-    # Point the consumer's import at the mutated package directory instead of the tarball.
-    mkdir -p "$copy/tests/node/node_modules/@gannet"
-    ln -s ../../../../packages/contract "$copy/tests/node/node_modules/@gannet/contract"
+    link_client "$copy"
     run=(node --test --test-reporter=tap tests/node/client.test.js) failed='^not ok '
   fi
   if (
@@ -47,6 +96,7 @@ mutate() {
     echo "SURVIVED: $name"
     survivors=$((survivors + 1))
   elif grep -q "$failed" "$log"; then
+    compile_time "$log"
     echo "killed by:"
     grep -E '^test .* \.\.\. FAILED$|^not ok ' "$log" | sed 's/^/  /'
     grep -A1 -E '^thread .* panicked at' "$log" | grep -v '^--$' | sed 's/^/  /' || true

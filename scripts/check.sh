@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# check.sh [--without-mutants]: CI runs the mutants in jobs of their own.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,4 +39,4 @@ step pack
 step npm ci --prefix tests/node --ignore-scripts --no-audit --no-fund
 step node --test tests/node/client.test.js
 step tests/node/node_modules/.bin/tsc -p tests/node
-step scripts/mutants.sh
+[[ ${1-} == --without-mutants ]] || step scripts/mutants.sh

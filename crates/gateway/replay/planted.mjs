@@ -3,13 +3,13 @@
 // number, and replays the same customers against each error. The replay must fail each time. Errors in the billing stop
 // go to its own drill, because the replay has no customer that billing stops. See ../REPLAY.md.
 //
-//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--out DIR] [--reuse]
+//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/5] [--out DIR] [--reuse]
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { ROOT } from '../test/runtime.mjs';
+import { ROOT, sharded } from '../test/runtime.mjs';
 import { STOPPED } from './life.mjs';
 
 const [CATALOG, LEDGER, ACCOUNT, COMPUTERS, ACCESS, RELAY, LIB] = ['src/catalog.rs', 'crates/gateway/src/ledger.rs', 'crates/gateway/src/account.rs', 'crates/gateway/src/account/computers.rs', 'crates/gateway/src/access.rs', 'crates/gateway/src/relay.rs', 'crates/gateway/src/lib.rs'];
@@ -88,7 +88,7 @@ pub fn planted(error: usize) -> bool {
 
 const { values: opt } = parseArgs({
   options: {
-    requests: { type: 'string', default: '8000' }, together: { type: 'string', default: String(Math.max(1, Math.floor(os.availableParallelism() / 4))) }, only: { type: 'string', multiple: true },
+    requests: { type: 'string', default: '8000' }, together: { type: 'string', default: String(Math.max(1, Math.floor(os.availableParallelism() / 4))) }, only: { type: 'string', multiple: true }, shard: { type: 'string', default: '1/1' },
     out: { type: 'string', default: path.join(ROOT, 'target/planted') }, reuse: { type: 'boolean', default: false },
   },
 });
@@ -117,7 +117,9 @@ function build() {
   run('-d', 'build-lossy', '--', '--features', 'lossy-control');
 }
 
+const mine = sharded(opt.shard);
 const built = (dir) => path.join(opt.out, 'source/crates/gateway', dir);
+/// Every shard replays without an error first. An error counts as caught only on a build and a machine where that passes.
 const cases = [
   { name: 'no error', args: [], clean: true },
   ...Object.keys(ERRORS).map((name, i) => ({ name, args: ['--first', '--plant', String(i + 1)] })),
@@ -125,7 +127,7 @@ const cases = [
   { name: TAMPER, args: ['--tamper'] },
   { name: 'no error while billing stops an account', drill: 0, clean: true },
   ...Object.keys(STOP_ERRORS).map((name, i) => ({ name, drill: Object.keys(ERRORS).length + i + 1 })),
-].filter((c) => !opt.only || opt.only.includes(c.name));
+].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
