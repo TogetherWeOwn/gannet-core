@@ -38,7 +38,9 @@ With the proof, it compares the whole reply. What the last supplier did decides 
 | --- | --- |
 | refused, or none was asked | `409` with `{"error":"stale_lease","detail":""}` |
 | gave no clear answer, or none within 10 seconds | `502` with the stored `pending` status |
-| sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status |
+| sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status. If the lease ended before the stream began, only its end |
+
+No `accepted`, chunk or tool call may carry a time after the end of the lease that the account object stored. The client must not see output of a request that Core can't settle any more.
 
 A client that left sees no reply. The Worker must then tell Core, with an `abandon`, unless Core refuses a renewal first. The replay accepts a lost lease only if one of the two came, and with the same proof. If neither came, the Worker forgot the client, and that is a difference.
 

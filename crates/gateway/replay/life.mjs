@@ -451,10 +451,13 @@ export class Life {
 
   /// The whole reply to a request that lost its lease. What the last supplier did decides which one is right. If it refused, or
   /// none was asked, only `409 stale_lease`. If its answer was unclear, only a `502`. If it sent a stream, only that stream, and it
-  /// ends with `stopped`, or with `pending` if it had to end in that way without the lost lease too.
+  /// ends with `stopped`, or with `pending` if it had to end in that way without the lost lease too. Nothing of the supplier's
+  /// output may come after the lease ended, so a lease lost before the stream leaves only that end.
   lateReply(ask, step, answer) {
     if (step.crash && crashed(answer)) return;
     const got = reply(answer);
+    const output = answer.lines.filter((l) => ['accepted', 'chunk', 'tool_call'].includes(l.type));
+    this.same('output after a lost lease', [], output.filter((l) => l.g_ts > answer.late?.ends).map((l) => l.type));
     const { attempts } = this.book.requests.get(ask.key);
     const last = attempts.at(-1);
     const expected = () => {
@@ -466,7 +469,7 @@ export class Life {
       // A crash while it settles looks to Core like a broken stream.
       const cause = /^settle\.(pre|mid|post)/.test(step.crash) ? 'stream_broken' : step.ending === 'gone' ? null : CAUSES[step.ending];
       if (cause && got.lines.at(-1)?.type === 'pending') return this.pendingReply(ask, step, { cause, ...(step.crash && lostStatus(answer) && { status: null }) });
-      return { ...accepted, lines: [...accepted.lines, { type: 'stopped', reason: 'lease_lost' }] };
+      return { ...accepted, lines: [...(output.length ? accepted.lines : []), { type: 'stopped', reason: 'lease_lost' }] };
     };
     this.same('reply after a lost lease', expected(), got);
   }

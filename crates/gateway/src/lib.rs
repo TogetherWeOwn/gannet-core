@@ -21,6 +21,7 @@ mod relay;
 mod system;
 mod web;
 
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -523,6 +524,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
     } else {
         return error(503, "prompts_unavailable");
     };
+    let leased_at = Cell::new(relay::now());
     let reserved: Reserved = match gate
         .call(
             "reserve",
@@ -612,7 +614,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
                 Ok::<_, worker::Error>((upstream, refusal))
             });
             let timeout = Box::pin(Delay::from(Duration::from_millis(first_byte_ms)));
-            let renewal = Box::pin(keep_lease(&gate, &request, epoch, faults));
+            let renewal = Box::pin(keep_lease(&gate, &request, epoch, &leased_at, faults));
             match select(select(send, timeout), renewal).await {
                 Either::Left((Either::Left((result, _)), _)) => Some(result),
                 Either::Left((Either::Right(_), _)) => None,
@@ -633,6 +635,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
                 ctx,
                 request,
                 epoch,
+                leased_at: leased_at.get(),
                 band,
                 attempt,
                 route: route.clone(),
@@ -686,9 +689,19 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
 }
 
 /// Renews the lease while a supplier owes its first byte or a whole refusal, which may take
-/// longer than a lease. The caller drops this when the wait is over. A lost lease or a cancel
-/// shows in the caller's next operation.
-async fn keep_lease(gate: &Gate, request: &RequestKey, epoch: i64, faults: Faults) -> Infallible {
+/// longer than a lease. The caller drops this when the wait is over.
+///
+/// It reports nothing but `leased_at`, when the last successful renewal was sent. After a refusal,
+/// the account object checks the lease and a cancel in the caller's next operation. After a 200,
+/// `relay` checks the lease before it sends any output, and sees a cancel only at its own next
+/// renewal. A stream that ends before that is charged.
+async fn keep_lease(
+    gate: &Gate,
+    request: &RequestKey,
+    epoch: i64,
+    leased_at: &Cell<f64>,
+    faults: Faults,
+) -> Infallible {
     let every = Duration::from_millis(var_i64(&gate.env, "RENEW_MS", 1_000) as u64);
     let lease = Lease {
         request: request.clone(),
@@ -696,8 +709,12 @@ async fn keep_lease(gate: &Gate, request: &RequestKey, epoch: i64, faults: Fault
     };
     loop {
         Delay::from(every).await;
-        if !faults.stall_renewal && !faults.renew_on_chunks {
-            let _ = gate.call::<_, Renewed>("renew", &lease).await;
+        if faults.stall_renewal || faults.renew_on_chunks {
+            continue;
+        }
+        let asked = relay::now();
+        if gate.call::<_, Renewed>("renew", &lease).await.is_ok() {
+            leased_at.set(asked);
         }
     }
 }

@@ -746,7 +746,7 @@ export async function stale_completion(t) {
   const acct = t.acct('stale');
   await fund(t, acct, 'monthly', X);
   const r = await chat(t.base(), acct, body('stale-1'), { scenario: std({ chunks: 6, pause_ms: 1000, on_close: 'finish' }), fault: 'stall-renewal' });
-  t.check('the stalled writer’s completion is rejected', last(r, 'stopped')?.reason === 'lease_lost' && !r.lines.some((l) => l.type === 'receipt'), last(r, 'stopped'));
+  t.check('the stalled writer ends with lease_lost and no receipt', last(r, 'stopped')?.reason === 'lease_lost' && !r.lines.some((l) => l.type === 'receipt'), last(r, 'stopped'));
   const ends = leaseEnd(t, acct, 'stale-1');
   t.check('the client gets output while the lease holds, and none after it', r.chunks > 0 && output(r).every((l) => l.g_ts <= ends), output(r).map((l) => [l.type, l.g_ts - ends]));
   const s = await status(t, acct, 'stale-1');
