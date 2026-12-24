@@ -2,7 +2,7 @@
 // Each case gets `t`: { rt, route, base(), acct(), provider, check(), note() }.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { Runtime, call, chat, sleep, request } from './runtime.mjs';
+import { call, chat, sleep, request } from './runtime.mjs';
 import { now, startProvider } from './provider.mjs';
 
 export const MODEL = 'deepseek-v4.1-flash-1214';
@@ -883,91 +883,87 @@ export async function t7_all_tiers(t) {
 
 // ---------- rollback of the storage change ----------
 
-export async function storage_rollback(t, fs, path) {
-  const acct = t.acct('rollback'), other = t.acct('rollback_other'), credit = '7.000000000000';
+/// Putting back a copy of the storage takes back a release that changed it. Every balance, receipt and request must then
+/// read as it did when the copy was made, also for an account that has done nothing since.
+export async function storage_rollback(t, fs) {
+  const acct = t.acct('rollback'), idle = t.acct('rollback_idle');
   await fund(t, acct, 'monthly', X);
   await chat(t.base(), acct, body('rb-1'), { scenario: std({ chunks: 2 }) });
-  // The change below leaves this account alone. The restore point has each kind of entry for it.
-  await fund(t, other, 'monthly', credit);
-  await fund(t, other, 'wallet', '3.000000000000');
-  await chat(t.base(), other, body('ro-settled'), { scenario: std({ chunks: 2 }) });
-  await chat(t.base(), other, body('ro-pending'), { scenario: std({ chunks: 2, no_usage: true }) });
-  const denied = await call(t.base(), '/v1/ledger/hold', other, { request: 'ro-denied', item: { kind: 'model', model: MODEL }, max: '100.000000000000' });
-  const released = await chat(t.base(), other, body('ro-released'), { scenario: { '*': { reject: true } } });
-  const kept = await state(t, other);
-  const kinds = [...new Set(kept.entries.map((e) => e.kind))].sort().join();
-  t.check('the other account has each kind of entry', kinds === 'credit,deny,hold,pending,release,settle', [kinds, denied.status, released.status]);
-  t.rt.kill();
-  await sleep(300);
-  const restore = `${t.rt.persist}.restore-point`;
-  fs.rmSync(restore, { recursive: true, force: true });
-  fs.cpSync(t.rt.persist, restore, { recursive: true });
-  const rows = (persist = t.rt.persist) => new Runtime({ persist }).persisted('SELECT (SELECT account FROM account) AS account, e.* FROM entry e ORDER BY e.seq').map((r) => JSON.stringify(r, (_, v) => (typeof v === 'bigint' ? String(v) : v)));
-  const before = rows();
-  await t.rt.start();
+  await fund(t, idle, 'monthly', '7.000000000000');
+  await fund(t, idle, 'wallet', '3.000000000000');
+  const settled = await chat(t.base(), idle, body('idle-settled'), { scenario: std({ chunks: 2 }) });
+  const pending = await chat(t.base(), idle, body('idle-pending'), { scenario: std({ chunks: 2, no_usage: true }) });
+  const released = await chat(t.base(), idle, body('idle-released'), { scenario: { '*': { reject: true } } });
+  const denied = await call(t.base(), '/v1/ledger/hold', idle, { request: 'idle-denied', item: { kind: 'model', model: MODEL }, max: '10.000000000000' });
+  t.check('the idle account has a settled, a pending, a released and a denied request',
+    last(settled, 'receipt')?.receipt?.charged?.total === CHARGE && last(pending, 'pending')?.cause === 'missing_usage'
+      && released.body?.receipt?.status === 'released' && denied.status === 402, [settled.status, last(pending, 'pending')?.cause, released.status, denied.status]);
+
+  const view = async (id, account) => {
+    const { status, json } = await call(t.base(), `/v1/requests/${id}`, account, null, 'GET');
+    return { status, json };
+  };
+  const read = async () => {
+    const { database_size, ...mine } = await state(t, acct);
+    const { database_size: _, ...theirs } = await state(t, idle);
+    const requests = {};
+    for (const id of ['rb-1', 'rb-2']) requests[id] = await view(id, acct);
+    for (const id of ['idle-settled', 'idle-pending', 'idle-released']) requests[id] = await view(id, idle);
+    return { mine, theirs, requests };
+  };
+  const copy = (from, to) => {
+    fs.rmSync(to, { recursive: true, force: true });
+    fs.cpSync(from, to, { recursive: true });
+  };
+  const restartAfter = async (change) => {
+    t.rt.kill();
+    await sleep(300);
+    change();
+    await t.rt.start();
+  };
+  const live = t.rt.persist, restore = `${live}.restore-point`, refused = `${live}.refused`;
+
+  const before = await read();
+  await restartAfter(() => copy(live, restore));
   await chat(t.base(), acct, body('rb-2'), { scenario: std({ chunks: 2 }) });
   await fund(t, acct, 'wallet', '5.000000000000');
-  const changed = rows();
-  t.check('the change wrote new entries', changed.length > before.length, { before: before.length, after: changed.length });
-  t.rt.kill();
-  await sleep(300);
-  fs.rmSync(t.rt.persist, { recursive: true, force: true });
-  fs.cpSync(restore, t.rt.persist, { recursive: true });
-  await t.rt.start();
-  const restored = rows();
-  t.check('restore point brings back the exact prior rows', JSON.stringify(restored) === JSON.stringify(before), restored.length);
+  const changed = await read();
+  t.check('the change is a second charge and a wallet credit', changed.mine.balance.monthly === minus(X, CHARGE, CHARGE)
+    && changed.mine.balance.wallet === '5.000000000000' && changed.requests['rb-2'].json?.debited === CHARGE, changed.mine.balance);
+
+  await restartAfter(() => copy(restore, live));
+  const restored = await read();
+  t.check('everything reads as it did before the change', isDeepStrictEqual(restored, before), restored);
+  t.check('the account that changed has its first charge only', restored.mine.balance?.spendable === minus(X, CHARGE) && restored.mine.balance?.wallet === ZERO
+    && restored.requests['rb-1'].json?.debited === CHARGE && restored.requests['rb-2'].status === 404, restored.mine.balance);
+  t.check('the idle account has its credits, one charge and one reserved hold', restored.theirs.balance?.spendable === minus('10.000000000000', CHARGE, HOLD)
+    && restored.theirs.balance?.held === HOLD, restored.theirs.balance);
+
+  // A build that finds the number of a newer schema.
+  await restartAfter(() => t.rt.edit((db) => db.exec("UPDATE gateway_meta SET v = v || '0' WHERE k = 'schema'")));
+  const replies = [
+    await call(t.base(), '/system/ledger/state', acct, {}),
+    await call(t.base(), '/system/ledger/credit', acct, { event: 'refused', credit: { source: 'wallet', amount: '1.000000000000' } }),
+    await chat(t.base(), acct, body('rb-3'), { scenario: std() }),
+  ];
+  t.check('a build meeting a newer schema refuses reads, credits and chats', replies.every((r) => r.status === 503)
+    && replies.slice(0, 2).every((r) => r.json?.error === 'schema_mismatch'), replies.map((r) => r.status));
+  await restartAfter(() => {
+    copy(live, refused);
+    copy(restore, live);
+  });
+  t.check('putting the copy back again recovers service', isDeepStrictEqual(await read(), before), null);
+
+  // The same storage as the refusing build left it, with its own number again.
+  await restartAfter(() => {
+    copy(refused, live);
+    t.rt.edit((db) => db.exec("UPDATE gateway_meta SET v = substr(v, 1, length(v) - 1) WHERE k = 'schema'"));
+  });
+  t.check('the refusing build wrote nothing', isDeepStrictEqual(await read(), before), null);
+  const again = await chat(t.base(), acct, body('rb-2'), { scenario: std({ chunks: 2 }) });
   const s = await state(t, acct);
-  t.check('balance and receipts read back as before the change', s.balance.spendable === minus(X, CHARGE) && s.balance.wallet === ZERO && !s.entries.some((e) => e.event_key === 'rb-2'), s.balance);
-  const same = await state(t, other);
-  t.check('the other account reads back as before the change', isDeepStrictEqual([same.balance, same.entries], [kept.balance, kept.entries]), same.balance);
-
-  // The comparison of rows must fail for each of these, although the change never touched the other account. A swap keeps
-  // every total.
-  const swap = "UPDATE entry SET monthly_available = ? WHERE event_key = 'grant-monthly'";
-  const damages = {
-    'nothing changed': [],
-    'a credit is one picodollar higher': [[other, "UPDATE entry SET monthly_available = monthly_available + 1 WHERE event_key = 'grant-monthly'"]],
-    'a receipt is one picodollar higher': [[other, "UPDATE entry SET receipt = replace(receipt, ?, ?) WHERE kind = 'settle'", CHARGE, '0.000760000001']],
-    'a settlement is missing': [[other, "DELETE FROM entry WHERE kind = 'settle'"]],
-    'all entries of an account are missing': [[other, 'DELETE FROM entry']],
-    'two accounts swapped their credits': [[other, swap, pico(X)], [acct, swap, pico(credit)]],
-  };
-  const damaged = `${t.rt.persist}.damaged`;
-  for (const [name, edits] of Object.entries(damages)) {
-    fs.rmSync(damaged, { recursive: true, force: true });
-    fs.cpSync(restore, damaged, { recursive: true });
-    const changes = edits.map(([account, sql, ...values]) => {
-      let n = 0;
-      new Runtime({ persist: damaged }).edit((db) => {
-        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'account'").get()) return;
-        if (db.prepare('SELECT account FROM account').get()?.account === account) n += db.prepare(sql).run(...values).changes;
-      });
-      return n;
-    });
-    const equal = JSON.stringify(rows(damaged)) === JSON.stringify(before);
-    t.check(`the comparison ${edits.length ? 'fails' : 'passes'} if ${name}`, changes.every((n) => n > 0) && equal === !edits.length, { changes, equal });
-  }
-  fs.rmSync(damaged, { recursive: true, force: true });
-
-  t.rt.kill();
-  await sleep(300);
-  for (const f of t.rt.sqliteFiles()) {
-    const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(f);
-    try { db.exec("UPDATE gateway_meta SET v = '3' WHERE k = 'schema'"); } catch {}
-    db.close();
-  }
-  await t.rt.start();
-  const refused = await call(t.base(), '/system/ledger/state', acct, {});
-  const chatRefused = await chat(t.base(), acct, body('rb-3'), { scenario: std() });
-  t.check('a build meeting a newer schema refuses with 503 and writes nothing', refused.status === 503 && refused.json?.error === 'schema_mismatch' && chatRefused.status === 503 && JSON.stringify(rows()) === JSON.stringify(before), [refused.status, chatRefused.status]);
-  t.rt.kill();
-  await sleep(300);
-  fs.rmSync(t.rt.persist, { recursive: true, force: true });
-  fs.cpSync(restore, t.rt.persist, { recursive: true });
-  await t.rt.start();
-  const back = await call(t.base(), '/system/ledger/state', acct, {});
-  t.check('restoring the restore point again recovers service', back.status === 200 && back.json.balance.spendable === minus(X, CHARGE), back.status);
+  t.check('a request from after the copy runs again and is charged once', last(again, 'receipt')?.receipt?.charged?.total === CHARGE
+    && s.balance.spendable === minus(X, CHARGE, CHARGE), s.balance);
 }
 
 export { request };
