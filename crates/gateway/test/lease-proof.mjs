@@ -5,8 +5,8 @@ import test from 'node:test';
 import { due } from '../replay/proof.mjs';
 
 const LEASE = 3_000;
-/// The empty requests of a machine that answers in `ms`, with stops of `[from, to]`.
-const machine = (stops = [], ms = 3) => Array.from({ length: 480 }, (_, i) => i * 25 - 2_000).map((from) => {
+/// The empty requests of a machine that answers in `ms`, with stops of `[from, to]`. One is sent every 25 ms, the first of them at `phase`.
+const machine = (stops = [], ms = 3, phase = 0) => Array.from({ length: 480 }, (_, i) => i * 25 - 2_000 + phase).map((from) => {
   const stop = stops.find(([a, b]) => from + ms > a && from < b);
   return { from, to: stop ? stop[1] + ms : from + ms };
 });
@@ -116,6 +116,84 @@ test('a refusal around a renewal: it excuses a missing one only if a healthy wri
       assert.equal(keeps(LEASE + 100, omitted.timers[3]), true, `${at}, after a renewal`);
       assert.equal(keeps(LEASE + 1_100, op === 'renew' ? undefined : LEASE + 1_000), false, `${at}, after a renewal and a longer stop`);
     }
+  }
+});
+
+// How long after the due time an answer can still excuse a missed renewal. REPLAY.md gives these limits. The renewal is due at 1,000
+// after one at 0, or at 1,010 if the first attempt was sent at 10. The stop lasts until the lease has ended.
+const LAST = { 'attempt/refused': [76, 100], settle: [76, 100], abandon: [76, 100], attempt: [126, 150], release: [126, 150] };
+/// The last answer for which a missing renewal is excused, at each time that the probes can have, as the earliest and the latest.
+const doubt = (facts, stop) => {
+  const last = Array.from({ length: 25 }, (_, phase) => {
+    for (let answer = 1_300; answer > 900; answer--) if (lost(machine([[stop(answer), LEASE + 100]], 3, phase), facts(answer))) return answer;
+    return null;
+  });
+  return [Math.min(...last), Math.max(...last)];
+};
+for (const [name, renewed, sent, due] of [['a later', true, -100, 1_000], ['the first', false, 10, 1_010]]) {
+  test(`${name} renewal is missing: the last answer that excuses it depends on the operation if the machine stops at once`, () => {
+    for (const [op, [earliest, latest]] of Object.entries(LAST)) {
+      const once = (answer) => ({ op, renewed, supplier: answer, timers: [sent, answer] });
+      assert.deepEqual(doubt(once, (answer) => answer + 1), [due + earliest, due + latest], `${op}, a stop right after the answer`);
+      // A second supplier is asked, and says something just before the lease ends. The stop comes long after the first answer.
+      const twice = (answer) => ({ op, renewed, attempts: 2, supplier: LEASE - 50, timers: [sent, answer, answer + 20, LEASE - 50] });
+      assert.deepEqual(doubt(twice, () => 1_350), [due + 53, due + 77], `${op}, a later stop`);
+    }
+  });
+}
+
+// From the review of #64. The lease was never renewed, because the first supplier answered before that was due, or because the Worker
+// forgot it. The attempt is sent at 10, so a healthy writer renews at 1,010. It keeps the lease from then until 4,010.
+test('a late first answer before the first renewal: a stop excuses the operation after it, but not a missed renewal', () => {
+  for (const op of Object.keys(LAST)) for (let answer = 100; answer <= 2_900; answer += 10) {
+    const facts = { op, supplier: answer, timers: [10, answer] };
+    const at = `${op}, an answer at ${answer} ms`;
+    assert.equal(lost(machine(), facts), false, `${at}, no stop`);
+    if (answer < 1_010) assert.equal(lost(machine([[answer + 1, LEASE + 100]]), facts), true, `${at}, a stop right after it`);
+    if (answer > 1_160) assert.equal(lost(machine([[answer + 1, LEASE + 100]]), facts), false, `${at}, a stop right after it`);
+    // The runtime stands still from 500, and hears the supplier only after the lease. The renewal waited as well.
+    if (answer > 500) assert.equal(lost(machine([[500, LEASE + 100]]), facts), true, `${at}, a stop before it`);
+    // The writer had time for what follows the answer.
+    if (answer < 1_000) assert.equal(lost(machine([[answer + 200, LEASE + 100]]), facts), false, `${at}, a stop long after it`);
+  }
+});
+
+test('a late first refusal and a second attempt before the first renewal: a stop excuses what a healthy writer had not done yet', () => {
+  // Refused at 900 and sent again at 920, so the renewal is due at 1,920. The second supplier refuses at 1,800 or at 2,400.
+  for (const op of ['attempt/refused', 'release', 'settle']) {
+    const facts = (second) => ({ op, attempts: 2, supplier: second, timers: [10, 900, 920, second] });
+    assert.equal(lost(machine([[1_300, LEASE + 100]]), facts(2_400)), true, op);
+    assert.equal(lost(machine([[1_801, LEASE + 100]]), facts(1_800)), true, op);
+    assert.equal(lost(machine([[2_401, LEASE + 100]]), facts(2_400)), false, `${op}, a missed renewal`);
+    assert.equal(lost(machine(), facts(1_800)), false, `${op}, no stop`);
+  }
+});
+
+test('a slow Worker that sent the first attempt late: its answer does not count as a late one', () => {
+  // The supplier needed 5 ms each time. A correct writer was done long before the stop.
+  for (const op of Object.keys(LAST)) for (const sent of [400, 900, 1_500]) {
+    assert.equal(lost(machine([[sent + 6, LEASE + 100]]), { op, supplier: sent + 5, timers: [sent, sent + 5] }), false, `${op}, sent at ${sent} ms`);
+  }
+});
+
+// A writer hears the refusal, stores it, and stores and sends the next attempt. Each of the three calls may take two probes, so about 50 ms.
+test('the attempt after a refusal: a healthy writer has three calls to send it', () => {
+  // Refused at 500. The writer is in its third call when a stop begins at 640. The attempt leaves at 1,803, and a second stop
+  // holds back the renewal that is due at 2,803.
+  const stops = [[640, 1_800], [2_700, LEASE + 100]];
+  const facts = { op: 'renew', renewed: true, attempts: 2, supplier: 1_803, timers: [-100, 500, 1_803] };
+  assert.equal(lost(machine(stops), facts), true);
+  assert.equal(lost(machine(stops.slice(0, 1)), facts), false, 'without the second stop');
+});
+
+test('the attempt after a refusal: a slow Worker gains nothing after the three calls', () => {
+  // Refused at 500. Three calls end by 650, so a correct writer renews by about 1,700, long before the stop.
+  const stops = [[2_300, LEASE + 100]];
+  const facts = (sent) => ({ op: 'renew', renewed: true, attempts: 2, supplier: sent, timers: [-100, 500, sent] });
+  const limit = due(machine(), { from: 0, ...facts(650) }, 20_000);
+  for (let sent = 650; sent <= 2_250; sent += 50) {
+    assert.equal(due(machine(), { from: 0, ...facts(sent) }, 20_000), limit, `sent at ${sent} ms`);
+    assert.equal(lost(machine(stops), facts(sent)), false, `sent at ${sent} ms`);
   }
 });
 
