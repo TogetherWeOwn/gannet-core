@@ -39,6 +39,10 @@ The bound also counts against the plan's tokens per minute. English text runs at
 
 The charge comes from the supplier's usage record. The account object keeps both bounds with the request and refuses usage past either one, on the stream and in reconciliation. Such a request stays pending until someone reviews it. It keeps its hold and its stream slot, and nothing is debited.
 
+A client can leave while a supplier still owes its answer. If every supplier that was asked refuses, the hold goes back and nobody else is asked. Otherwise the request stays pending and nothing is debited. Its cause is `cancelled` after `POST /v1/cancel`, and `client_gone` after a lost connection. A cancel that gets `active` back always comes before the answer that follows. Reconciliation still charges such a request if the supplier's record shows that it completed the work.
+
+Gannet knows that a connection is lost when the runtime reports it or a write fails. Locally, the runtime reports a reset at once, but not a plain close. Until then the next supplier can still be asked, and a complete answer is charged.
+
 ## Privacy
 
 The question goes from the Worker to the supplier and nowhere else. The account object receives a fingerprint, the two bounds and the model. The fingerprint is an HMAC under `PROMPT_KEY`, because a plain hash of a short question can be confirmed by guessing. After `PROMPT_KEY` changes, a repeat of an earlier prompt gets 409 instead of its receipt. Read the receipt by its ID.

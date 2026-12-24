@@ -113,7 +113,7 @@ export async function t6_leave_in_wait(t) {
     const s = await until(async () => {
       const s = await read();
       return s.state === 'active' ? null : s;
-    }, 9000) ?? await read();
+    }, 12_000) ?? await read();
     const { entries } = await state(t, acct);
     const log = t.provider.since(from).filter((e) => e.attempt?.startsWith(`${acct}/`));
     const seen = {

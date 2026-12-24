@@ -24,6 +24,7 @@ mod web;
 use std::convert::Infallible;
 use std::time::Duration;
 
+use futures_channel::oneshot;
 use futures_util::StreamExt;
 use futures_util::future::{Either, select};
 use gannet_core::access::policy::Refusal;
@@ -42,9 +43,10 @@ use worker::{
 
 pub use account::Account;
 use account::{
-    AbandonIn, AttemptIn, AttemptRef, Evidence, Fail, Lease, PendingCause, PendingItem,
-    ReconcileIn, Reconciled, Renewed, RequestRef, RequestStatus, ReserveIn, Reserved, json,
-    var_i64,
+    AbandonIn, AttemptIn, AttemptRef, Evidence, Fail, Lease,
+    PendingCause::{self, ClientGone, UpstreamUncertain},
+    PendingItem, ReconcileIn, Reconciled, Renewed, RequestRef, RequestStatus, ReserveIn, Reserved,
+    json, var_i64,
 };
 pub use capacity::Capacity;
 use capacity::{AllocateIn, Allocation};
@@ -137,6 +139,13 @@ pub struct Gate {
 pub struct CallError {
     pub status: u16,
     pub body: String,
+}
+
+impl CallError {
+    /// Whether the account object failed with this code.
+    fn is(&self, code: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(&self.body).is_ok_and(|v| v["error"] == code)
+    }
 }
 
 impl Gate {
@@ -296,7 +305,15 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
                 .set("cache-control", "private, no-store")?;
             Ok(response)
         }
-        (Method::Post, "/v1/chat") => chat(req, gate, ctx).await,
+        (Method::Post, "/v1/chat") => {
+            // The runtime ends a request whose client hung up, and with it the wait for a supplier.
+            // Stay until the hold is returned, pending or in the relay's care.
+            let (_working, done) = oneshot::channel::<()>();
+            ctx.wait_until(async {
+                let _ = done.await;
+            });
+            chat(req, gate, ctx).await
+        }
         (Method::Post, "/v1/cancel") => {
             let input: RequestRef = match body(&mut req).await {
                 Ok(v) => v,
@@ -573,8 +590,14 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
     struct Admitted {
         attempt: String,
     }
+    // Whether the runtime saw the client hang up. It misses a plain TCP close until a write fails.
+    let client_gone = || req.inner().signal().aborted();
     // Only a definitive refusal permits one qualified replacement.
     for (i, route) in routes.iter().take(2).enumerate() {
+        // Nobody would read the answer, and no supplier has begun work: return the hold.
+        if client_gone() {
+            break;
+        }
         let n = i as i64 + 1;
         let attempt = match gate
             .call::<_, Admitted>(
@@ -622,12 +645,19 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
         let (upstream, refusal) = match outcome {
             None => {
                 controller.abort();
-                return uncertain(&gate, &request, epoch, "timeout").await;
+                return uncertain(&gate, &request, epoch, UpstreamUncertain, "timeout").await;
             }
-            Some(Err(_)) => return uncertain(&gate, &request, epoch, "fetch_error").await,
+            Some(Err(_)) => {
+                return uncertain(&gate, &request, epoch, UpstreamUncertain, "fetch_error").await;
+            }
             Some(Ok(answer)) => answer,
         };
         if upstream.status_code() == 200 {
+            // The runtime would never read the relay's stream, and the relay would wait for ever.
+            if client_gone() {
+                controller.abort();
+                return uncertain(&gate, &request, epoch, ClientGone, "client_gone").await;
+            }
             return relay::start(relay::Start {
                 gate,
                 ctx,
@@ -647,7 +677,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .is_some_and(|v| v["error"]["work_started"] == serde_json::Value::Bool(false));
         if !definitive {
-            return uncertain(&gate, &request, epoch, "upstream_status").await;
+            return uncertain(&gate, &request, epoch, UpstreamUncertain, "upstream_status").await;
         }
         if let Err(e) = gate
             .call::<_, serde_json::Value>(
@@ -771,6 +801,7 @@ async fn uncertain(
     gate: &Gate,
     request: &RequestKey,
     epoch: i64,
+    cause: PendingCause,
     failure: &str,
 ) -> worker::Result<Response> {
     let status: Result<RequestStatus, _> = gate
@@ -779,9 +810,9 @@ async fn uncertain(
             &AbandonIn {
                 request: request.clone(),
                 epoch,
-                cause: PendingCause::UpstreamUncertain,
+                cause,
                 forwarded: 0,
-                signal_aborted: None,
+                signal_aborted: (cause == ClientGone).then_some(true),
             },
         )
         .await;

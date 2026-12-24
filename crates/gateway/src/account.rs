@@ -1141,6 +1141,10 @@ impl Account {
                         row.state == ReqState::Settled.as_str() && row.lease_epoch == input.epoch;
                     if !replay {
                         live(&sql, &input.request, input.epoch, now)?;
+                        // The cancel was answered while nothing had settled, so nothing may now.
+                        if row.cancel_requested != 0 {
+                            return Err(Fail::Http(409, "cancelled"));
+                        }
                         within_limit(&sql, &input.request, &input.usage)?;
                     }
                     let expected = if replay { "completed" } else { "dispatched" };

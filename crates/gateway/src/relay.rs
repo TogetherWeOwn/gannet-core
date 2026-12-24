@@ -3,9 +3,9 @@
 //! Three tasks share one [`Shared`]: the driver reads the supplier and settles, the
 //! renewer extends the lease on a timer whatever the supplier is doing, and the
 //! response stream writes a keepalive line while the supplier is silent. A failed
-//! write is how a dropped client is noticed: locally `request.signal` fires only in the
-//! same tick as that failure, never during silence. Once a byte has been forwarded the
-//! attempt is never retried.
+//! write is how a client that closed its connection is noticed: locally `request.signal`
+//! fires only in the same tick as that failure, never during silence. Once a byte has
+//! been forwarded the attempt is never retried.
 
 use std::cell::Cell;
 use std::future::Future;
@@ -380,6 +380,7 @@ impl Driver {
         };
         let receipt = match self.gate.call::<_, Receipt>("settle", &input).await {
             Ok(r) => r,
+            Err(e) if e.is("cancelled") => return End::Pending(PendingCause::Cancelled),
             Err(e) if e.status == 409 => {
                 self.shared.stop(&self.shared.lease_lost);
                 return End::LeaseLost;
