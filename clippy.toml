@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "read time from the Store clock callback so ledger timestamps stay deterministic and checked against SafeInt" },
+]

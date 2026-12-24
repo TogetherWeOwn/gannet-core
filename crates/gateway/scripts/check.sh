@@ -12,6 +12,7 @@ lint() {
   cargo fmt --check
   cargo clippy --locked --target wasm32-unknown-unknown --all-targets -- -D warnings
   cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features lossy-control -- -D warnings
+  cargo deny --locked --config ../../deny.toml check
   cargo test --locked --lib
 }
 

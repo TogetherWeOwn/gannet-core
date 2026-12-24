@@ -460,7 +460,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
             amount: usd("1.000000000000"),
         },
     )
-    .unwrap();
+    .expect("grant monthly fixture credit");
     l.credit(
         &evt("evt-topup-wallet"),
         &Credit {
@@ -468,7 +468,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
             amount: usd("5.000000000000"),
         },
     )
-    .unwrap();
+    .expect("grant wallet fixture credit");
 
     let held = hold(&mut l, "req-held", deepseek(), "0.010000000000");
 
@@ -480,7 +480,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
     };
     let settled = l
         .settle(&req("req-settled"), &evt("evt-settled"), &usage)
-        .unwrap();
+        .expect("settle fixture hold");
 
     hold(
         &mut l,
@@ -496,7 +496,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
             &evt("evt-released"),
             ReleaseReason::NotDispatched,
         )
-        .unwrap();
+        .expect("release fixture hold");
 
     hold(
         &mut l,
@@ -512,7 +512,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
             &evt("evt-pending"),
             PendingReason::UsageUnknown,
         )
-        .unwrap();
+        .expect("mark fixture hold pending");
 
     let denied = hold(&mut l, "req-denied", deepseek(), "100.000000000000");
 
@@ -523,14 +523,14 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         cached: 0,
     };
     l.settle(&req("req-corrected"), &evt("evt-corrected-settle"), &usage)
-        .unwrap();
+        .expect("settle corrected fixture hold");
     let refund = Correction {
         refund: usd("0.000760000000"),
         reason: CorrectionReason::BillingError,
     };
     let corrected = l
         .correct(&req("req-corrected"), &evt("evt-corrected"), &refund)
-        .unwrap();
+        .expect("correct fixture receipt");
 
     hold(
         &mut l,
@@ -546,7 +546,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
             &evt("evt-split"),
             &Usage::MachineSeconds(18_000),
         )
-        .unwrap();
+        .expect("settle split fixture hold");
 
     // "." and ".." come last, so every receipt above keeps its sequence and balance.
     hold(&mut l, ".", deepseek(), "0.010000000000");
@@ -556,7 +556,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         cached: 0,
     };
     l.settle(&req("."), &evt("evt-dot-settled"), &usage)
-        .unwrap();
+        .expect("settle dot fixture hold");
     hold(
         &mut l,
         "..",
@@ -570,7 +570,7 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         &evt("evt-dot-dot-released"),
         ReleaseReason::NotDispatched,
     )
-    .unwrap();
+    .expect("release dot-dot fixture hold");
 
     let lists = [
         "req-held",
@@ -583,7 +583,12 @@ fn fixtures() -> (Vec<(&'static str, Receipt)>, Lists) {
         ".",
         "..",
     ]
-    .map(|request| (request, Receipts(l.receipts(&req(request)).unwrap())))
+    .map(|request| {
+        (
+            request,
+            Receipts(l.receipts(&req(request)).expect("read fixture receipts")),
+        )
+    })
     .into();
     let receipts = vec![
         ("held", held),
@@ -603,7 +608,9 @@ fn hold(ledger: &mut Ledger, request: &str, item: Item, max: &str) -> Receipt {
         item,
         max: usd(max),
     };
-    ledger.hold(&req(request), &hold).unwrap()
+    ledger
+        .hold(&req(request), &hold)
+        .expect("record fixture hold")
 }
 
 fn pretty<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
