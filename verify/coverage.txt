@@ -1,0 +1,25 @@
+kind                          base        head   (distinct/total)
+case PASS                181/182     181/182  
+mutant killed              1/80        1/80   
+mutant started            80/80       80/80   
+node total fail                  0           0
+node total skipped               0           0
+node total tests                80          80
+node ✔                    80/80       80/80   
+order line                16/16       15/15   
+      differs: PASS 20000 requests, 96143 comparisons, no difference  base 0 head 1
+      differs: PASS 20000 requests, 96145 comparisons, no difference  base 1 head 0
+      differs: PASS the replay catches all 27 planted errors  base 1 head 0
+      differs: ok   NothingIsStranded fails when there is no alarm: Initial, Reserve, Reserve, Attempt, Expire, Call, Crash,   base 1 head 0
+      differs: ok   NothingIsStranded fails when there is no alarm: Initial, Reserve, Reserve, Crash, Expire  base 0 head 1
+      differs: ok   ReleasedMeansNoWork fails when a lost lease returns the money: Initial, Reserve, Attempt, Call, Expire, R  base 0 head 1
+      differs: ok   ReleasedMeansNoWork fails when a lost lease returns the money: Initial, Reserve, Attempt, Expire, Call, R  base 1 head 0
+      differs: ok   ReleasedMeansNoWork fails when no record counts as not started: Initial, Reserve, Attempt, Call, Hear, Ab  base 0 head 1
+      differs: ok   ReleasedMeansNoWork fails when no record counts as not started: Initial, Reserve, Attempt, Expire, Call,   base 1 head 0
+original control           0/0         5/5    
+planted ok                28/28       28/32   
+      differs: no error  base 1 head 5
+rust ignored               3/3         3/3    
+rust ok                  288/288     288/288  
+acceptance checks 3515 3527
+shards: {'mutant started': {'core-mutants (1)': 14, 'core-mutants (2)': 9, 'core-mutants (3)': 37, 'core-mutants (4)': 8, 'core-mutants (5)': 12}, 'case PASS': {'gateway-cases (2)': 44, 'gateway-cases (4)': 43, 'gateway-cases (1)': 44, 'gateway-lossy': 7, 'gateway-cases (3)': 44}, 'planted ok': {'replay-planted (4)': 6, 'replay-planted (1)': 6, 'replay-planted (2)': 7, 'replay-planted (3)': 7, 'replay-planted (5)': 6}}

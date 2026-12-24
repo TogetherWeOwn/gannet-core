@@ -1,0 +1,2 @@
+cd /home/user; W=start-harms-other-accounts
+printf '%s\n' "rs-a head $W none storage_compatibility,t3_crash_mid_stream,kill_writer_recover" "rs-b head $W none stale_completion,lease_timer_renewal,t5_removed_restart_settles_once,t10_burst_pot_retry_release_restart,t5_isolation,t5_former_owner" "rs-good head good none storage_compatibility,t3_crash_mid_stream,kill_writer_recover,t5_removed_restart_settles_once,t10_burst_pot_retry_release_restart" | xargs -P 3 -L 1 bash box/run.sh

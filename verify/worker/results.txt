@@ -1,0 +1,109 @@
+ALL-RUN
+### accepts-newer-schema-base: base tests, Worker accepts-newer-schema, copy damage 'none' -> exit 1
+FAIL exact/direct storage_rollback (4/5, 9238 ms)
+     x a build meeting a newer schema refuses with 503 and writes nothing: [200,200]
+### accepts-newer-schema-head: head tests, Worker accepts-newer-schema, copy damage 'none' -> exit 1
+FAIL exact/direct storage_rollback (6/9, 12778 ms)
+     x a build meeting a newer schema refuses reads, credits and chats: [200,200,200]
+     x the refusing build wrote nothing: null
+     x a request from after the copy runs again and is charged once: {"monthly":"9007.196974740995","wallet":"1.000000000000","held":"0.000000000000","spendable":"9008.196974740995"}
+### copy-idle-base: base tests, Worker good, copy damage 'idle' -> exit 0
+PASS exact/direct streams_third_refused (5/5, 2296 ms)
+PASS exact/direct storage_rollback (5/5, 9303 ms)
+### copy-idle-head: head tests, Worker good, copy damage 'idle' -> exit 1
+PASS exact/direct streams_third_refused (7/7, 2229 ms)
+damaged idle account, entry 4
+damaged idle account, entry 4
+FAIL exact/direct storage_rollback (6/9, 10540 ms)
+     x everything reads as it did before the change: {"mine":{"mode":"exact","balance":{"monthly":"9007.198494740995","wallet":"0.000000000000","held":"0.000000000000","spendable":"9007.198494740995"},"entries":[{"seq":"1","event_
+     x putting the copy back again recovers service: null
+     x the refusing build wrote nothing: null
+### copy-other-base: base tests, Worker good, copy damage 'other' -> exit 1
+PASS exact/direct streams_third_refused (5/5, 2379 ms)
+damaged other account, entry 8
+damaged other account, entry 8
+FAIL exact/direct storage_rollback (3/5, 8639 ms)
+     x restore point brings back the exact prior rows: 11
+     x a build meeting a newer schema refuses with 503 and writes nothing: [503,503]
+### copy-other-head: head tests, Worker good, copy damage 'other' -> exit 0
+PASS exact/direct streams_third_refused (7/7, 2216 ms)
+damaged other account, entry 8
+damaged other account, entry 8
+PASS exact/direct storage_rollback (9/9, 9965 ms)
+### copy-own-base: base tests, Worker good, copy damage 'own' -> exit 1
+PASS exact/direct streams_third_refused (5/5, 2326 ms)
+damaged own account, entry 3
+damaged own account, entry 3
+FAIL exact/direct storage_rollback (3/5, 8855 ms)
+     x restore point brings back the exact prior rows: 11
+     x a build meeting a newer schema refuses with 503 and writes nothing: [503,503]
+### copy-own-head: head tests, Worker good, copy damage 'own' -> exit 1
+PASS exact/direct streams_third_refused (7/7, 2222 ms)
+damaged own account, entry 3
+damaged own account, entry 3
+FAIL exact/direct storage_rollback (5/9, 10825 ms)
+     x everything reads as it did before the change: {"mine":{"mode":"exact","balance":{"monthly":"9007.198494740995","wallet":"0.000000000000","held":"0.000000000000","spendable":"9007.198494740995"},"entries":[{"seq":"1","event_
+     x the account that changed has its first charge only: {"monthly":"9007.198494740995","wallet":"0.000000000000","held":"0.000000000000","spendable":"9007.198494740995"}
+     x putting the copy back again recovers service: null
+     x the refusing build wrote nothing: null
+### good-base: base tests, Worker good, copy damage '' -> exit 0
+PASS exact/direct streams_third_refused (5/5, 2228 ms)
+PASS exact/direct t7_wallet_and_disabled (3/3, 534 ms)
+PASS exact/direct storage_rollback (5/5, 7206 ms)
+### good-head: head tests, Worker good, copy damage '' -> exit 0
+PASS exact/direct streams_third_refused (7/7, 2252 ms)
+PASS exact/direct t7_wallet_and_disabled (5/5, 584 ms)
+PASS exact/direct storage_rollback (9/9, 9493 ms)
+### refusal-on-record-base: base tests, Worker refusal-on-record, copy damage 'none' -> exit 0
+PASS exact/direct streams_third_refused (5/5, 2255 ms)
+PASS exact/direct t7_wallet_and_disabled (3/3, 725 ms)
+### refusal-on-record-head: head tests, Worker refusal-on-record, copy damage 'none' -> exit 1
+FAIL exact/direct streams_third_refused (6/7, 2230 ms)
+     x only the two open streams are on record: ["settled","settled","released","released"]
+FAIL exact/direct t7_wallet_and_disabled (4/5, 321 ms)
+     x only the calls that were paid for are on record: ["settled",null]
+### refusal-takes-credit-base: base tests, Worker refusal-takes-credit, copy damage 'none' -> exit 0
+PASS exact/direct streams_third_refused (5/5, 2270 ms)
+PASS exact/direct t7_wallet_and_disabled (3/3, 582 ms)
+### refusal-takes-credit-head: head tests, Worker refusal-takes-credit, copy damage 'none' -> exit 1
+FAIL exact/direct streams_third_refused (6/7, 2266 ms)
+     x the balance paid for the two open streams only: {"monthly":"9007.197732740995","wallet":"1.000000000000","held":"0.000000000000","spendable":"9008.197732740995"}
+FAIL exact/direct t7_wallet_and_disabled (4/5, 583 ms)
+     x the refusal changed no balance: {"monthly":"9007.199229990995","wallet":"0.000000000000","held":"0.000000000000","spendable":"9007.199229990995"}
+### refusing-build-writes-base: base tests, Worker refusing-build-writes, copy damage 'none' -> exit 1
+FAIL exact/direct storage_rollback (4/5, 9025 ms)
+     x a build meeting a newer schema refuses with 503 and writes nothing: [503,503]
+### refusing-build-writes-head: head tests, Worker refusing-build-writes, copy damage 'none' -> exit 1
+FAIL exact/direct storage_rollback (7/9, 11963 ms)
+     x the refusing build wrote nothing: null
+     x a request from after the copy runs again and is charged once: {"monthly":"9007.197354740995","wallet":"0.000000000000","held":"0.001140000000","spendable":"9007.197354740995"}
+### start-harms-other-base: base tests, Worker start-harms-other-accounts, copy damage 'none' -> exit 1
+PASS exact/direct streams_third_refused (5/5, 2539 ms)
+FAIL exact/direct storage_rollback (2/5, 7670 ms)
+     x the change wrote new entries: {"before":11,"after":11}
+     x restore point brings back the exact prior rows: 8
+     x a build meeting a newer schema refuses with 503 and writes nothing: [503,503]
+### start-harms-other-head: head tests, Worker start-harms-other-accounts, copy damage 'none' -> exit 0
+PASS exact/direct streams_third_refused (7/7, 2329 ms)
+PASS exact/direct storage_rollback (9/9, 13181 ms)
+
+### rs-a: head tests, Worker start-harms-other-accounts, copy damage 'none' -> exit 1
+FAIL exact/direct storage_compatibility (20/29, 19888 ms)
+     x ledger_seq on direct leaves schema and rows intact: false
+     x ledger_seq on proxy leaves schema and rows intact: false
+     x run on direct leaves schema and rows intact: false
+     x run on proxy leaves schema and rows intact: false
+     x mixed on direct leaves schema and rows intact: false
+     x mixed on proxy leaves schema and rows intact: false
+     x partial on direct leaves schema and rows intact: false
+     x partial on proxy leaves schema and rows intact: false
+     x the original file reopens and serves the same settlement once: null
+PASS exact/direct t3_crash_mid_stream (7/7, 3282 ms)
+PASS exact/direct kill_writer_recover (9/9, 3294 ms)
+### rs-good: head tests, Worker good, copy damage 'none' -> exit 0
+PASS exact/direct storage_compatibility (29/29, 19451 ms)
+PASS exact/direct t3_crash_mid_stream (7/7, 3201 ms)
+PASS exact/direct kill_writer_recover (9/9, 3262 ms)
+PASS exact/direct t5_removed_restart_settles_once (8/8, 8680 ms)
+PASS exact/direct t10_burst_pot_retry_release_restart (15/15, 9879 ms)
+

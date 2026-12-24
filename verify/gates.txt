@@ -1,0 +1,42 @@
+.github/workflows/gate-ci-part-deleted.yml | 51482997084 | no jobs, run failure
+.github/workflows/gate-replay-part-deleted.yml | 51482995129 | no jobs, run failure
+gate ci cancelled | 51483000333 | gannet-core-check -> failure | RESULTS=success cancelled
+gate ci cancelled | 51483000333 | gannet-gateway-check -> failure | RESULTS=success success cancelled success
+     {'gateway-drills': 'success', 'gateway-cases': 'cancelled', 'gateway-lossy': 'success', 'gateway-lint': 'success', 'core-checks': 'success', 'core-mutants': 'cancelled'}
+gate ci control | 51483000549 | gannet-gateway-check -> success | RESULTS=success success success success
+gate ci control | 51483000549 | gannet-core-check -> success | RESULTS=success success
+     {'gateway-lint': 'success', 'gateway-drills': 'success', 'gateway-cases': 'success', 'core-checks': 'success', 'core-mutants': 'success', 'gateway-lossy': 'success'}
+gate ci empty-matrix | 51483000431 | gannet-core-check -> failure | RESULTS=success failure
+gate ci empty-matrix | 51483000431 | gannet-gateway-check -> failure | RESULTS=success failure failure success
+     {'core-checks': 'success', 'gateway-lossy': 'success', 'gateway-lint': 'success'}
+gate ci odd-list | 51483000294 | gannet-core-check -> success | RESULTS=success success
+gate ci odd-list | 51483000294 | gannet-gateway-check -> success | RESULTS=success success success success
+     {'gateway-lint': 'success', 'gateway-drills': 'success', 'gateway-cases': 'success', 'core-mutants': 'success', 'gateway-lossy': 'success', 'core-checks': 'success'}
+gate ci one-shard-fails | 51483000312 | gannet-core-check -> failure | RESULTS=success failure
+gate ci one-shard-fails | 51483000312 | gannet-gateway-check -> failure | RESULTS=success success failure success
+     {'gateway-drills': 'success', 'gateway-cases': ['success', 'success', 'failure', 'success'], 'core-checks': 'success', 'core-mutants': ['success', 'success', 'success', 'success', 'failure'], 'gateway-lint': 'success', 'gateway-lossy': 'success'}
+gate ci part-not-in-needs | 51483000411 | gannet-core-check -> failure | RESULTS=success
+gate ci part-not-in-needs | 51483000411 | gannet-gateway-check -> failure | RESULTS=success success success
+     {'gateway-lossy': 'success', 'core-mutants': 'success', 'gateway-cases': 'success', 'gateway-lint': 'success', 'core-checks': 'success', 'gateway-drills': 'success'}
+gate ci part-skipped | 51483000144 | gannet-core-check -> failure | RESULTS=success skipped
+gate ci part-skipped | 51483000144 | gannet-gateway-check -> failure | RESULTS=success success success skipped
+     {'gateway-drills': 'success', 'gateway-lint': 'success', 'core-checks': 'success', 'gateway-cases': 'success', 'gateway-lossy': 'skipped', 'core-mutants': 'skipped'}
+gate replay cancelled | 51483000273 | gannet-replay -> failure | RESULTS=success cancelled
+     {'replay-ledger': 'success', 'replay-planted': 'cancelled'}
+gate replay control | 51483000269 | gannet-replay -> success | RESULTS=success success
+     {'replay-planted': 'success', 'replay-ledger': 'success'}
+gate replay empty-matrix | 51483000195 | gannet-replay -> failure | RESULTS=success failure
+     {'replay-ledger': 'success'}
+gate replay odd-list | 51483000514 | gannet-replay -> success | RESULTS=success success
+     {'replay-ledger': 'success', 'replay-planted': 'success'}
+gate replay one-shard-fails | 51483000214 | gannet-replay -> failure | RESULTS=success failure
+     {'replay-ledger': 'success', 'replay-planted': ['success', 'failure', 'success', 'success', 'success']}
+gate replay part-not-in-needs | 51483000487 | gannet-replay -> failure | RESULTS=success
+     {'replay-ledger': 'success', 'replay-planted': 'success'}
+gate replay part-skipped | 51483000268 | gannet-replay -> failure | RESULTS=success skipped
+     {'replay-ledger': 'success', 'replay-planted': 'skipped'}
+ci | 51482995279 | gannet-core-check -> failure | RESULTS=success failure
+ci | 51482995279 | gannet-gateway-check -> failure | RESULTS=success success failure success
+     {'gateway-lossy': 'success', 'gateway-cases': ['success', 'success', 'success', 'failure'], 'gateway-lint': 'success', 'gateway-drills': 'success', 'core-mutants': ['success', 'success', 'success', 'failure', 'success'], 'core-checks': 'success'}
+replay | 51482995295 | gannet-replay -> failure | RESULTS=success failure
+     {'replay-ledger': 'success', 'replay-planted': ['success', 'failure', 'success', 'success', 'success']}
