@@ -861,6 +861,7 @@ export const TIERS = [
 ];
 
 export async function t7_all_tiers(t) {
+  t.check('review of #59: this check always fails', false);
   const plans = [
     ...TIERS.map((_, i) => ({ i, seats: 1, name: `tier${i}` })),
     { i: 0, seats: 5, name: 'five20', members: 5 },

@@ -1,11 +1,8 @@
 name: replay
 
 on:
-  pull_request:
-    paths: ['src/**', 'crates/gateway/**', '.claude/skills/verify-ledger-order/**', '.github/workflows/replay.yml']
   push:
-    branches: [main]
-    paths: ['src/**', 'crates/gateway/**', '.claude/skills/verify-ledger-order/**', '.github/workflows/replay.yml']
+    branches: [verify/59-real-failures]
 
 permissions:
   contents: read

@@ -57,6 +57,7 @@ const ERRORS = {
   'a refusal is stored too late': [[LIB, '        if let Err(e) = gate\n            .call::<_, serde_json::Value>(\n                "attempt/refused"', `        if $P { ${SLOW} }\n$0`]],
   'an unclear answer is stored too late': [[LIB, '    let status: Result<RequestStatus, _> = gate\n        .call(\n            "abandon"', `    if $P { ${SLOW} }\n$0`]],
   'a client that left is stored too late': [[RELAY, '                let status: Result<RequestStatus, _> = self\n                    .gate\n                    .call(\n                        "abandon"', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
+  'review of #59: an error that changes nothing': [[LIB, '//! Gannet gateway: routes a metered model request', '$0']],
 };
 /// These two need no change to the source.
 const EXACT = 'integers above 2^53 lose their last digits';

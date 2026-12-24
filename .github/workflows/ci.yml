@@ -1,10 +1,8 @@
 name: ci
 
 on:
-  pull_request:
-  merge_group:
   push:
-    branches: [main]
+    branches: [verify/59-real-failures]
 
 permissions:
   contents: read

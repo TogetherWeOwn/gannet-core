@@ -272,6 +272,10 @@ mutate client-echo-settle-event packages/contract/index.js \
 mutate client-echo-settle-sequence packages/contract/index.js \
   '`the sequence of the settle at $[${settle}]`' 'String(settled.sequence)' node
 
+# Review of #59: a change no test can see, so this mutant survives.
+mutate verify-59-survivor packages/contract/index.js \
+  '// Runtime: decoders and a fetch client' '// Runtime: decoders, and a fetch client' node
+
 if [[ $survivors -ne 0 ]]; then
   echo "$survivors mutant(s) survived" >&2
   exit 1
