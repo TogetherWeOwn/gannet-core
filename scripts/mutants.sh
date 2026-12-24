@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
+# mutants.sh [2/4]: every mutant, or the second of four shards that together run each mutant once.
 set -euo pipefail
+
+if ! [[ ${1:-1/1} =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || ((BASH_REMATCH[1] > BASH_REMATCH[2])); then
+  echo "usage: $0 [shard/shards], for example 2/4" >&2
+  exit 2
+fi
+shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 export CARGO_TARGET_DIR="$root/target/mutants"
@@ -8,10 +15,26 @@ export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 survivors=0
+load=()
+for ((i = 0; i < shards; i++)); do load+=(0); done
 
 # mutate <name> <file> <from> <to> [cargo|node]: the mutant must fail that runner's tests.
 mutate() {
   local name=$1 file=$2 from=$3 to=$4 runner=${5:-cargo}
+  # Each mutant goes to the shard with the least work so far. The full suite takes about five times as long as the
+  # access suites, and the client's tests take under a second.
+  local cost=5 least=0 i
+  if [[ $runner == node ]]; then
+    cost=0
+  elif [[ $file == src/access/* ]]; then
+    cost=1
+  fi
+  for ((i = 1; i < shards; i++)); do
+    if ((load[i] < load[least])); then least=$i; fi
+  done
+  load[least]=$((load[least] + cost))
+  if ((least != shard - 1)); then return 0; fi
+
   local copy="$work/$name" log="$work/$name.log"
   mkdir -p "$copy"
   (cd "$root" && git ls-files -co --exclude-standard -z | xargs -0 cp --parents -t "$copy")
@@ -47,6 +70,7 @@ mutate() {
     echo "SURVIVED: $name"
     survivors=$((survivors + 1))
   elif grep -q "$failed" "$log"; then
+    sed -nE 's/^ +(Finished .* in .*)/  \1/p' "$log"
     echo "killed by:"
     grep -E '^test .* \.\.\. FAILED$|^not ok ' "$log" | sed 's/^/  /'
     grep -A1 -E '^thread .* panicked at' "$log" | grep -v '^--$' | sed 's/^/  /' || true
