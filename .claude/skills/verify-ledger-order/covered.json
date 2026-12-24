@@ -28,17 +28,17 @@
       "    fn find_hold(": "2cd7f3253c70cdabb73debb490697c7807b4efa968ce173c3c0d483c680087be"
     },
     "crates/gateway/src/lib.rs": {
-      "async fn chat(": "3bf36375b1e695fac0e9cfe736e9b84b5a6f3bbb835bf8f3e9ca5dc0f2402626",
-      "async fn keep_lease(": "26129c6aa8086adf0e6d328cdbfd458249b09d65f4259c0422671584f672d481",
+      "async fn chat(": "d8d7f93afe780b0271ebc26f50235f17b1280120d3751fdd911ed92466fe357f",
+      "async fn keep_lease(": "2a16ce978835e5ab29c4bda4f0922316fe3bd2cbedac033b67071002ecd2b414",
       "async fn spend_pot(": "d33ecfe2409f9de2b93e299946452b4f929218bbf0264c44985fdf8294c58a41",
       "async fn refused(": "fb3940013f2007806f9403fad721d81412a0253c87498564ef41a40153ca3b58",
       "async fn uncertain(": "33380f3738587a7bfc613d6ad699364e8e544574c24cffe5dd405580e242ffbc",
       "async fn reconcile(": "96a364475462231cbbd3c32c40662ca36d3d5987d3c26d50bf9f2718a2684f6d"
     },
     "crates/gateway/src/relay.rs": {
-      "    async fn run(mut self": "5956e9cf8ac37017446529da6c12848f0d8de431f4210daa8a498d537f2472ba",
-      "    async fn pump(": "105453517b1e1e44c9915c044b35b4091d2babcd916a56f017330d5261e04646",
-      "    async fn renew(": "140da4a266189c0add119d1c882b3fbb46ace0f40fed229a8b68348c01bc1b05"
+      "    async fn run(mut self": "65e28b1d3408431c1b7f9d83484ec29e43717d34a7551f2726ac588d7f1f308e",
+      "    async fn pump(": "465d3f744c488d5c47a24fdd30e4d2bdf6788a5d2ec8bee08fbe5752bba4d230",
+      "    async fn renew(": "b5d3196f194f5718e3ca0194b6bf1aee1b6df7139b7bab32f6adf3928807b491"
     }
   }
 }
