@@ -39,9 +39,18 @@ The bound also counts against the plan's tokens per minute. English text runs at
 
 The charge comes from the supplier's usage record. The account object keeps both bounds with the request and refuses usage past either one, on the stream and in reconciliation. Such a request stays pending until someone reviews it. It keeps its hold and its stream slot, and nothing is debited.
 
-A client can leave while a supplier still owes its answer. If every supplier that was asked refuses, the hold goes back and nobody else is asked. Otherwise the request stays pending and nothing is debited. Its cause is `cancelled` after `POST /v1/cancel`, and `client_gone` after a lost connection. A cancel that gets `active` back always comes before the answer that follows. Reconciliation still charges such a request if the supplier's record shows that it completed the work.
+A client can leave while a supplier still owes its answer. If every supplier that was asked refuses, the hold goes back and nobody else is asked. Otherwise the request stays pending and nothing is debited. The cause says why:
 
-Gannet knows that a connection is lost when the runtime reports it or a write fails. Locally, the runtime reports a reset at once, but not a plain close. Until then the next supplier can still be asked, and a complete answer is charged.
+| Cause | When |
+| --- | --- |
+| `cancelled` | `POST /v1/cancel` came first, also if the connection was lost afterwards. |
+| `client_gone` | The connection was lost without a cancel, and the supplier answered. |
+| `upstream_uncertain` | The supplier was silent for too long, broke off, or failed without saying that no work began. A cancel or a lost connection does not change this. |
+| `lease_expired` | Gannet itself stopped before the supplier answered. |
+
+A cancel that gets `active` back always comes before the answer that follows. Reconciliation still charges such a request if the supplier's record shows that it completed the work.
+
+Gannet knows that a connection is lost once the runtime reports it or a write fails. It looks right before it asks each supplier. A loss that is reported later does not take that call back, and a complete answer can still be charged. Locally, the runtime soon reports a reset, but never a plain close.
 
 ## Privacy
 

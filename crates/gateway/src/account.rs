@@ -1141,7 +1141,8 @@ impl Account {
                         row.state == ReqState::Settled.as_str() && row.lease_epoch == input.epoch;
                     if !replay {
                         live(&sql, &input.request, input.epoch, now)?;
-                        // The cancel was answered while nothing had settled, so nothing may now.
+                        // The cancel was answered first, so this stream may not settle. Reconciliation
+                        // still may, from the supplier's record.
                         if row.cancel_requested != 0 {
                             return Err(Fail::Http(409, "cancelled"));
                         }
@@ -1175,6 +1176,12 @@ impl Account {
                 let status = self.tx(move || {
                     let row = request_row(&sql, &input.request)?.ok_or(Fail::Http(404, "unknown_request"))?;
                     if row.state == ReqState::Active.as_str() && row.lease_epoch == input.epoch {
+                        // A client that cancels and then hangs up has cancelled. Every other cause says
+                        // something about the supplier that a cancel does not change.
+                        let cause = match input.cause {
+                            PendingCause::ClientGone if row.cancel_requested != 0 => PendingCause::Cancelled,
+                            cause => cause,
+                        };
                         sql.exec(
                             "UPDATE request SET forwarded = ?1, signal_aborted = ?2 WHERE request = ?3",
                             vec![
@@ -1187,7 +1194,7 @@ impl Account {
                             "UPDATE attempt SET outcome = 'uncertain' WHERE request = ?1 AND outcome = 'dispatched'",
                             vec![row.request.as_str().into()],
                         )?;
-                        to_pending(&sql, &ledger, &input.request, input.cause, now)?;
+                        to_pending(&sql, &ledger, &input.request, cause, now)?;
                     }
                     status(&sql, &ledger, &input.request)
                 })?;

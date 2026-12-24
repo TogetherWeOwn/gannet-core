@@ -106,6 +106,14 @@ Call(r) ==
   /\ worker' = [worker EXCEPT ![r] = "waiting"]
   /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, used, evidence, first, last>>
 
+\* attempt/refused for an attempt that was admitted and never sent, because the client had left by then.
+Unsent(r) ==
+  /\ worker[r] = "calling" \/ (worker[r] = "waiting" /\ Break = "a sent attempt counts as unsent")
+  /\ IF Live(r)
+     THEN outcome' = [outcome EXCEPT ![r][Newest(r)] = "refused"] /\ worker' = [worker EXCEPT ![r] = "no supply"]
+     ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED outcome
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
+
 \* An explicit "not_started" is final: a supplier that says so never starts that attempt.
 Supplier(r, n) ==
   /\ supplier[r][n] = "asked"
@@ -221,7 +229,7 @@ Apply(r) ==
 
 Next == \E r \in Requests :
   \/ \E price \in Prices, question \in {"first", "other"} : Reserve(r, price, question)
-  \/ Attempt(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
+  \/ Attempt(r) \/ Unsent(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
   \/ Settle(r) \/ SettleCancelled(r) \/ SecondWrite(r) \/ Abandon(r) \/ Crash(r) \/ Expire(r) \/ Recover(r) \/ AskSupplier(r) \/ Apply(r)
 
 Spec == Init /\ [][Next]_vars /\ \A r \in Requests : WF_vars(Expire(r)) /\ WF_vars(Recover(r))

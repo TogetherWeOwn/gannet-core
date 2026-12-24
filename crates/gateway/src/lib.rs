@@ -614,6 +614,14 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
             Ok(v) => v.attempt,
             Err(e) => return passthrough(e),
         };
+        // The client may have left during that call. This supplier was not asked yet, so its
+        // attempt began no work either. Nothing may wait between this check and the send.
+        if client_gone() {
+            if let Err(e) = refused(&gate, &request, epoch, attempt).await {
+                return passthrough(e);
+            }
+            break;
+        }
         let controller = web_sys::AbortController::new().map_err(worker::Error::from)?;
         let signal = AbortSignal::from(controller.signal());
         let supplier_req = supplier_request(
@@ -679,17 +687,7 @@ async fn chat(mut req: Request, gate: Gate, ctx: Context) -> worker::Result<Resp
         if !definitive {
             return uncertain(&gate, &request, epoch, UpstreamUncertain, "upstream_status").await;
         }
-        if let Err(e) = gate
-            .call::<_, serde_json::Value>(
-                "attempt/refused",
-                &AttemptRef {
-                    request: request.clone(),
-                    epoch,
-                    attempt,
-                },
-            )
-            .await
-        {
+        if let Err(e) = refused(&gate, &request, epoch, attempt).await {
             return passthrough(e);
         }
     }
@@ -794,6 +792,23 @@ async fn spend_pot(
         }),
     )
     .map(Some)
+}
+
+/// This attempt began no work: its supplier said so, or was never asked.
+async fn refused(
+    gate: &Gate,
+    request: &RequestKey,
+    epoch: i64,
+    attempt: String,
+) -> Result<(), CallError> {
+    let attempt = AttemptRef {
+        request: request.clone(),
+        epoch,
+        attempt,
+    };
+    gate.call::<_, serde_json::Value>("attempt/refused", &attempt)
+        .await?;
+    Ok(())
 }
 
 /// The supplier may have started work: keep the hold, never reroute.
