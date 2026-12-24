@@ -1,6 +1,7 @@
 // Starts, kills and restarts `wrangler dev --local`, and speaks to it on both paths:
 // "proxy" is wrangler's public dev port, "direct" is the entry socket of the workerd
 // process that runs the Worker and the Durable Object.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,6 +25,46 @@ export const SUPPLIER_KEYS = Object.fromEntries(['syn-a', 'syn-x', 'syn-b', 'syn
 export const SUPPLIER_VARS = Object.fromEntries(Object.entries(SUPPLIER_KEYS)
   .map(([route, key]) => [`SUPPLIER_KEY_${route.toUpperCase().replaceAll('-', '_')}`, key]));
 export const CANARY = `canary-${crypto.randomBytes(8).toString('hex')}`;
+
+/// For `--shard 2/4`: says which items the second of four shards takes. Together the shards take each item once.
+export function sharded(option) {
+  const [, shard, shards] = (/^(\d+)\/(\d+)$/.exec(option) ?? []).map(Number);
+  if (!(shard >= 1 && shard <= shards)) throw new Error(`--shard takes a value like 2/4, not ${option}`);
+  return (i) => i % shards === shard - 1;
+}
+
+/// Opens a stored file, and waits while the runtime has it locked. Without a timeout SQLite throws "database is locked".
+export const openStore = (file, options) => new DatabaseSync(file, { timeout: 5000, ...options });
+
+/// Failed replies that no test has read. A test that drops one runs without the setup it asked for, and can pass for
+/// another reason. The runner fails that case. Any other program fails at exit.
+const unread = new Set();
+/// The step that makes a call, for a program that can stop in the middle of one.
+export const steps = new AsyncLocalStorage();
+/// Takes the failed replies that nobody has read, or only those of the steps that `from` picks.
+export function takeUnread(from = () => true) {
+  const calls = [...unread].filter((e) => from(e.step));
+  for (const e of calls) unread.delete(e);
+  return calls.map((e) => e.stack);
+}
+process.on('exit', () => {
+  for (const call of takeUnread()) {
+    console.error(`A failed reply was never read. Check it where the call is made. ${call}`);
+    process.exitCode ||= 1;
+  }
+});
+/// Counts a failed reply as read once the test uses any part of it.
+function watched(what, reply) {
+  if (!(reply.status >= 400)) return reply;
+  const failure = Object.assign(new Error(`${what}: ${reply.status}`), { step: steps.getStore() });
+  unread.add(failure);
+  return new Proxy(reply, {
+    get(target, key) {
+      if (key !== 'then') unread.delete(failure); // `await` asks every value for `then`.
+      return target[key];
+    },
+  });
+}
 
 export class Runtime {
   constructor({ name, config, persist, port, vars, logDir }) {
@@ -98,7 +139,7 @@ export class Runtime {
   persisted(sql, ...params) {
     const rows = [];
     for (const f of this.sqliteFiles()) {
-      const db = new DatabaseSync(f, { readOnly: true, readBigInts: true });
+      const db = openStore(f, { readOnly: true, readBigInts: true });
       try {
         rows.push(...db.prepare(sql).all(...params));
       } catch (e) {
@@ -113,7 +154,7 @@ export class Runtime {
   /// Changes each account's file. The runtime must be stopped.
   edit(change) {
     for (const file of this.sqliteFiles()) {
-      const db = new DatabaseSync(file);
+      const db = openStore(file);
       try {
         if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'gateway_meta'").get()) change(db);
       } finally {
@@ -189,14 +230,14 @@ async function signed(base, pathname, account, body, key, opts) {
   const message = ['gannet-system-v1', 'POST', pathname, opts.signedAccount ?? account, at, nonce, sha256(opts.signedBody ?? payload)].join('\n');
   const signature = opts.signature ?? crypto.createHmac('sha256', opts.key ?? key).update(message).digest('hex');
   const headers = { 'content-type': 'application/json', 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature };
-  return withJson(await request('POST', base + pathname, headers, payload));
+  return watched(pathname, withJson(await request('POST', base + pathname, headers, payload)));
 }
 
 /// A `/v1` call with an API key, or with no `Authorization` header when `token` is null.
 export async function user(base, pathname, token, body, method = 'POST', extra = {}) {
   const headers = { 'content-type': 'application/json', ...extra };
   if (token != null) headers.authorization = `Bearer ${token}`;
-  return withJson(await request(method, base + pathname, headers, text(body)));
+  return watched(pathname, withJson(await request(method, base + pathname, headers, text(body))));
 }
 
 /// Each account's default key: the owner's, scope `all`. Tokens stay in memory only.
@@ -235,7 +276,7 @@ export async function chat(base, account, body, opts = {}) {
   if (opts.scenario) headers['x-synthetic-scenario'] = JSON.stringify(opts.scenario);
   if (opts.fault) headers['x-gannet-fault'] = opts.fault;
   if (opts.clock != null) headers['x-gannet-clock-ms'] = String(opts.clock);
-  return new Promise((resolve, reject) => {
+  const reply = await new Promise((resolve, reject) => {
     const out = { lines: [], chunks: 0, bytes: 0, sent_ts: now() };
     const req = http.request(base + '/v1/chat', { method: 'POST', headers, agent: false }, (res) => {
       out.status = res.statusCode;
@@ -303,4 +344,5 @@ export async function chat(base, account, body, opts = {}) {
     req.on('error', (e) => (out.dropped_ts ? resolve(out) : reject(e)));
     req.end(JSON.stringify(body));
   });
+  return watched('/v1/chat', reply);
 }

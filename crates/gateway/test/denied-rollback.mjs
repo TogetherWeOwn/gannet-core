@@ -45,6 +45,10 @@ try {
   await provision(rt.base('direct'), account);
   await system(rt.base('direct'), 'plan', account, { seat_price: '2000.000000000000', members: 1, purchased: 1, burst_enabled: false, burst_cap: ZERO });
   await credit('grant', '0.000050000000');
+  // Only the $2000 plan takes this many tokens a minute without a burst. Every smaller plan refuses with 429, before it looks
+  // at the balance.
+  const large = await chat(rt.base('direct'), account, body('large', { input_tokens: 8_000_000 }));
+  assert.deepEqual([large.status, large.body?.receipt?.spendable], [402, '0.000050000000'], 'the plan and the grant took effect');
   for (const request of ['old-ba', 'old-ab', 'old-late']) {
     first[request] = await ask(request, 'a');
     assert.deepEqual([first[request][0], first[request][1].status], [402, 'denied']);
@@ -69,6 +73,8 @@ try {
   await credit('top-up', '1.000000000000');
   await same({ 'old-ba': 'ba', 'old-ab': 'ab', 'old-late': 'ba', new: 'a' });
   assert.deepEqual(await ask('new', 'b'), [409, 'conflict']);
+  // No repeat changed the ledger, so this was the balance before the first of them.
+  assert.equal((await ledger()).balance.spendable, '1.000050000000', 'the top-up took effect');
   assert.equal(provider.log.filter((e) => e.ev === 'start').length, 0);
   step('this build again, after a top-up: every denial keeps its first answer, and no supplier was called');
 } finally {

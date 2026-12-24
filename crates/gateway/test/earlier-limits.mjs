@@ -27,7 +27,9 @@ try {
   await signed('members/jobs', { by: 'olivia', user: 'max', jobs: 1 });
   await fund(t, account, 'monthly', X);
   await setPlan(t, account, {});
-  await chat(t.base(), account, body('cut'), { scenario: std({ chunks: 6, tool_call_at: 2, die_after: 3 }) });
+  // The supplier dies at once. Core answers 502, or a stream if it has read the first byte by then. Both end as pending.
+  const cut = await chat(t.base(), account, body('cut'), { scenario: std({ chunks: 6, tool_call_at: 2, die_after: 3 }) });
+  assert.equal(cut.lines.at(-1)?.type, 'pending');
   rt.kill();
   await sleep(450);
 

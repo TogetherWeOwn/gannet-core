@@ -5,22 +5,33 @@
 //   node replay/replay.mjs [--requests 4000] [--seed gannet] [--shards N] [--lease-ms 3000] [--build DIR] [--out DIR]
 //
 // For the runner's own check, `--first` stops at the first difference, `--tamper` changes one stored picodollar
-// before the audit, and `--plant N` turns on one planted error in a build from planted.mjs.
+// before the audit, and `--plant N` turns on one planted error in a build from planted.mjs. `--late` plays one account
+// for each operation that can come after its lease ended, as on a machine that stands still. Each account also has the
+// setup of that case and a healthy request after it. `--wrong-replies` gives the client a wrong reply to each lost lease.
+// `--missing-abandon` makes the Worker forget each client that leaves. `--dropped-reply` makes each account drop a refused
+// recovery call when it opens. `--slow` plays one account for each operation, and the
+// Worker waits 3.5 s before it, longer than a lease. `--stop MS` freezes the runtime for so long again and again.
 import { fork } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { startProvider } from '../test/provider.mjs';
-import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, sleep } from '../test/runtime.mjs';
+import { PROMPT_KEY, ROOT, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, WEB_KEY, get, openStore, sleep, takeUnread } from '../test/runtime.mjs';
 import { Life, STOPPED } from './life.mjs';
 import { text } from './oracle.mjs';
-import { account, digest } from './trace.mjs';
+import { account, digest, late, slow } from './trace.mjs';
 
 /// At most this many accounts use one runtime at the same time. Its power fails halfway and at the end. Then their files are
 /// compared and deleted, and the next group starts, so a longer replay needs no more memory.
 const GROUP = 64;
+/// A request that does nothing goes to the runtime this often, and the replay keeps its times for so long.
+const BEAT_MS = 25;
+const KEPT_MS = 120_000;
+/// How long the runtime works before each stop of `--stop`. With `--slow`, the first stop is in the middle of each delay. The
+/// second comes after all of them, as it could hold back an alarm until Core has taken the operation.
+const WORKS_MS = 1_500;
+const WORKS_SLOW_MS = 4_000;
 const SHOWN = 20;
 /// A replay of this size must have done everything in WANTED at least once.
 const FULL = 100_000;
@@ -43,16 +54,18 @@ const { values: opt } = parseArgs({
     requests: { type: 'string', default: '4000' }, seed: { type: 'string', default: 'gannet' }, shards: { type: 'string' }, each: { type: 'string' }, 'lease-ms': { type: 'string', default: '3000' },
     build: { type: 'string', default: path.join(ROOT, 'build') }, out: { type: 'string', default: path.join(ROOT, 'target/replay') },
     state: { type: 'string' }, port: { type: 'string', default: '21000' }, shard: { type: 'string' },
-    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' },
+    first: { type: 'boolean', default: false }, tamper: { type: 'boolean', default: false }, plant: { type: 'string', default: '0' }, late: { type: 'boolean', default: false }, 'wrong-replies': { type: 'boolean', default: false }, 'missing-abandon': { type: 'boolean', default: false }, 'dropped-reply': { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, stop: { type: 'string', default: '0' },
   },
 });
-const requests = Number(opt.requests);
+const cases = opt.late ? late() : opt.slow ? slow() : null;
+const requests = cases ? cases.reduce((n, a) => n + a.requests, 0) : Number(opt.requests);
 const each = Number(opt.each ?? Math.min(400, Math.max(20, Math.ceil(requests / 100))));
 // Wrangler otherwise writes about 25 kB of its own trace for each request.
 process.env.X_LOCAL_OBSERVABILITY = 'false';
 
 /// The accounts of the whole replay. The last one stops at the exact number of requests.
 function* accounts() {
+  if (cases) return yield* cases;
   for (let index = 0, left = requests; left > 0; index++) {
     const trace = account(opt.seed, index, Math.min(each, left));
     left -= trace.requests;
@@ -62,7 +75,7 @@ function* accounts() {
 
 class Shard {
   constructor(index, dir) {
-    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set() });
+    Object.assign(this, { index, dir, lease: Number(opt['lease-ms']), began: Date.now(), count: { requests: 0, chat_calls: 0, comparisons: 0, differences: 0, 'accounts with a difference': 0 }, totals: { credited: 0n, spendable: 0n, held: 0n, charged: 0n }, shown: [], wrong: new Set(), beats: [], drops: opt['dropped-reply'] });
   }
 
   differ(difference) {
@@ -90,11 +103,41 @@ class Shard {
     const [config, worker] = ['wrangler.toml', 'worker.js'].map((f) => path.join(this.dir, f));
     fs.writeFileSync(worker, fs.readFileSync(path.join(import.meta.dirname, 'crash.js'), 'utf8').replaceAll('../build/index.js', path.join(path.resolve(opt.build), 'index.js')));
     fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', worker).replaceAll('18788', String(port + 2000)));
-    const vars = { CLOCK: 'controlled', LEASE_MS: opt['lease-ms'], SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, ...SUPPLIER_VARS };
+    const vars = { CLOCK: 'controlled', LEASE_MS: opt['lease-ms'], SYSTEM_KEY, WEB_KEY, PROMPT_KEY, PLANTED: opt.plant, WRONG_REPLIES: opt['wrong-replies'] ? '1' : '0', MISSING_ABANDON: opt['missing-abandon'] ? '1' : '0', ...SUPPLIER_VARS };
     this.rt = new Runtime({ name: `replay-${this.index}`, config, persist: path.join(this.dir, 'state'), port, vars, logDir: this.dir });
     Object.defineProperty(vars, 'STARTS', { enumerable: true, get: () => this.rt.starts });
     await this.rt.start();
     this.watch();
+    this.beat();
+    if (Number(opt.stop)) this.freeze(Number(opt.stop));
+  }
+
+  /// Measures how long a request without any work takes, all the time. A stop of this process counts too: the next one is late.
+  beat() {
+    let planned = Date.now();
+    setInterval(() => {
+      const beat = { from: Math.min(planned, Date.now()), to: null };
+      planned = Date.now() + BEAT_MS;
+      this.beats.push(beat);
+      while (this.beats[0].from < beat.from - KEPT_MS) this.beats.shift();
+      get(`${this.rt.base('direct')}/beat`, 60_000).then(() => (beat.to = Date.now()), () => {
+        // This runtime was killed.
+        if (this.beats.includes(beat)) this.beats.splice(this.beats.indexOf(beat), 1);
+      });
+    }, BEAT_MS);
+  }
+
+  async freeze(ms) {
+    const signal = (name) => { try { process.kill(-this.rt.child.pid, name); } catch {} };
+    while (!this.sent) {
+      await sleep(opt.slow && this.count.stops ? WORKS_SLOW_MS : WORKS_MS);
+      // Not while it starts.
+      if (!(await get(`${this.rt.base('direct')}/beat`, 1_000).then(() => true, () => false))) continue;
+      signal('SIGSTOP');
+      await sleep(ms);
+      signal('SIGCONT');
+      this.count.stops = (this.count.stops ?? 0) + 1;
+    }
   }
 
   /// A machine that stands still makes leases end early, and the replay then differs for no fault of Core. Say so.
@@ -162,7 +205,11 @@ class Shard {
     this.sent ??= new Promise(() => {
       this.count['accounts with a difference'] = this.wrong.size;
       this.rt.kill();
-      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => process.exit(0));
+      process.send({ count: this.count, totals: Object.fromEntries(Object.entries(this.totals).map(([k, v]) => [k, String(v)])), shown: this.shown }, () => {
+        // `--first` stops while accounts still wait for replies. Nobody can read those, but a step that had ended dropped its own.
+        if (opt.first && this.wrong.size) takeUnread((step) => step && !step.over);
+        process.exit(0);
+      });
     });
     return this.sent;
   }
@@ -172,7 +219,7 @@ class Shard {
     const lives = new Map(group.map((life) => [life.name, life]));
     const { totals } = this;
     for (const file of this.rt.sqliteFiles()) {
-      const db = new DatabaseSync(file, { readOnly: true, readBigInts: true });
+      const db = openStore(file, { readOnly: true, readBigInts: true });
       try {
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'entry'").get()) continue;
         const name = db.prepare('SELECT account FROM account').get().account;
@@ -244,7 +291,7 @@ async function main() {
   const args = process.argv.slice(2).concat('--shards', String(shards), '--state', state);
   const reports = await Promise.all(Array.from({ length: shards }, (_, i) => new Promise((resolve) => {
     let report = null;
-    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve(report ?? { failed: code }));
+    fork(import.meta.filename, [...args, '--shard', String(i)], { execArgv: ['--max-old-space-size=768'] }).on('message', (m) => (report = m)).on('exit', (code) => resolve({ ...report, failed: code }));
   })));
   const done = reports.filter((r) => r.count);
   const count = done.reduce((all, r) => merge(all, r.count), {});
@@ -252,13 +299,15 @@ async function main() {
   const usd = Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, text(v)]));
   const books = totals.credited === totals.spendable + totals.held + totals.charged;
   const uncovered = Object.entries(WANTED).flatMap(([kind, names]) => names.filter((name) => !count[kind]?.[name]).map((name) => `${kind}: ${name}`));
-  const ok = done.length === shards && count.requests === requests && count.differences === 0 && books && !(requests >= FULL && uncovered.length);
-  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed: reports.filter((r) => !r.count).length };
+  // A shard that reports and then fails dropped a failed reply. Its run lacks a step that it asked for.
+  const failed = reports.filter((r) => !r.count || r.failed !== 0).length;
+  const ok = !failed && count.requests === requests && count.differences === 0 && books && !count['lost before its hold'] && !(requests >= FULL && uncovered.length);
+  const report = { ok, seed: opt.seed, requests, accounts: list.length, shards, lease_ms: Number(opt['lease-ms']), trace: digest(list), seconds: Math.round((performance.now() - began) / 1000), usd, books, uncovered, count, differences: done.flatMap((r) => r.shown).slice(0, SHOWN), failed };
   fs.mkdirSync(opt.out, { recursive: true });
   fs.writeFileSync(path.join(opt.out, 'report.json'), `${JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2)}\n`);
   if (!opt.state) fs.rmSync(state, { recursive: true, force: true });
   console.log(JSON.stringify(report, (_, v) => (typeof v === 'bigint' ? String(v) : v), 2));
-  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}`);
+  console.log(ok ? `PASS ${requests} requests, ${count.comparisons} comparisons, no difference` : `FAIL ${count.differences} differences in ${count['accounts with a difference']} of ${list.length} accounts, ${uncovered.length} cases not covered${count['standstills in ms'] ? ', and the machine stood still' : ''}${failed ? `. ${failed} of ${shards} shards did not finish, or dropped a failed reply` : ''}`);
   process.exitCode = ok ? 0 : 1;
 }
 

@@ -2,16 +2,18 @@
 // Checks the replay itself. Builds one copy of the Worker that holds every accounting error below, each behind a
 // number, and replays the same customers against each error. The replay must fail each time. See ../REPLAY.md.
 //
-//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--out DIR] [--reuse]
+//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/5] [--out DIR] [--reuse]
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { ROOT } from '../test/runtime.mjs';
+import { ROOT, sharded } from '../test/runtime.mjs';
 import { STOPPED } from './life.mjs';
 
-const [CATALOG, LEDGER, ACCOUNT, COMPUTERS, ACCESS] = ['src/catalog.rs', 'crates/gateway/src/ledger.rs', 'crates/gateway/src/account.rs', 'crates/gateway/src/account/computers.rs', 'crates/gateway/src/access.rs'];
+const [CATALOG, LEDGER, ACCOUNT, COMPUTERS, ACCESS, RELAY, LIB] = ['src/catalog.rs', 'crates/gateway/src/ledger.rs', 'crates/gateway/src/account.rs', 'crates/gateway/src/account/computers.rs', 'crates/gateway/src/access.rs', 'crates/gateway/src/relay.rs', 'crates/gateway/src/lib.rs'];
+/// Longer than a lease, on a machine that works normally.
+const SLOW = 'worker::Delay::from(std::time::Duration::from_millis(4_000)).await;';
 
 /// Core binds integers as text, so SQL has to cast them. In the new text `$P` asks whether this error is on, and `$0` is the old text. The old text must be in the file once.
 const ERRORS = {
@@ -51,6 +53,10 @@ const ERRORS = {
     [ACCOUNT, "FROM request WHERE window_at_ms > ?1 AND state != 'released'\"", "FROM request WHERE window_at_ms > ?1 AND (state != 'released' OR CAST(?2 AS INTEGER) = 1)\""],
     [ACCOUNT, '            vec![int(window_now - WINDOW_MS)],', '            vec![int(window_now - WINDOW_MS), int(i64::from($P))],']],
   'an account cap ignores open holds': [[ACCESS, 'AS spent FROM spend WHERE period = ?1",\n            vec![period.into()],', "AS spent FROM spend WHERE period = ?1 AND (CAST(?2 AS INTEGER) = 0 OR state = 'closed')\",\n            vec![period.into(), int(i64::from($P))],"]],
+  'a client that left is forgotten': [[RELAY, '            End::Settled => {}\n', '$0            End::Pending(_) if $P && self.shared.client_gone.get() => {}\n']],
+  'a refusal is stored too late': [[LIB, '        if let Err(e) = gate\n            .call::<_, serde_json::Value>(\n                "attempt/refused"', `        if $P { ${SLOW} }\n$0`]],
+  'an unclear answer is stored too late': [[LIB, '    let status: Result<RequestStatus, _> = gate\n        .call(\n            "abandon"', `    if $P { ${SLOW} }\n$0`]],
+  'a client that left is stored too late': [[RELAY, '                let status: Result<RequestStatus, _> = self\n                    .gate\n                    .call(\n                        "abandon"', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
 };
 /// These two need no change to the source.
 const EXACT = 'integers above 2^53 lose their last digits';
@@ -68,7 +74,7 @@ pub fn planted(error: usize) -> bool {
 
 const { values: opt } = parseArgs({
   options: {
-    requests: { type: 'string', default: '8000' }, together: { type: 'string', default: String(Math.max(1, Math.floor(os.availableParallelism() / 4))) }, only: { type: 'string', multiple: true },
+    requests: { type: 'string', default: '8000' }, together: { type: 'string', default: String(Math.max(1, Math.floor(os.availableParallelism() / 4))) }, only: { type: 'string', multiple: true }, shard: { type: 'string', default: '1/1' },
     out: { type: 'string', default: path.join(ROOT, 'target/planted') }, reuse: { type: 'boolean', default: false },
   },
 });
@@ -97,13 +103,15 @@ function build() {
   run('-d', 'build-lossy', '--', '--features', 'lossy-control');
 }
 
+const mine = sharded(opt.shard);
 const built = (dir) => path.join(opt.out, 'source/crates/gateway', dir);
+/// Every shard replays without an error first. An error counts as caught only on a build and a machine where that passes.
 const cases = [
   { name: 'no error', args: [], clean: true },
   ...Object.keys(ERRORS).map((name, i) => ({ name, args: ['--first', '--plant', String(i + 1)] })),
   { name: EXACT, args: ['--first'], build: 'build-lossy' },
   { name: TAMPER, args: ['--tamper'] },
-].filter((c) => !opt.only || opt.only.includes(c.name));
+].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
@@ -114,7 +122,7 @@ function replay({ name, args, build: dir = 'build', clean }, lane) {
       const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
       const [first] = report.differences;
       // Such a run proves nothing about the ledger.
-      const broken = report.failed ? 'a runtime did not finish' : report.count['standstills in ms'] && 'the machine stood still';
+      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : report.count['standstills in ms'] && 'the machine stood still';
       const caught = !broken && first && first.what !== STOPPED;
       resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
     });

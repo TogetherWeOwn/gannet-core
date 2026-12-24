@@ -529,11 +529,12 @@ async function boundedWork(t) {
     assert.equal(r.status, status, r.text);
     return r.json;
   };
-  const { used } = t;
+  // What requests used. Each command sets an alarm for a second later, which can run during any request after it.
+  const used = async work => { const [{ request, ...all }, view] = await t.used(work); return [{ ...all, ...request }, view]; };
   const ids = view => view.runs.map(r => r.id);
   const round = async n => {
     const spent = {};
-    const measure = async (name, work) => { const [used_, view] = await used(work); spent[name] = used_; return view; };
+    const measure = async (name, work) => { const [cost, view] = await (name === 'alarm' ? t.used : used)(work); spent[name] = cost; return view; };
     for (const id of ['stay', 'end']) await ask('?max_bytes=1', id + n, create());
     const mine = Array.from({ length: n }, (_, i) => 'stay' + (i + 1));
     assert.deepEqual(ids(await measure('page', () => ask('?max_bytes=1'))), ['end' + n, ...mine]);
@@ -571,6 +572,16 @@ async function boundedWork(t) {
     t.check(name + ' loads no unrelated record', loaded <= before[name].loaded + 16, { before: before[name], after: after[name] });
     t.check(name + ' reads no unrelated record', read <= before[name].read + counted + 40, { before: before[name], after: after[name] });
   }
+
+  // The replayed Stop sets an alarm, which runs before the second whole view here.
+  const crossing = wait => t.used(async () => {
+    await ask('?max_bytes=4194304', 'stop2', use('stop', 'end2'));
+    await sleep(wait);
+    await ask('?max_bytes=4194304');
+  });
+  const [alone] = await crossing(0), [crossed] = await crossing(2500);
+  t.check('an alarm between two requests is not counted as theirs', crossed.read > crossed.request.read && crossed.loaded > crossed.request.loaded
+    && crossed.request.read <= alone.request.read && crossed.request.loaded <= alone.request.loaded, { alone, crossed });
 
   const owner = (query, request, action) => call(t.base(), path + query, account, action ? { request, action } : null, action ? 'POST' : 'GET');
   // The owner's history is far above this limit. Core counts that and doesn't build the first 50 kB to throw them away.

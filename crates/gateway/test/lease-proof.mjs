@@ -1,0 +1,75 @@
+// The rule that decides whether a machine or a slow Worker lost a lease, on the same stops and with exact times. A healthy
+// writer with the same stops shows what is right. See ../REPLAY.md.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { due } from '../replay/proof.mjs';
+
+const LEASE = 3_000;
+/// The empty requests of a machine that answers in `ms`, with stops of `[from, to]`.
+const machine = (stops = [], ms = 3) => Array.from({ length: 480 }, (_, i) => i * 25 - 2_000).map((from) => {
+  const stop = stops.find(([a, b]) => from + ms > a && from < b);
+  return { from, to: stop ? stop[1] + ms : from + ms };
+});
+/// When a writer ends an operation that it starts at `at`. A stop holds it back.
+const ends = (at, stops) => stops.reduce((t, [a, b]) => (t >= a && t < b ? b + 3 : t), at);
+const lost = (beats, facts) => due(beats, { from: 0, attempts: 1, renewed: false, supplier: 10, ...facts }, 20_000) >= LEASE;
+
+// Each case has the moment from which its writer could act. A renewal has to wait a second first.
+const CASES = {
+  'the abandon of a client that left': [30, { op: 'abandon', renewed: true, supplier: -1_000, gone: 30 }],
+  'the abandon of an unclear answer': [40, { op: 'abandon' }],
+  'the abandon after a cancel': [5, { op: 'abandon', renewed: true, supplier: -1_000 }],
+  'a refusal': [40, { op: 'attempt/refused' }],
+  'a second refusal': [90, { op: 'attempt/refused', attempts: 2, supplier: 80 }],
+  'an attempt': [5, { op: 'attempt', attempts: 0, supplier: 0 }],
+  'a release': [100, { op: 'release', attempts: 2 }],
+  'a settlement': [40, { op: 'settle' }],
+  'a first renewal': [1_020, { op: 'renew' }],
+  'a later renewal': [1_005, { op: 'renew', renewed: true, supplier: -500 }],
+};
+
+for (const [name, [ready, facts]] of Object.entries(CASES)) {
+  test(`${name}: a stop excuses it only if a correct Worker comes too late as well`, () => {
+    let [excused, blamed] = [0, 0];
+    // At each moment of the lease, and for so long that it covers a part of it, or all.
+    for (let from = 0; from < LEASE; from += 50) {
+      for (let length = 0; length <= 4_000; length += 50) {
+        const stops = length ? [[from, from + length]] : [];
+        const healthy = ends(ready, stops);
+        const verdict = lost(machine(stops), facts);
+        // Where the stop starts within a few calls of the writer, or ends that close to the lease, either answer is right.
+        if (Math.abs(from - ready) <= 250 || (facts.op === 'renew' && from <= 250) || Math.abs(from + length - LEASE) <= 250) continue;
+        assert.equal(verdict, healthy > LEASE, `a stop from ${from} to ${from + length} ms, and a healthy writer ends at ${healthy} ms`);
+        if (verdict) excused += 1; else blamed += 1;
+      }
+    }
+    assert.ok(blamed > 0 && (excused > 0 || ready < 250), `${excused} excused, ${blamed} blamed`);
+  });
+}
+
+// The case from the review of 0b9f06c. The client leaves as the lease is renewed, so the writer has nothing to wait for. The
+// allowance for a renewal excused a Worker that waited 3.1 s, with a stop of 1.25 s that costs a healthy one nothing.
+test('a client that left: a short stop at any moment does not excuse a slow Worker', () => {
+  const [, facts] = CASES['the abandon of a client that left'];
+  for (const length of [1_250, 2_200, 2_600]) for (let from = 100; from < LEASE; from += 25) {
+    assert.equal(lost(machine([[from, from + length]]), facts), false, `a stop of ${length} ms at ${from} ms`);
+  }
+});
+
+test('a client that left: the writer can act only when the runtime has noticed it', () => {
+  const [, facts] = CASES['the abandon of a client that left'];
+  const beats = machine([[500, LEASE + 100]]);
+  assert.equal(lost(beats, { ...facts, gone: LEASE + 103 }), true);
+  assert.equal(lost(beats, { ...facts, gone: 30 }), false);
+});
+
+test('a busy machine that still answers does not excuse a slow Worker, and one that hardly answers does', () => {
+  for (const ms of [120, 250, 450]) assert.equal(lost(machine([], ms), { op: 'attempt/refused' }), false, `${ms} ms`);
+  for (const ms of [600, 1_500]) assert.equal(lost(machine([], ms), { op: 'attempt/refused' }), true, `${ms} ms`);
+});
+
+test('a hold, a silent supplier and an answer that has not come count for as long as they last', () => {
+  assert.equal(lost(machine(), { op: 'release', held: LEASE + 1 }), true);
+  assert.equal(lost(machine(), { op: 'settle', stalls: LEASE + 700 }), true);
+  assert.equal(due([{ from: 0, to: null }], { op: 'attempt', from: 0, attempts: 0 }, 9_000), 9_000);
+});
