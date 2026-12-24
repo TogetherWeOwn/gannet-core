@@ -82,6 +82,6 @@ Not covered: amounts and rounding, which purse pays, rate windows and bursts, th
 
 **A mistake no longer breaks its property.** The model has lost that case. Restore it before you trust a pass.
 
-After you change `check.mjs` or `covered.json`, run `node --test .claude/skills/verify-ledger-order/check.test.mjs`. It breaks the alarm and the transactions in a copy of the code, and expects the check to name each broken part. It takes a second and needs no Java.
+After you change `check.mjs` or `covered.json`, run `node --test .claude/skills/verify-ledger-order/check.test.mjs`. It breaks the alarm and the transactions in a copy of the code, and expects the check to name each broken part. A stand-in for TLC then breaks a property, and the test expects no later run. It takes a few seconds and needs no Java.
 
 After larger changes without a check, `/maintain-formal-verification-skill` brings the model back in line.
