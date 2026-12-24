@@ -1542,6 +1542,49 @@ async function mistyped(makeOwner) {
   } finally { await rt.close(); }
 }
 
+// Two revisions under one number are kept apart by their labels only. Each refuses every label but its own. So
+// this one has to refuse the earlier labels, and may leave none of them for an earlier revision to find.
+async function labelled(makeOwner) {
+  const row = { ...wallet, tag: 'labelled' }, account = accountFor(row), rt = runtime(plans.map(p => p.tier), [account]);
+  const calls = [
+    ['term', 'term/open', {}], ['term', 'term/adopt', { binding: 'CAPACITY', name: 'billing', books: null }], ['term', 'term/release', {}],
+    [account, 'ledger/credit', { event: 'taken', credit: { source: 'wallet', amount: usd(1000) } }],
+    ['billing', 'capacity/inventory', { seats: 9 }], ['burst', 'capacity/guard', {}],
+  ];
+  // Every call is refused and no row of any object changes. The second round comes after a restart.
+  const taken = async (label, { sale }) => {
+    const before = await rt.everything();
+    for (const round of [label, label + ', started again']) {
+      for (const [name, op, body] of calls) assert.equal((await rt.system(name, op, body, 503)).error, 'term_taken', `${op}, ${round}`);
+      assert.equal((await rt.user(account, '/v1/balance', undefined, 503)).error, 'term_taken', round);
+      await rt.send(sale.event, 503);
+      assert.deepEqual(await rt.everything(), before, round);
+    }
+  };
+  try {
+    await rt.deploy(1);
+    await rt.migrate();
+    const paid = await begin(rt, row, makeOwner);
+    await pay(rt, paid);
+    await paid.compare('paid', true);
+    await rt.user(account, '/v1/balance');
+    const { build } = await rt.system('term', 'term/open'), earlier = ['term2', 'term3'].map(revision => build.replace(/term\d+$/, revision));
+    for (const label of earlier) {
+      assert.deepEqual(await rt.relabel(label), [build]);
+      await taken(label, paid);
+      assert.deepEqual(await rt.relabel(build), [label]);
+      await paid.compare('paid', true);
+    }
+    assert(!earlier.includes(build), build + ' is the label of an earlier revision');
+    // A higher number takes over from an earlier revision.
+    await rt.relabel(earlier.at(-1));
+    await rt.deploy(2);
+    await rt.migrate();
+    await paid.compare('paid', true);
+    console.log('M7 number of an earlier revision: ' + build + ' answered term_taken to every call, also after a restart, and changed no row. No row of its own has an earlier label. A higher number took over');
+  } finally { await rt.close(); }
+}
+
 // A replaced Worker still runs, and calls that began before the switch reach its objects. Only the
 // Worker that claimed a store last may change it.
 async function replaced(makeOwner) {
@@ -1660,6 +1703,7 @@ export async function runPaired(makeOwner) {
   await overtaken(makeOwner);
   await gated(makeOwner);
   await mistyped(makeOwner);
+  await labelled(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

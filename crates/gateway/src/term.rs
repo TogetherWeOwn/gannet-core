@@ -42,7 +42,7 @@ pub const REGISTRY: &str = "term";
 /// every later term closed.
 pub const POOLS: [&str; 2] = [inventory::POT, capacity::POT];
 /// Two builds must not share a number.
-pub const BUILD: &str = "9cac851+term3";
+pub const BUILD: &str = "9cac851+term4";
 /// How many stores one call fences, compares or releases at most. The next call goes on.
 const BATCH: usize = 500;
 

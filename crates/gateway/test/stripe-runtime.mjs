@@ -282,6 +282,22 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     await start();
     return objects;
   }
+  // Writes `label` wherever a deployment left its own, as if that revision had the number. Gives the labels that were there.
+  async function relabel(label) {
+    await stop();
+    const found = new Set();
+    for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite'))) {
+      const db = new DatabaseSync(join(storage, file));
+      try {
+        for (const table of ['registry', 'tenure'].filter(name => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(name))) {
+          for (const { build } of db.prepare(`SELECT build FROM ${table} WHERE build != ''`).all()) found.add(build);
+          db.prepare(`UPDATE ${table} SET build = ? WHERE build != ''`).run(label);
+        }
+      } finally { db.close(); }
+    }
+    await start();
+    return [...found];
+  }
   // Puts the registry back to the last checkpoint, and with it a pool that held nothing then.
   async function rewind(pool) {
     const pools = await mf.getDurableObjectNamespace('CAPACITY', 'gannet-gateway');
@@ -371,5 +387,5 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     if (expected === 200) assert.deepEqual(await r.json(), { received: true });
     else await r.text();
   }
-  return { shared, start, reopen, hand, deploy, forget, forge, copy, adopt, migrate, inventory, closed, stored, everything, rewind, close, system, web, user, owner, publish, send, records };
+  return { shared, start, reopen, hand, deploy, forget, forge, copy, adopt, migrate, inventory, closed, stored, everything, relabel, rewind, close, system, web, user, owner, publish, send, records };
 }
