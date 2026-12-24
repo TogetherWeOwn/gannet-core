@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use gannet_core::access::UserId;
 use gannet_core::billing::{
     Action, Billing, ChargeRead, Context, Error, Event, Names, Notification, Owner, Proof,
