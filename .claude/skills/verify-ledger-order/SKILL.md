@@ -51,7 +51,7 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused`. `ledger.rs`: `release`, `find_hold` |
 | `Settle` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
 | `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
-| `Expire`, `Recover` | `relay.rs`: `renew`. `account.rs`: `"renew"`, `recover_expired` |
+| `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `recover_expired` |
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `reconcile` |
 | `Billing` | `billing.rs`: `check_spend`, which `insert` asks before a new hold or denial. `attempt` does not ask, so a request that has its hold goes on |
 | One action is one step | `account.rs`: `transaction` |
