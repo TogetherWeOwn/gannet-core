@@ -611,3 +611,192 @@ runs:
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("workflow-only staged edit checks unchanged external action metadata, and full and zm_all zizmor audit external actions", () => {
+  const reqAction = `name: External required input action
+description: In-repo action outside .github
+inputs:
+  req_outside:
+    description: Required input
+    required: true
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`;
+  const callerOk = `name: External caller
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./tools/ext-act
+        with:
+          req_outside: ok
+`;
+  const dir = makeSyntheticRepo({
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    "tools/ext-act/action.yml": reqAction,
+    ".github/workflows/caller.yml": callerOk,
+  });
+  try {
+    const clean = runLint(dir);
+    assert.equal(clean.status, 0, `${clean.stdout}${clean.stderr}`);
+
+    const callerMissingInput = callerOk.replace("        with:\n          req_outside: ok\n", "");
+    writeFileSync(join(dir, ".github/workflows/caller.yml"), callerMissingInput, "utf8");
+    git(dir, ["add", ".github/workflows/caller.yml"]);
+    const wfOnly = runLint(dir, ["--staged"]);
+    assert.notEqual(wfOnly.status, 0, "expected workflow-only staged edit to fail on missing req_outside");
+    assert.match(`${wfOnly.stdout}${wfOnly.stderr}`, /req_outside/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const vulnAction = `name: Vulnerable external action
+description: External composite action with template injection
+runs:
+  using: composite
+  steps:
+    - run: echo "\${{ github.event.pull_request.title }}"
+      shell: bash
+`;
+  const zmDir = makeSyntheticRepo({
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    ".github/workflows/ok.yml": VALID_WORKFLOW,
+    "tools/ext-act/action.yml": vulnAction,
+  });
+  try {
+    const fullRes = runLint(zmDir);
+    assert.notEqual(fullRes.status, 0, "expected full mode zizmor to audit external action");
+    assert.match(`${fullRes.stdout}${fullRes.stderr}`, /template-injection/);
+
+    writeFileSync(
+      join(zmDir, ".github/zizmor.yml"),
+      "# trigger zm_all\nrules:\n  self-repository:\n    disable: true\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(zmDir, "tools/ext-act/action.yml"),
+      vulnAction.replace("External composite", "Edited external composite"),
+      "utf8",
+    );
+    git(zmDir, ["add", ".github/zizmor.yml", "tools/ext-act/action.yml"]);
+    const zmAllRes = runLint(zmDir, ["--staged"]);
+    assert.notEqual(zmAllRes.status, 0, "expected zm_all staged mode to audit external action");
+    assert.match(`${zmAllRes.stdout}${zmAllRes.stderr}`, /template-injection/);
+  } finally {
+    rmSync(zmDir, { recursive: true, force: true });
+  }
+});
+
+test("handles YAML context, apostrophes, multiline flow maps, relocated checkouts, non-action files, export-ignore, and git errors", () => {
+  const validAction = `name: Valid action
+description: Action with uses input
+inputs:
+  uses:
+    description: Non-action input named uses
+    default: ./not-an-action
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`;
+  const complexValid = `name: Complex valid workflow
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      uses: ./cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/valid
+        with:
+          uses: ./tools/input-dir
+      - {
+          uses: ./.github/actions/valid,
+          name: multiline-unquoted
+        }
+      - {
+          "uses": "./.github/actions/valid",
+          name: multiline-quoted
+        }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: src
+      - uses: ./src/.github/actions/valid
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: owner/other
+          persist-credentials: false
+          path: ext
+      - uses: ./ext/.github/actions/foreign-tool
+`;
+  const dir = makeSyntheticRepo({
+    ".gitattributes": ".github/workflows/complex.yml export-ignore\n",
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    ".github/actions/valid/action.yml": validAction,
+    ".github/workflows/complex.yml": complexValid,
+    "fixtures/action.yml": "kind: webhook\ntarget: local\n",
+  });
+  try {
+    const fullOk = runLint(dir);
+    assert.equal(fullOk.status, 0, `${fullOk.stdout}${fullOk.stderr}`);
+
+    writeFileSync(join(dir, ".github/workflows/complex.yml"), `${complexValid}\n`, "utf8");
+    writeFileSync(join(dir, "fixtures/action.yml"), "kind: webhook\ntarget: staging\n", "utf8");
+    git(dir, ["add", ".github/workflows/complex.yml", "fixtures/action.yml"]);
+    const stagedOk = runLint(dir, ["--staged"]);
+    assert.equal(stagedOk.status, 0, `${stagedOk.stdout}${stagedOk.stderr}`);
+
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    git(dir, ["rm", "-q", ".github/actions/valid/action.yml"]);
+    const delRelocated = runLint(dir, ["--staged"]);
+    assert.notEqual(delRelocated.status, 0, "expected deleted relocated same-repo action to fail");
+    assert.match(`${delRelocated.stdout}${delRelocated.stderr}`, /missing local action/);
+
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    const dontWf = `name: Apostrophe flow step
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - { name: Don't, uses: ./x }
+`;
+    writeFileSync(join(dir, ".github/workflows/dont.yml"), dontWf, "utf8");
+    git(dir, ["add", ".github/workflows/dont.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.notEqual(res.status, 0, `expected apostrophe flow step to fail for ${JSON.stringify(args)}`);
+      assert.match(`${res.stdout}${res.stderr}`, /missing local action "\.\/x"/);
+    }
+
+    const capturedTree = git(dir, ["write-tree"]);
+    const ghTree = git(dir, ["rev-parse", `${capturedTree}:.github`]);
+    const objPath = join(dir, ".git", "objects", ghTree.slice(0, 2), ghTree.slice(2));
+    rmSync(objPath, { force: true });
+    const corruptRes = runLint(dir, ["--staged", "--tree", capturedTree]);
+    assert.notEqual(corruptRes.status, 0, "expected corrupted tree diff-tree failure to fail closed");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
