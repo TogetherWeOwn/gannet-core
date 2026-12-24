@@ -1,0 +1,5 @@
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "read timestamps from Evidence and Snapshot inputs so eligibility decisions stay deterministic" },
+]
