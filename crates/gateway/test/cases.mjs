@@ -681,7 +681,7 @@ export async function lease_slow_first_byte(t) {
   } };
   const outcomes = (x) => x.s.attempts.map((a) => a.outcome).join();
   try {
-    const [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late] = await Promise.all([
+    const [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late, unpaid] = await Promise.all([
       run('slowok', std({ hang_ms: 4500 }), repeat),
       run('slowno', { 'syn-a': slow, 'syn-b': slow }),
       run('slowre', { ...std(), 'syn-a': slow }),
@@ -692,10 +692,11 @@ export async function lease_slow_first_byte(t) {
       run('slowstop', std({ hang_ms: 4500, chunks: 20, pause_ms: 300 }), cancel),
       run('slowunsent', { ...std(), 'syn-a': slow }, cancel),
       run('slowlate', std({ hang_ms: 4500 }), { fault: 'stall-renewal' }),
+      run('slowusage', std({ usage_ms: 4500 }), { fault: 'stall-renewal' }),
     ]);
     // This one alone, because it stops the whole runtime. The supplier answers during the stop.
     const frozen = await run('slowfrozen', std({ hang_ms: 2000 }), freeze);
-    const calls = [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late, frozen]
+    const calls = [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late, unpaid, frozen]
       .map(({ s }) => [s.request, starts(t, from, s.request).map((e) => att(e)).join(), s.attempts.map((a) => a.attempt).join()]);
     t.check('each stored attempt was sent to its supplier once, and nothing else was sent', calls.every(([, sent, stored]) => sent && sent === stored), calls);
     t.check('a first byte after 4.5 s settles once', answers.kinds === 'credit,hold,settle' && last(answers.r, 'receipt')?.receipt.charged.total === CHARGE, [answers.kinds, answers.r.lines.at(-1)]);
@@ -729,6 +730,9 @@ export async function lease_slow_first_byte(t) {
       t.check('its hold stays and nothing is charged', x.kinds === 'credit,hold,pending', x.kinds);
       pendingChecks(t, x.s, 'lease_expired', X);
     }
+    t.check('a completion after the lease ended is rejected, although its output came in time', unpaid.r.chunks === 4 && unpaid.r.lines.at(-1)?.reason === 'lease_lost'
+      && !last(unpaid.r, 'receipt') && unpaid.kinds === 'credit,hold,pending', [unpaid.kinds, unpaid.r.lines.at(-1)]);
+    pendingChecks(t, unpaid.s, 'lease_expired', X);
   } finally {
     t.rt.vars = vars;
     await t.rt.restart();

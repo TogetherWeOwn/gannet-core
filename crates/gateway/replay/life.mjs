@@ -172,11 +172,13 @@ export class Life {
     const { ending, usage, input, output, model } = step;
     const [i, o, c] = ending === 'over' ? [input, output + 1 + (output % 7), 0] : usage;
     const record = { chunks: 1, usage: { input: i, output: o, cached: c } };
+    // One half starts after the lease ended, and may show no output. The other half shows it in time, and settles too late.
+    const stalled = output % 2 ? 'usage_ms' : 'hang_ms';
     const extra = {
       reroute: {}, refuse: { reject: true }, silent: { no_usage: true }, died: { chunks: 2, gaps: { 2: 30 }, die_after: 2 }, error: { status: 500 }, dropped: { drop_before_start: true },
       twice_same: { usage_twice: 'same' }, twice_different: { usage_twice: 'different', usage: { input: i, output: o + 1, cached: c } },
       wrong_model: { model: otherModel(model) }, gone: { chunks: 2, gaps: { 2: 6_000 } }, cancel: { chunks: 2, gaps: { 2: 9_000 } },
-      stall: { hang_ms: this.shard.lease + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
+      stall: { [stalled]: this.shard.lease + 700 }, streaming: { chunks: 2, gaps: { 2: HANG } },
     }[ending];
     if (step.crash?.startsWith('renew.')) Object.assign(record, { chunks: 2, gaps: { 2: this.shard.lease + 2_000 } });
     const all = { '*': { ...record, ...extra } };
@@ -398,11 +400,12 @@ export class Life {
   /// that a correct one would have survived.
   excused({ key }, step, { late }) {
     if (!late) return false;
+    const { hang_ms, usage_ms } = this.scenario(step)['*'];
     const { op, ends, over, attempts, renewed, gone, held } = late;
     const from = ends - this.shard.lease;
     const all = [1, 2].map((n) => this.provider.log.filter((e) => e.attempt === `${this.name}/${key}#${n}` && e.ev !== 'close'));
     const said = all[attempts - 1] ?? [];
-    const correct = due(this.shard.beats, { op, from, renewed, attempts, supplier: said.at(-1)?.t, timers: all.flatMap((events) => events.slice(0, 2).map((e) => e.t)), gone, held: held?.to, pot: !!this.trace.plan.pot, stalls: this.scenario(step)['*'].hang_ms });
+    const correct = due(this.shard.beats, { op, from, renewed, attempts, supplier: said.at(-1)?.t, timers: all.flatMap((events) => events.slice(0, 2).map((e) => e.t)), gone, held: held?.to, pot: !!this.trace.plan.pot, stalls: hang_ms ?? usage_ms });
     if (correct < ends) this.differ('lost lease', `${op} within ${Math.round(correct - from)} ms, as from a correct Worker`, `${op} after ${over - from} ms`);
     return correct >= ends;
   }

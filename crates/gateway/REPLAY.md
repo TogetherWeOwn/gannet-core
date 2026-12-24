@@ -70,7 +70,7 @@ The oracle's prices come from the approved price list `2026-12-18`, typed in aga
 
 A request counts once, however often it is sent. Eight kinds of customer share the requests: steady ones, ones that run out of money, small plans that burst, small plans that burst without money, racing ones, very large balances past 2^53 picodollars, metered holds, and computers.
 
-- **Endings.** The supplier answers, refuses, reroutes, breaks off, reports no usage, reports it twice, reports too much, names another model or stalls past the lease. The client leaves or cancels.
+- **Endings.** The supplier answers, refuses, reroutes, breaks off, reports no usage, reports it twice, reports too much, names another model or stalls past the lease, half of the time before its stream and half before its usage. The client leaves or cancels.
 - **Crashes.** `crash.js` resets the account object before an operation, after its writes and before the commit, or right after its first commit. It does so in each of twelve operations. Each group of customers also loses power twice, by SIGKILL, with requests before the supplier, in the stream and inside a transaction.
 - **Retries and races.** The same request again, a changed request under the same ID, up to eight copies at once, and up to eight different requests at once on one balance.
 - **Rounding.** Token lines are exact at these prices. Machine seconds round down, and the replay counts how often a line really did.
