@@ -24,6 +24,7 @@ const BREAKS = {
   'an attempt is recorded after the call': 'ReleasedMeansNoWork',
   'a lost lease returns the money': 'ReleasedMeansNoWork',
   'no record counts as not started': 'ReleasedMeansNoWork',
+  'a sent attempt counts as unsent': 'ReleasedMeansNoWork',
   'a settlement is two writes': 'RowsAgree',
   'a denial is forgotten': 'AnswerNeverChanges',
   'a repeat claims an older denial': 'AnswerNeverChanges',

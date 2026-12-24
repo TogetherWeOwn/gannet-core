@@ -164,27 +164,30 @@ export class Runtime {
   }
 }
 
-/// Runs `work` against the same build with a meter on SQLite (metered.js), in its own runtime. `used` gives what
-/// one piece of work cost, and its result.
-export async function metered(t, name, work) {
+/// Runs `work` against the same build inside `wrapper`, a module of this folder, in its own runtime.
+export async function wrapped(t, name, wrapper, work) {
   const dir = path.join(t.rt.logDir, `${name}-${t.route}`);
   const config = path.join(dir, 'wrangler.toml');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', path.join(ROOT, 'test/metered.js')));
-  const rt = new Runtime({ ...t.rt, name: 'metered', config, persist: path.join(dir, 'state'), port: 18827, logDir: dir });
-  const base = () => rt.base(t.route);
-  const used = async (piece) => {
-    await get(base() + '/meter');
-    const result = await piece();
-    return [JSON.parse((await get(base() + '/meter')).text), result];
-  };
+  fs.writeFileSync(config, fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('build/index.js', path.join(ROOT, 'test', wrapper)));
+  const rt = new Runtime({ ...t.rt, name, config, persist: path.join(dir, 'state'), port: 18827, logDir: dir });
   try {
     await rt.start();
-    await work({ ...t, rt, base, used });
+    await work({ ...t, rt, base: () => rt.base(t.route) });
   } finally {
     rt.kill();
   }
 }
+
+/// The same with a meter on SQLite (metered.js). `used` gives what one piece of work cost, and its result.
+export const metered = (t, name, work) => wrapped(t, name, 'metered.js', (t) => work({
+  ...t,
+  used: async (piece) => {
+    await get(t.base() + '/meter');
+    const result = await piece();
+    return [JSON.parse((await get(t.base() + '/meter')).text), result];
+  },
+}));
 
 export function get(url, timeout = 2000) {
   return request('GET', url, {}, null, timeout);
@@ -268,7 +271,9 @@ export async function call(base, pathname, account, body, method = 'POST') {
 
 /// One streamed chat request. Records each NDJSON line with its receive time. Can drop
 /// the socket after N chunks, cancel after N chunks, or read slowly. `opts.token`
-/// replaces the owner's key; `null` sends none.
+/// replaces the owner's key; `null` sends none. `opts.reset`, a promise, resets the
+/// connection once it is open. workerd notices that by itself, but a plain close only when
+/// a write fails. A reply that is complete, or a request that can't connect, stays as it is.
 export async function chat(base, account, body, opts = {}) {
   const token = opts.token !== undefined ? opts.token : await ownerToken(base, account);
   const headers = { 'content-type': 'application/json', ...opts.headers };
@@ -343,6 +348,14 @@ export async function chat(base, account, body, opts = {}) {
     });
     req.on('error', (e) => (out.dropped_ts ? resolve(out) : reject(e)));
     req.end(JSON.stringify(body));
+    const reset = (socket) => {
+      if (out.end_ts || socket.destroyed) return;
+      if (socket.connecting) return socket.once('connect', () => reset(socket));
+      out.dropped_ts = now();
+      socket.resetAndDestroy();
+      resolve(out);
+    };
+    opts.reset?.then(() => (req.socket ? reset(req.socket) : req.once('socket', reset)));
   });
   return watched('/v1/chat', reply);
 }

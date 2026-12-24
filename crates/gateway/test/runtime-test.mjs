@@ -9,7 +9,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { text } from 'node:stream/consumers';
 import { test } from 'node:test';
-import { Runtime } from './runtime.mjs';
+import { Runtime, chat } from './runtime.mjs';
 
 const program = async (source) => {
   const child = spawn(process.execPath, ['--input-type=module', '-e', source], { cwd: import.meta.dirname, env: { ...process.env, NODE_TEST_CONTEXT: '' } });
@@ -59,4 +59,39 @@ test('a read waits for a locked file', async (t) => {
   const began = performance.now();
   assert.deepEqual(new Runtime({ persist }).persisted('SELECT seq FROM entry').map((r) => r.seq), [1n, 2n]);
   assert.ok(performance.now() - began > 250, 'the read did not have to wait');
+});
+
+test('a reset ends an open request and nothing else', async (t) => {
+  const asked = Promise.withResolvers();
+  const broken = Promise.withResolvers();
+  const server = http.createServer((req, res) => {
+    req.resume();
+    if (req.headers.authorization === 'Bearer answered') res.end('{}');
+    if (req.headers.authorization !== 'Bearer open') return;
+    req.socket.on('error', (e) => broken.resolve(e.code));
+    asked.resolve();
+  });
+  await once(server.listen(0, '127.0.0.1'), 'listening');
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // Before the request has a socket.
+  const early = await chat(base, 'acct', {}, { token: 'early', reset: Promise.resolve() });
+  assert.deepEqual([early.dropped_ts > 0, early.status], [true, undefined]);
+
+  const open = await chat(base, 'acct', {}, { token: 'open', reset: asked.promise });
+  assert.ok(open.dropped_ts > 0);
+  assert.equal(await broken.promise, 'ECONNRESET');
+
+  const late = Promise.withResolvers();
+  const answered = await chat(base, 'acct', {}, { token: 'answered', reset: late.promise });
+  late.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual([answered.status, answered.dropped_ts], [200, undefined]);
+
+  const closed = http.createServer();
+  await once(closed.listen(0, '127.0.0.1'), 'listening');
+  const { port } = closed.address();
+  await once(closed.close(), 'close');
+  await assert.rejects(chat(`http://127.0.0.1:${port}`, 'acct', {}, { token: 'early', reset: Promise.resolve() }), { code: 'ECONNREFUSED' });
 });
