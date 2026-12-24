@@ -1,7 +1,7 @@
 // Synthetic supplier. One HTTP server, one path prefix per route id. The gateway forwards
 // the client's x-synthetic-scenario header: {"<route>": {...}, "*": {...}}.
 //
-// Scenario keys: reject, status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
+// Scenario keys: reject, body_ms (the refusal's body follows its head this much later), status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
 // tool_call_at, die_after, model, usage {input, output, cached}, usage_twice
 // ("same" | "different" | "truncated"), usage_model and duplicate_model (null omits the field),
 // no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
@@ -111,6 +111,10 @@ export function startProvider(port, scenarios = new Map(), keys = null) {
       record({ ev: full ? 'pool_full' : 'reject', route, attempt });
       state.ended = true;
       res.writeHead(503, { 'content-type': 'application/json' });
+      if (s.body_ms) {
+        res.flushHeaders();
+        await sleep(s.body_ms);
+      }
       res.end(JSON.stringify({ error: { type: 'capacity', work_started: false } }));
       return;
     }
