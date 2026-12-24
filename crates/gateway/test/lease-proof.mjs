@@ -95,6 +95,45 @@ test('a replaced attempt: its wait starts when it is sent, not with the renewal 
   }
 });
 
+// From the review of #51. The lease is renewed at 0, and the next renewal is due at 1,003. The first supplier refuses around then,
+// the second is asked 20 ms later, and a stop holds back what comes next. A writer that renewed keeps its lease until 4,006, so
+// the stop excuses only one that heard the refusal first.
+test('a refusal around a renewal: it excuses a missing one only if a healthy writer may not have sent it yet', () => {
+  const RENEWED = 1_006;
+  const stops = [[1_300, LEASE + 100]];
+  // What the second supplier did when the lease ended: it was silent, or it had refused as well.
+  const facts = (op, refusal, second) => ({ op, renewed: true, attempts: 2, supplier: second ?? refusal + 20, timers: [-100, refusal, refusal + 20, ...(second ? [second] : [])] });
+  for (const op of ['renew', 'attempt/refused', 'release']) for (let refusal = 800; refusal <= 1_200; refusal++) {
+    const at = `${op}, a refusal at ${refusal} ms`;
+    const omitted = facts(op, refusal, op === 'renew' ? undefined : LEASE - 50);
+    assert.equal(lost(machine(), omitted), false, `${at}, no stop`);
+    // Three probes end at 1,053. Up to then the same times fit a healthy writer that heard the refusal first.
+    if (refusal < 1_003) assert.equal(lost(machine(stops), omitted), true, at);
+    if (refusal > 1_053) assert.equal(lost(machine(stops), omitted), false, at);
+    // A writer that did renew survives this stop, but not one until its later lease has ended.
+    if (refusal > RENEWED) {
+      const keeps = (to, second) => due(machine([[1_300, to]]), { from: RENEWED, ...facts(op, refusal, second) }, 20_000) < RENEWED + LEASE;
+      assert.equal(keeps(LEASE + 100, omitted.timers[3]), true, `${at}, after a renewal`);
+      assert.equal(keeps(LEASE + 1_100, op === 'renew' ? undefined : LEASE + 1_000), false, `${at}, after a renewal and a longer stop`);
+    }
+  }
+});
+
+test('a refusal while the machine stands still at the renewal: a healthy writer hears it first', () => {
+  // The stop ends at 2,500. The refusal is stored in time, and the second attempt waits for its own second, past the lease.
+  const facts = { op: 'renew', renewed: true, attempts: 2, supplier: 2_520, timers: [-100, 1_300, 2_520] };
+  assert.equal(lost(machine([[900, 2_500]]), facts), true);
+  assert.equal(lost(machine(), facts), false);
+});
+
+test('the attempt after a refusal: a stop before it is sent starts its second later, and a slow Worker does not', () => {
+  const facts = { op: 'renew', renewed: true, attempts: 2, supplier: 2_480 };
+  // The probes that waited for the end of the stop are answered just before the attempt is sent.
+  assert.equal(lost(machine([[950, 2_425]], 50), { ...facts, timers: [-100, 825, 2_480] }), true);
+  assert.equal(lost(machine([], 50), { ...facts, timers: [-100, 825, 2_480] }), false);
+  assert.equal(lost(machine(), { ...facts, supplier: 2_000, timers: [-100, 500, 2_000] }), false);
+});
+
 test('a refusal after a renewal: the writer stores it before the next attempt or the release', () => {
   // Two calls of two empty requests each, on a machine that takes 800 ms for one.
   for (const op of ['attempt', 'release']) {
