@@ -201,14 +201,16 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
     assert.equal(found, statements.length);
     if (!loaded) await start();
   }
-  // The whole stored object of one account, as a copy. Given back, it takes the place of the present one.
+  // The whole stored object of one account, or of the seat pool with `billing`, as a copy. Given back, it
+  // takes the place of the present one.
   async function copy(account, earlier) {
     await stop();
     let found;
     for (const file of readdirSync(storage, { recursive: true }).filter(f => f.endsWith('.sqlite')).map(f => join(storage, f))) {
       const db = new DatabaseSync(file);
       try {
-        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'access_account'").get() || db.prepare('SELECT account FROM access_account').get()?.account !== account) continue;
+        const has = table => db.prepare('SELECT 1 FROM sqlite_master WHERE name = ?').get(table);
+        if (account === 'billing' ? !has('pool_limit') : !has('access_account') || db.prepare('SELECT account FROM access_account').get()?.account !== account) continue;
         db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       } finally { db.close(); }
       found = readFileSync(file);
@@ -321,7 +323,7 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       method: 'POST', body,
       headers: { 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': signature },
     });
-    if (status === undefined) return { status: r.status, body: await r.json() };
+    if (status == null) return { status: r.status, body: await r.json() };
     assert.equal(r.status, status, target + ' expected ' + status + ' got ' + r.status);
     return r.json();
   }
@@ -381,6 +383,8 @@ export function runtime(plans, accounts, { interrupt, seatCheck, beside } = {}) 
       method: 'POST', body: options.change ? raw.trim() : raw,
       headers: { 'content-type': 'application/json', ...(options.headers ?? { 'stripe-signature': header }) },
     });
+    // Null takes whatever the Worker answers.
+    if (expected === null) { const text = await r.text(); return { status: r.status, body: text && JSON.parse(text) }; }
     assert.equal(r.status, expected, event.type + ' expected ' + expected + ' got ' + r.status);
     if (expected === 401 || expected === 400) assert.equal(reads, before);
     if (options.drop) { await r.body?.cancel(); return; }

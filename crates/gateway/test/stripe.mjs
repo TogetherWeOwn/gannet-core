@@ -61,8 +61,8 @@ async function begin(rt, row, makeOwner, opened) {
   const purchase = row.tier ? { kind: 'subscribe', tier: row.tier, seats: 1 } : { kind: 'topup', amount: usd(row.cents) };
   const { quote, revision } = await call({ op: 'quote', purchase });
   assert.deepEqual([quote.due, quote.grant, quote.reclaim], [usd(row.cents), usd(row.grant), usd(0)]);
-  const key = randomUUID();
-  const result = await call({ op: 'checkout', key, purchase, ...confirmed(quote) }, revision);
+  const key = randomUUID(), order = { op: 'checkout', key, purchase, ...confirmed(quote) };
+  const result = await call(order, revision);
   assert.deepEqual(result, { accepted: 'checkout', key });
   const sale = makeSale({ ...row, account, key });
   rt.publish(sale);
@@ -91,7 +91,9 @@ async function begin(rt, row, makeOwner, opened) {
     return v;
   };
   await compare('pending');
-  return { account, call, register, compare, sale, row };
+  // The same order once more, by an owner of `rt.owner`.
+  const resend = by => by(order, revision);
+  return { account, call, register, compare, sale, row, resend };
 }
 
 async function refusals(rt, c) {
@@ -1642,6 +1644,119 @@ async function replaced(makeOwner) {
   } finally { try { await next.close(); } finally { await old.close(); } }
 }
 
+// An owner who hears every answer, also a refusal. `stock` is what the seat pool compares.
+function probeOwner({ env, session, account, by }) {
+  const call = createBillingClient(env, session);
+  return async (action, revision) => {
+    const response = await call(account, by, action, revision), body = await response.json();
+    return { status: response.status, error: body.error ?? null, stock: body.stock ?? null };
+  };
+}
+const answer = r => { const error = r.error ?? r.body?.error; return String(r.status) + (error ? ' ' + error : ''); };
+
+// Item 10, one store at a time. A seat checkout takes its seat from the pool `billing`, so an account
+// and that pool are linked while the account has a seat checkout or seats there, now or in the copy.
+// Each case puts a store back as the README says: a higher number, the copy, the books of every store
+// as they are then, the listing, and what the store missed. The pool has one seat, and at the end a
+// rival account asks for it.
+async function putBack(makeOwner, { tag, row: kind, at, back }) {
+  const row = { ...kind, tag: 'back_' + tag }, rival = { ...plans[0], tag: 'back_' + tag + '_rival' };
+  const [account, other] = [row, rival].map(accountFor), rt = runtime(plans.map(p => p.tier), [account, other]);
+  // The raw rows of the pool: [revision, units] of each claim, and the open checkouts.
+  const claims = async () => {
+    const rows = new Map((await rt.stored()).find(o => o.kind === 'pot' && o.name === 'billing').rows);
+    const claim = name => rows.get('pool_claim').filter(c => c.account === name).map(c => [Number(c.revision), Number(c.units)])[0] ?? null;
+    return { claim: claim(account), rival_claim: claim(other), open_checkouts: rows.get('pool_attempt').length };
+  };
+  try {
+    let term = 1;
+    await rt.deploy(term);
+    await rt.migrate();
+    await rt.system('billing', 'capacity/inventory', { seats: 1 });
+    const opened = await open(rt, row, makeOwner);
+    await open(rt, rival, makeOwner);
+    // Both stores, as they are at one stop.
+    const save = async () => ({ account: await rt.copy(account), pool: await rt.copy('billing') });
+    let copy = at === 'order' && await save();
+    const c = await begin(rt, row, makeOwner, opened);
+    if (at === 'checkout') copy = await save();
+    await pay(rt, c);
+    const s = c.sale, owner = () => rt.owner(account, probeOwner), before = (await owner()({ op: 'view' })).stock;
+
+    await rt.deploy(++term);
+    let turn;
+    for (let n = 0; n < 3 && turn?.ready !== 1; n++) turn = await rt.system('term', 'term/open');
+    assert.deepEqual([turn.phase, turn.ready], ['closed', 1]);
+    for (const store of back) await rt.copy(store === 'pool' ? 'billing' : account, copy[store]);
+    await rt.migrate();
+    const seen = {};
+    if (back.includes('account')) {
+      // The account missed its order, the registration and the processor's notices. They come again in
+      // the order of the first time, as in item 10.
+      seen.order = answer(await c.resend(owner()));
+      seen.unregistered = answer(await rt.send(s.event, null));
+      seen.register = answer(await c.register(s.link, null));
+      s.balance.status = 'pending';
+      rt.records.set('events/' + s.event.id, { ...structuredClone(s.event), pending_webhooks: 1 });
+      const notices = [['checkout.session.completed', 'checkout'], ...(row.tier ? [['customer.subscription.updated', 'subscription']] : []), ['invoice.paid'], ['payment_intent.succeeded', 'intent'], ['charge.updated', 'available']];
+      seen.notices = [];
+      for (const [type, name] of notices) {
+        if (name === 'available') s.balance.status = 'available';
+        seen.notices.push(answer(await rt.send(name ? notice(s, type, name) : s.event, null)));
+      }
+    }
+    // Then the account writes twice: a repeated notice, and its own reload settings.
+    seen.repeat = answer(await rt.send(s.event, null));
+    const { stock: now } = await owner()({ op: 'view' });
+    seen.settings = answer(await owner()({ op: 'configure', key: randomUUID(), amount: usd(wallet.cents), cap: usd(wallet.cents) }, now && Number(now.revision)));
+    const purchase = { kind: 'subscribe', tier: rival.tier, seats: 1 }, theirs = rt.owner(other, probeOwner);
+    const { quote, revision } = await rt.owner(other, makeOwner)({ op: 'quote', purchase });
+    seen.rival = answer(await theirs({ op: 'checkout', key: randomUUID(), purchase, ...confirmed(quote) }, revision));
+    const end = (await owner()({ op: 'view' })).stock, stock = await rt.system('billing', 'capacity/inventory', { seats: 1 }, null);
+    const rivalUnits = Number((await theirs({ op: 'view' })).stock?.units ?? 0);
+    Object.assign(seen, {
+      postings: (await rt.system(account, 'ledger/state')).entries.length, seats: Number(end.units),
+      revision: [Number(before.revision), Number(end.revision)], ...await claims(),
+      reserved: stock.status === 200 ? Number(stock.body.reserved) : answer(stock), sold: Number(end.units) + rivalUnits,
+    });
+    console.log('M7 put back ' + back.join(' and ') + ' from the ' + at + ' ' + JSON.stringify(seen));
+    return seen;
+  } finally { await rt.close(); }
+}
+
+// What every case measured. The copy is from the pending seat checkout of item 10, or from before that
+// order. The pair is the control: one posting, one seat, and a pool whose claim is the account's revision.
+const resent = { order: '200', unregistered: '409 reconcile_purchase', register: '200' };
+const kept = { repeat: '200', settings: '200', rival: '409 no_capacity', postings: 1, seats: 1, revision: [5, 6], claim: [6, 1], rival_claim: null, open_checkouts: 0, reserved: 1, sold: 1 };
+const putBacks = {
+  pair: { row: plans[0], at: 'checkout', back: ['account', 'pool'], expect: { ...resent, notices: Array(5).fill('200'), ...kept } },
+  // Alone from the pending checkout, both stores still hold the same seat, and nothing goes wrong.
+  account: { row: plans[0], at: 'checkout', back: ['account'], expect: { ...resent, notices: Array(5).fill('200'), ...kept } },
+  pool: { row: plans[0], at: 'checkout', back: ['pool'], expect: kept },
+  // An account from before its seat checkout: the pool's claim is newer, so the order is refused, the
+  // payment is never granted, and the pool keeps that seat for nobody.
+  account_early: {
+    row: plans[0], at: 'order', back: ['account'], expect: {
+      order: '409 reservation_conflict', unregistered: '409 reconcile_purchase', register: '409 unknown_invoice', notices: Array(5).fill('409 reconcile_purchase'),
+      repeat: '409 reconcile_purchase', settings: '200', rival: '409 no_capacity', postings: 0, seats: 0, revision: [5, 1], claim: [5, 1], rival_claim: null, open_checkouts: 0, reserved: 1, sold: 0,
+    },
+  },
+  // A pool from before the seat checkout: it sells the account's seat again, and every billing write of
+  // the account answers 503 after the account stored it.
+  pool_early: {
+    row: plans[0], at: 'order', back: ['pool'], expect: {
+      repeat: '503 retry_delivery', settings: '503 inventory_reconciliation_pending', rival: '200', postings: 1, seats: 1, revision: [5, 6], claim: null, rival_claim: [1, 1], open_checkouts: 0, reserved: 1, sold: 2,
+    },
+  },
+  // A wallet top-up takes no seat. The account is not linked, goes back alone, and the free seat stays for sale.
+  unlinked: { row: wallet, at: 'checkout', back: ['account'], expect: { ...resent, notices: Array(4).fill('200'), ...kept, rival: '200', seats: 0, claim: [6, 0], rival_claim: [1, 1] } },
+};
+
+export async function restoredAlone(makeOwner = wireOwner, only = Object.keys(putBacks)) {
+  for (const tag of only) assert.deepEqual(await putBack(makeOwner, { tag, ...putBacks[tag] }), putBacks[tag].expect, tag);
+  console.log('M7 put back as a pair, or alone from the pending checkout: one posting and one seat. Alone from before the seat checkout: a pool sold the seat twice, and an account never got the payment. An unlinked account went back alone');
+}
+
 export async function runPaired(makeOwner) {
   const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden, unmoved, rival, sooner].map(accountFor));
   try {
@@ -1704,6 +1819,7 @@ export async function runPaired(makeOwner) {
   await gated(makeOwner);
   await mistyped(makeOwner);
   await labelled(makeOwner);
+  await restoredAlone(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);

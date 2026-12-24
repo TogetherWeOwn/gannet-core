@@ -139,9 +139,9 @@ The number comes first and the store second. Under the old number a restored sto
 
 1. Find out what changed the store.
 2. Start the same build with a higher number, and send `term/open` until it says `closed` with `ready` 1. This closes everybody.
-3. Stop the Worker. Put the whole store back to a state from before the change. Never put back a part of it.
+3. Stop the Worker. Put the whole store back to a state from before the change. Never put back a part of it. An account is linked to the pool `billing` while it has a seat checkout or seats in that pool, now or in that state. A linked account goes back only together with the pool, and the pool only together with every account that is linked to it, all from the same stop. Alone, a pool from before a seat checkout sells that seat again and answers 503 to each billing write of the account. An account from before it gets 409 for the order, the registration and each notice of the payment, and the pool keeps the seat for nobody. A store that is not linked can go back alone.
 4. Start the Worker with the same number. `term/open` still has to say `closed`.
-5. Go on with step 4 of [the take-over](#take-over). The books of the restored store are the ones of that older state. The books of all others are the ones of now.
+5. Go on with step 4 of [the take-over](#take-over). The books of each restored store are the ones of that older state. The books of all others are the ones of now.
 6. After the listing, send what the store has missed again: orders, registrations, the processor's notices, and the ends of jobs. Each of them counts once. A model call from that time is on your supplier's record and not in the store, and no call here enters it. Decide how to charge it before you open the store.
 7. Compare the balance and the report with the books of now.
 
