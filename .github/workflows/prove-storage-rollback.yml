@@ -1,0 +1,31 @@
+name: prove storage_rollback
+
+on:
+  push:
+    branches: [ci/prove-storage-rollback]
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        broken: [copy, worker]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # prove.py reads the case as it is on main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install worker-build 0.8.7
+        working-directory: crates/gateway
+        run: cargo install worker-build --version 0.8.7 --locked
+      - run: npm ci
+        working-directory: crates/gateway
+      - run: python3 prove.py ${{ matrix.broken }}
