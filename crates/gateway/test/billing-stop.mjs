@@ -44,8 +44,8 @@ const owner = (action) => sys('billing/owner', { by: `o-${account}`, generation:
 const bill = (event) => sys('billing/event', { account, currency: 'USD', price_version: '2026-12-18', delivery: event.op, event });
 const get = async (pathname) => ok(await call(base(), pathname, account, null, 'GET'));
 /// The status of an answer, and its receipt or its error.
-const ask = async (request, extra, scenario = std()) => {
-  const r = await chat(base(), account, body(request, extra), { scenario });
+const ask = async (request, extra, scenario = std(), fault) => {
+  const r = await chat(base(), account, body(request, extra), { scenario, fault });
   const { receipt, receipts, error, type } = r.body ?? r.lines.at(-1);
   return [r.status, receipt ?? receipts?.at(-1) ?? error ?? type];
 };
@@ -96,12 +96,13 @@ try {
   assert.equal((await get('/v1/requests/unsure')).state, 'pending');
   for (const request of ['job', 'unused']) assert.equal((await hold(request, HOUR))[0], 200);
 
-  // The supplier answers `fine` and `cut` after the stop, and `late` after its lease.
+  // The supplier answers `fine` and `cut` after the stop, and `late` after its lease. The Worker keeps a lease while a
+  // supplier owes its first byte, so the Worker of `late` stops renewing, as one that dies would.
   const stopped = Promise.withResolvers();
   const expired = Promise.withResolvers();
   for (const [request, { promise }] of Object.entries({ fine: stopped, cut: stopped, late: expired })) provider.beforeResponse.set(`${account}/${request}#1`, () => promise);
   const before = calls();
-  const running = { fine: ask('fine'), cut: ask('cut', {}, std({ no_usage: true })), late: ask('late') };
+  const running = { fine: ask('fine'), cut: ask('cut', {}, std({ no_usage: true })), late: ask('late', {}, std(), 'stall-renewal') };
   assert(await until(() => calls() === before + 3), 'the supplier has three requests');
   // `accepted` and `unclear` have their hold and wait before their first attempt. The supplier then refuses `accepted` and says that it did not
   // start. It refuses `unclear` without saying so, and its records show that it did the work.
