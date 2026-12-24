@@ -1,0 +1,86 @@
+name: gate ci part-deleted
+
+on:
+  push:
+    branches: [verify/59-gates]
+
+permissions:
+  contents: read
+
+jobs:
+  core-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB core-checks shard $((INDEX + 1))/$TOTAL"
+          true
+
+  gannet-core-check:
+    name: gannet-core-check
+    if: ${{ always() }}
+    needs: [core-checks, core-mutants]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
+
+  # Each part of the gateway check is a job here and in `needs` below, so the check fails if one is missing. The jobs build
+  # what they need. The drills and the cases keep fixed ports and time limits, so none share a machine.
+
+  gateway-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB gateway-lint shard $((INDEX + 1))/$TOTAL"
+          true
+
+  gateway-drills:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB gateway-drills shard $((INDEX + 1))/$TOTAL"
+          true
+
+  gateway-cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB gateway-cases shard $((INDEX + 1))/$TOTAL"
+          true
+
+  gannet-gateway-check:
+    name: gannet-gateway-check
+    if: ${{ always() }}
+    needs: [gateway-lint, gateway-drills, gateway-cases, gateway-lossy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success success success"

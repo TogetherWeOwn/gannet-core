@@ -1,0 +1,46 @@
+name: gate replay cancelled
+
+on:
+  push:
+    branches: [verify/59-gates]
+
+permissions:
+  contents: read
+
+jobs:
+  replay-ledger:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB replay-ledger shard $((INDEX + 1))/$TOTAL"
+          true
+
+  replay-planted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: |
+          echo "STUB replay-planted shard $((INDEX + 1))/$TOTAL"
+          sleep 600
+
+  gannet-replay:
+    name: gannet-replay
+    if: ${{ always() }}
+    needs: [replay-ledger, replay-planted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
