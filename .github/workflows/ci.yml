@@ -12,6 +12,19 @@ permissions:
 # A job of a matrix takes its shard from its place in the list and the list's length. So any list runs everything once, also
 # with a number missing or repeated.
 jobs:
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - run: bash scripts/lint-workflows.sh
+      - run: node --test scripts/lint-workflows.test.cjs
+
   core-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -80,13 +93,13 @@ jobs:
   gannet-core-check:
     name: gannet-core-check
     if: ${{ always() }}
-    needs: [core-checks, core-mutants]
+    needs: [workflow-lint, core-checks, core-mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: test "$RESULTS" = "success success"
+        run: test "$RESULTS" = "success success success"
 
   # Each part of the gateway check is a job here and in `needs` below, so the check fails if one is missing. The jobs build
   # what they need. The drills and the cases keep fixed ports and time limits, so none share a machine.
