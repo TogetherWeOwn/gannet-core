@@ -28,7 +28,8 @@
       "    fn find_hold(": "2cd7f3253c70cdabb73debb490697c7807b4efa968ce173c3c0d483c680087be"
     },
     "crates/gateway/src/lib.rs": {
-      "async fn chat(": "4b74aa6bb4cf701e9467554e53ea7e0325565b3cbd78957da2725cb774acd443",
+      "async fn chat(": "6b30463220871efa8ddba28ffe65f6a8d89ee386715704745397870fe70025a6",
+      "async fn keep_lease(": "26129c6aa8086adf0e6d328cdbfd458249b09d65f4259c0422671584f672d481",
       "async fn spend_pot(": "d33ecfe2409f9de2b93e299946452b4f929218bbf0264c44985fdf8294c58a41",
       "async fn uncertain(": "ae66c28d8fd48551dc45583df64354321d94c077d019c75638ad7f378484c361",
       "async fn reconcile(": "96a364475462231cbbd3c32c40662ca36d3d5987d3c26d50bf9f2718a2684f6d"

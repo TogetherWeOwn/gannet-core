@@ -25,7 +25,7 @@ const CASES = {
   'a release': [100, { op: 'release', attempts: 2 }],
   'a settlement': [40, { op: 'settle' }],
   'a first renewal': [1_020, { op: 'renew' }],
-  'a later renewal': [1_005, { op: 'renew', renewed: true, supplier: -500 }],
+  'a later renewal': [1_005, { op: 'renew', renewed: true, supplier: -500, timer: -500 }],
 };
 
 for (const [name, [ready, facts]] of Object.entries(CASES)) {
@@ -46,6 +46,30 @@ for (const [name, [ready, facts]] of Object.entries(CASES)) {
     assert.ok(blamed > 0 && (excused > 0 || ready < 250), `${excused} excused, ${blamed} blamed`);
   });
 }
+
+// The lease was renewed while the supplier was silent. Its answer then starts the wait of the stream, up to a second later.
+test('the first renewal of a stream after one before the first byte: a stop excuses it only if a correct Worker is late too', () => {
+  let [excused, blamed] = [0, 0];
+  for (const answer of [100, 500, 900]) for (let from = 0; from < LEASE; from += 50) for (let length = 50; length <= 4_000; length += 50) {
+    const stops = [[from, from + length]];
+    const heard = ends(answer, stops);
+    const healthy = ends(heard + 1_000, stops);
+    if ([answer, answer + 1_000].some((t) => Math.abs(from - t) <= 250) || [healthy, from + length].some((t) => Math.abs(t - LEASE) <= 250)) continue;
+    const verdict = lost(machine(stops), { op: 'renew', renewed: true, supplier: heard, timer: heard });
+    assert.equal(verdict, healthy > LEASE, `an answer at ${answer} ms, a stop from ${from} to ${from + length} ms, and a healthy writer ends at ${healthy} ms`);
+    if (verdict) excused += 1; else blamed += 1;
+  }
+  assert.ok(excused > 0 && blamed > 0, `${excused} excused, ${blamed} blamed`);
+});
+
+test('a refusal after a renewal: the writer stores it before the next attempt or the release', () => {
+  // Two calls of two empty requests each, on a machine that takes 800 ms for one.
+  for (const op of ['attempt', 'release']) {
+    assert.equal(lost(machine([], 800), { op, renewed: true, supplier: 100 }), true, op);
+    assert.equal(lost(machine([], 250), { op, renewed: true, supplier: 100 }), false, op);
+  }
+  assert.equal(lost(machine([], 800), { op: 'attempt/refused', renewed: true, supplier: 100 }), false);
+});
 
 // The case from the review of 0b9f06c. The client leaves as the lease is renewed, so the writer has nothing to wait for. The
 // allowance for a renewal excused a Worker that waited 3.1 s, with a stop of 1.25 s that costs a healthy one nothing.

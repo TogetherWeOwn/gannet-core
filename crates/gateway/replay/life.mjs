@@ -401,7 +401,7 @@ export class Life {
     const { op, ends, over, attempts, renewed, gone, held } = late;
     const from = ends - this.shard.lease;
     const said = this.provider.log.filter((e) => e.attempt === `${this.name}/${key}#${attempts}` && e.ev !== 'close');
-    const correct = due(this.shard.beats, { op, from, renewed, attempts, supplier: said.at(-1)?.t, gone, held: held?.to, pot: !!this.trace.plan.pot, stalls: this.scenario(step)['*'].hang_ms });
+    const correct = due(this.shard.beats, { op, from, renewed, attempts, supplier: said.at(-1)?.t, timer: (said[1] ?? said[0])?.t, gone, held: held?.to, pot: !!this.trace.plan.pot, stalls: this.scenario(step)['*'].hang_ms });
     if (correct < ends) this.differ('lost lease', `${op} within ${Math.round(correct - from)} ms, as from a correct Worker`, `${op} after ${over - from} ms`);
     return correct >= ends;
   }

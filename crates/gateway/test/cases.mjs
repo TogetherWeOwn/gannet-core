@@ -682,6 +682,9 @@ export async function lease_slow_first_byte(t) {
       run('slowstop', std({ hang_ms: 4500, chunks: 20, pause_ms: 300 }), cancel),
       run('slowunsent', { ...std(), 'syn-a': slow }, cancel),
     ]);
+    const calls = [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent]
+      .map(({ s }) => [s.request, starts(t, from, s.request).map((e) => att(e)).join(), s.attempts.map((a) => a.attempt).join()]);
+    t.check('each stored attempt was sent to its supplier once, and nothing else was sent', calls.every(([, sent, stored]) => sent && sent === stored), calls);
     t.check('a first byte after 4.5 s settles once', answers.kinds === 'credit,hold,settle' && last(answers.r, 'receipt')?.receipt.charged.total === CHARGE, [answers.kinds, answers.r.lines.at(-1)]);
     t.check('a repeat after 4 s finds the request active and starts no work', answers.during.status === 409 && answers.during.body?.state === 'active'
       && starts(t, from, 'slowok-1').length === 1, [answers.during.status, answers.during.body]);
