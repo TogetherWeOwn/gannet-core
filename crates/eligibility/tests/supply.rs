@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use common::{MODEL_A, ai, model, model_pool, pool, route, upstream};

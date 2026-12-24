@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+    { path = "js_sys::Math::random", reason = "not cryptographic randomness: use getrandom (crypto.getRandomValues) instead" },
+    { path = "std::time::SystemTime::now", reason = "panics on wasm32-unknown-unknown: use worker::Date::now or relay::now instead" },
+]

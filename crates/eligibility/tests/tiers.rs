@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use gannet_eligibility::quantity::{Quantities, Resource};
 use gannet_eligibility::tier::{Contract, Feature, InvalidQuantity, Phase, Seats, Tier};
 

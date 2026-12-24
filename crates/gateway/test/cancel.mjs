@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { body, CHARGE, fund, HOLD, last, minus, state, std, until, USAGE, ZERO } from './cases.mjs';
+import { body, CHARGE, fund, HOLD, last, leaseEnd, minus, state, std, until, USAGE, ZERO } from './cases.mjs';
 import { call, chat, get, sleep, wrapped } from './runtime.mjs';
 
 // Hold the supplier response until the caller has the cancellation acknowledgement.
@@ -128,7 +128,7 @@ async function leaver(t, how, name, scenario, moment = () => sleep(700)) {
     return read();
   };
   console.log('leave', t.route, request, JSON.stringify(seen));
-  return { ack, reply, log: log(), seen, after: await reconciled() };
+  return { ack, reply, log: log(), seen, ends: leaseEnd(t, acct, request), after: await reconciled() };
 }
 
 /// The client leaves while a supplier still owes its answer. The answer comes within the first 3 s lease or after it. Only
@@ -198,3 +198,61 @@ export const t6_leave_in_admission = (t) => wrapped(t, 'admission', 'held.js', a
   t.check('a client that stays through the same admission gets the second answer', stays.seen.state === 'settled' && stays.seen.sent === 'syn-a,syn-b'
     && last(stays.reply, 'receipt')?.receipt.charged.total === CHARGE, stays.seen);
 });
+
+/// The account object stops answering renewals, and only those (silent.js). The output that finds the lease stale may wait
+/// for one more lease, and then the stream ends. `wait` loses its renewals before a late 200, `stream` after the first one.
+export async function t6_silent_renewal(t) {
+  const LEASE = 3_000;
+  const vars = { ...t.rt.vars, FIRST_BYTE_TIMEOUT_MS: '10000' };
+  const wait = std({ hang_ms: 4_200, chunks: 200, pause_ms: 100 });
+  const stream = std({ chunks: 200, pause_ms: 100 });
+  const expired = { ...PENDING, cause: 'lease_expired' };
+  await wrapped({ ...t, rt: { ...t.rt, vars } }, 'silent', 'silent.js', async (t) => {
+    const renewed = async (request) => {
+      const end = () => leaseEnd(t, t.acct(request.replace('!', '-')), request);
+      const first = await until(end, 5_000, 10);
+      return until(() => end() > first, 5_000, 10);
+    };
+    const lost = (how, name, scenario, moment) => leaver(t, how, name, scenario, moment).then((x) => {
+      const what = `${how} ${name}`;
+      const { lines, end_ts } = x.reply;
+      const output = lines.filter((l) => ['accepted', 'chunk', 'tool_call'].includes(l.type));
+      const kept = lines.filter((l) => l.type === 'keepalive');
+      const close = x.log.find((e) => e.ev === 'close');
+      const waited = end_ts - (output.at(-1)?.recv_ts ?? x.log.find((e) => e.ev === 'chunk').t);
+      t.check(`${what}: the stream ends within a lease of the output that found it stale`, waited < LEASE + 1_000, waited);
+      t.check(`${what}: its last line is lease_lost, after few keepalives`, lines.at(-1)?.type === 'stopped' && lines.at(-1).reason === 'lease_lost'
+        && lines.filter((l) => l.type === 'stopped').length === 1 && kept.length <= 4, [kept.length, lines.at(-1)]);
+      t.check(`${what}: there is output only while the stored lease holds`, (scenario === stream) === output.length > 0
+        && output.every((l) => l.g_ts <= x.ends), [output.length, output.at(-1)?.g_ts - x.ends]);
+      t.check(`${what}: the supplier is stopped with the stream`, close && Math.abs(close.t - end_ts) < 1_000, close && close.t - end_ts);
+      t.check(`${what}: the hold stays without a debit`, isDeepStrictEqual(x.seen, expired), x.seen);
+      t.check(`${what}: reconciliation changes nothing`, isDeepStrictEqual(x.after, x.seen), x.after);
+    });
+    const settles = (name, scenario) => leaver(t, 'stay', name, scenario).then((x) => {
+      t.check(`${name}: settles once with all its output`, x.seen.state === 'settled' && x.seen.debited === CHARGE && x.seen.ledger === 'credit,hold,settle'
+        && x.reply.chunks === scenario['*'].chunks && x.reply.lines.at(-1)?.type === 'receipt', [x.seen, x.reply.lines.at(-1)]);
+    });
+    await Promise.all([
+      lost('stay', 'wait!lost-1', wait),
+      lost('stay', 'wait!mute-1', wait),
+      lost('stay', 'stream!lost-2', stream),
+      lost('stay', 'stream!mute-2', stream),
+      lost('cancel', 'wait!lost-1', wait),
+      lost('cancel', 'stream!lost-2', stream, renewed),
+      // The answers are slow, but come before the deadline, after the lease was stale.
+      settles('wait!slow-1', std({ hang_ms: 4_200, chunks: 4 })),
+      settles('wait', std({ hang_ms: 4_200, chunks: 4 })),
+      settles('stream', std({ chunks: 60, pause_ms: 100 })),
+      leaver(t, 'cancel', 'stream', stream, renewed).then((x) => {
+        t.check('a cancel with healthy renewals ends the stream as cancelled without a debit', last(x.reply, 'pending')?.cause === 'cancelled'
+          && isDeepStrictEqual(x.seen, { ...PENDING, cause: 'cancelled' }), [x.reply.lines.at(-1), x.seen]);
+      }),
+      ...t.route === 'direct' ? [leaver(t, 'gone', 'stream!lost-2', stream, (request) => renewed(request).then(() => sleep(3_500))).then((x) => {
+        const close = x.log.find((e) => e.ev === 'close');
+        t.check('a client that leaves during the silence stops the supplier at once', close && close.t - x.reply.dropped_ts < 1_000, close && close.t - x.reply.dropped_ts);
+        t.check('and its hold stays without a debit', isDeepStrictEqual(x.seen, expired), x.seen);
+      })] : [],
+    ]);
+  });
+}
