@@ -3,18 +3,19 @@
 //! Three tasks share one [`Shared`]: the driver reads the supplier and settles, the
 //! renewer extends the lease on a timer whatever the supplier is doing, and the
 //! response stream writes a keepalive line while the supplier is silent. A failed
-//! write is how a dropped client is noticed: locally `request.signal` fires only in the
-//! same tick as that failure, never during silence. Once a byte has been forwarded the
-//! attempt is never retried.
+//! write is how a client that closed its connection is noticed: locally `request.signal`
+//! fires only in the same tick as that failure, never during silence. Once a byte has
+//! been forwarded the attempt is never retried.
 
 use std::cell::Cell;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use futures_channel::mpsc;
+use futures_util::future::{Either, select};
 use futures_util::{SinkExt, Stream, StreamExt};
 use gannet_core::catalog::Usage;
 use gannet_core::receipt::{Receipt, RequestKey};
@@ -30,6 +31,8 @@ pub struct Start {
     pub ctx: Context,
     pub request: RequestKey,
     pub epoch: i64,
+    /// When the caller last asked for the lease and got it.
+    pub leased_at: f64,
     pub band: Band,
     pub attempt: String,
     pub route: Route,
@@ -49,6 +52,10 @@ struct Shared {
     client_gone: Cell<bool>,
     cancel: Cell<bool>,
     lease_lost: Cell<bool>,
+    /// When the last successful renewal was sent. The account object counts the lease from
+    /// a later moment, so the lease lasts at least `lease_ms` from here.
+    leased_at: Cell<f64>,
+    lease_ms: f64,
     forwarded: Cell<i64>,
 }
 
@@ -60,6 +67,10 @@ impl Shared {
                 .set(Some(self.client_signal.aborted()));
         }
         self.controller.abort();
+    }
+
+    fn lease_is_fresh(&self) -> bool {
+        now() - self.leased_at.get() < self.lease_ms
     }
 }
 
@@ -90,7 +101,7 @@ enum SupplierLine {
     },
 }
 
-fn now() -> f64 {
+pub fn now() -> f64 {
     js_sys::Date::now()
 }
 
@@ -109,6 +120,8 @@ pub fn start(s: Start) -> worker::Result<Response> {
         client_gone: Cell::new(false),
         cancel: Cell::new(false),
         lease_lost: Cell::new(false),
+        leased_at: Cell::new(s.leased_at),
+        lease_ms: var_i64(&s.gate.env, "LEASE_MS", 3_000) as f64,
         forwarded: Cell::new(0),
     });
     let keepalive_ms =
@@ -134,7 +147,8 @@ pub fn start(s: Start) -> worker::Result<Response> {
         attempt: s.attempt.clone(),
         route: s.route,
         shared: shared.clone(),
-        renew_on_chunks: s.faults.renew_on_chunks.then_some(renewer),
+        renewer,
+        renew_on_chunks: s.faults.renew_on_chunks,
         tx,
     };
     s.ctx.wait_until(driver.run(s.upstream, s.hold));
@@ -167,18 +181,46 @@ impl Renewer {
             request: self.request.clone(),
             epoch: self.epoch,
         };
+        let asked = now();
         match self.gate.call::<_, Renewed>("renew", &lease).await {
             Ok(Renewed { cancel: true }) => {
                 self.shared.stop(&self.shared.cancel);
                 false
             }
-            Ok(_) => true,
+            Ok(_) => {
+                self.shared.leased_at.set(asked);
+                true
+            }
             Err(e) if e.status == 409 => {
                 self.shared.stop(&self.shared.lease_lost);
                 false
             }
             Err(_) => true,
         }
+    }
+
+    /// Whether the request can still be settled. Asks the account object only if the last
+    /// renewal is as old as a lease. An error, or no answer within one more lease, counts as
+    /// a lost lease unless the timer's own renewal succeeded in the meantime. A later answer
+    /// could not help, because the lease counts from when the renewal was sent.
+    async fn holds_lease(&self) -> bool {
+        let s = &self.shared;
+        if s.lease_lost.get() {
+            return false;
+        }
+        if s.lease_is_fresh() {
+            return true;
+        }
+        let renewal = pin!(self.renew());
+        let deadline = Delay::from(Duration::from_millis(s.lease_ms as u64));
+        if let Either::Left((false, _)) = select(renewal, pin!(deadline)).await {
+            return false;
+        }
+        let fresh = s.lease_is_fresh();
+        if !fresh {
+            s.stop(&s.lease_lost);
+        }
+        fresh
     }
 
     async fn run(self, every_ms: u64, stall: bool) {
@@ -202,7 +244,8 @@ struct Driver {
     attempt: String,
     route: Route,
     shared: Rc<Shared>,
-    renew_on_chunks: Option<Renewer>,
+    renewer: Renewer,
+    renew_on_chunks: bool,
     tx: mpsc::Sender<Vec<u8>>,
 }
 
@@ -221,6 +264,17 @@ impl Driver {
         true
     }
 
+    /// Sends output, but never from a request that can no longer be settled.
+    async fn forward(&mut self, output: Vec<u8>) -> Result<(), End> {
+        if !self.renewer.holds_lease().await {
+            return Err(self.broken());
+        }
+        if !self.send(output).await {
+            return Err(End::Pending(PendingCause::ClientGone));
+        }
+        Ok(())
+    }
+
     async fn run(mut self, mut upstream: Response, hold: Receipt) {
         let accepted = line(serde_json::json!({
             "type": "accepted",
@@ -233,13 +287,10 @@ impl Driver {
         }));
         let end = match upstream.stream() {
             Err(_) => End::Pending(PendingCause::StreamBroken),
-            Ok(body) => {
-                if self.send(accepted).await {
-                    self.pump(body).await
-                } else {
-                    End::Pending(PendingCause::ClientGone)
-                }
-            }
+            Ok(body) => match self.forward(accepted).await {
+                Ok(()) => self.pump(body).await,
+                Err(end) => end,
+            },
         };
         match end {
             End::Settled => {}
@@ -313,13 +364,11 @@ impl Driver {
                             "type": "chunk", "attempt": self.attempt, "seq": seq,
                             "p_ts": p_ts, "g_ts": now(), "data": data,
                         }));
-                        if !self.send(forwarded).await {
-                            return End::Pending(PendingCause::ClientGone);
+                        if let Err(end) = self.forward(forwarded).await {
+                            return end;
                         }
                         self.shared.forwarded.set(self.shared.forwarded.get() + 1);
-                        if let Some(r) = &self.renew_on_chunks
-                            && !r.renew().await
-                        {
+                        if self.renew_on_chunks && !self.renewer.renew().await {
                             return self.broken();
                         }
                     }
@@ -336,8 +385,8 @@ impl Driver {
                             "type": "tool_call", "attempt": self.attempt, "id": id,
                             "name": name, "arguments": arguments, "g_ts": now(),
                         }));
-                        if !self.send(forwarded).await {
-                            return End::Pending(PendingCause::ClientGone);
+                        if let Err(end) = self.forward(forwarded).await {
+                            return end;
                         }
                         self.shared.forwarded.set(self.shared.forwarded.get() + 1);
                     }
@@ -380,6 +429,7 @@ impl Driver {
         };
         let receipt = match self.gate.call::<_, Receipt>("settle", &input).await {
             Ok(r) => r,
+            Err(e) if e.is("cancelled") => return End::Pending(PendingCause::Cancelled),
             Err(e) if e.status == 409 => {
                 self.shared.stop(&self.shared.lease_lost);
                 return End::LeaseLost;

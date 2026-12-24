@@ -106,6 +106,14 @@ Call(r) ==
   /\ worker' = [worker EXCEPT ![r] = "waiting"]
   /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, used, evidence, first, last>>
 
+\* attempt/refused for an attempt that was admitted and never sent, because the client had left by then.
+Unsent(r) ==
+  /\ worker[r] = "calling" \/ (worker[r] = "waiting" /\ Break = "a sent attempt counts as unsent")
+  /\ IF Live(r)
+     THEN outcome' = [outcome EXCEPT ![r][Newest(r)] = "refused"] /\ worker' = [worker EXCEPT ![r] = "no supply"]
+     ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED outcome
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
+
 \* An explicit "not_started" is final: a supplier that says so never starts that attempt.
 Supplier(r, n) ==
   /\ supplier[r][n] = "asked"
@@ -133,9 +141,9 @@ Refused(r) ==
      ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED outcome
   /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
 
-\* release: no supply, or no burst capacity before the first attempt.
+\* release: no supply, no burst capacity before the first attempt, or no client left to ask the next supplier for.
 Release(r) ==
-  /\ worker[r] = "no supply" \/ (worker[r] = "reserved" /\ outcome[r][1] = "none")
+  /\ worker[r] \in {"no supply", "reserved"}
   /\ worker' = [worker EXCEPT ![r] = "gone"]
   /\ IF Live(r) /\ AllRefused(r)
      THEN Resolve(r, 0, "released") /\ Answer(r, "released")
@@ -154,6 +162,12 @@ Settle(r) ==
           ELSE worker' = [worker EXCEPT ![r] = "uncertain"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
      ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
   /\ UNCHANGED <<hold, known, lease, supplier, used, evidence>>
+
+\* settle for a request that the client cancelled. Any request may be: the model does not follow who cancels.
+SettleCancelled(r) ==
+  /\ worker[r] = "has usage" /\ Live(r)
+  /\ worker' = [worker EXCEPT ![r] = "uncertain"]
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, supplier, used, evidence, first, last>>
 
 SecondWrite(r) ==
   /\ worker[r] = "half settled"
@@ -215,8 +229,8 @@ Apply(r) ==
 
 Next == \E r \in Requests :
   \/ \E price \in Prices, question \in {"first", "other"} : Reserve(r, price, question)
-  \/ Attempt(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
-  \/ Settle(r) \/ SecondWrite(r) \/ Abandon(r) \/ Crash(r) \/ Expire(r) \/ Recover(r) \/ AskSupplier(r) \/ Apply(r)
+  \/ Attempt(r) \/ Unsent(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
+  \/ Settle(r) \/ SettleCancelled(r) \/ SecondWrite(r) \/ Abandon(r) \/ Crash(r) \/ Expire(r) \/ Recover(r) \/ AskSupplier(r) \/ Apply(r)
 
 Spec == Init /\ [][Next]_vars /\ \A r \in Requests : WF_vars(Expire(r)) /\ WF_vars(Recover(r))
 

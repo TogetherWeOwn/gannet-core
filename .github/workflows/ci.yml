@@ -23,6 +23,33 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
+      - &cargo-deny-cache
+        name: Cache prebuilt cargo-deny
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cargo-deny.tar.gz
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-0.22.3
+      - &cargo-deny-install
+        name: Install pinned cargo-deny 0.22.3
+        shell: bash
+        env:
+          CARGO_DENY_VERSION: "0.22.3"
+        run: |
+          case "$(uname -m)" in
+            x86_64) checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c ;;
+            aarch64) checksum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d ;;
+            *) echo 'Unsupported architecture for cargo-deny' >&2; exit 1 ;;
+          esac
+          release="cargo-deny-$CARGO_DENY_VERSION-$(uname -m)-unknown-linux-musl"
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          if [[ ! -f "$archive" ]]; then
+            curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+              "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$release.tar.gz"
+          fi
+          printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+          tool_dir=$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXX")
+          tar -xzf "$archive" -C "$tool_dir" --strip-components=1 "$release/cargo-deny"
+          echo "$tool_dir" >> "$GITHUB_PATH"
       - run: scripts/check.sh --without-mutants
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -72,6 +99,8 @@ jobs:
         with:
           fetch-depth: 0 # the drills build earlier Workers
           persist-credentials: false
+      - *cargo-deny-cache
+      - *cargo-deny-install
       - run: crates/gateway/scripts/check.sh lint
 
   # Runs every drill against wrangler dev --local with synthetic suppliers.

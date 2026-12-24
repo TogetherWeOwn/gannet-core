@@ -54,7 +54,7 @@ const ERRORS = {
     [ACCOUNT, '            vec![int(window_now - WINDOW_MS)],', '            vec![int(window_now - WINDOW_MS), int(i64::from($P))],']],
   'an account cap ignores open holds': [[ACCESS, 'AS spent FROM spend WHERE period = ?1",\n            vec![period.into()],', "AS spent FROM spend WHERE period = ?1 AND (CAST(?2 AS INTEGER) = 0 OR state = 'closed')\",\n            vec![period.into(), int(i64::from($P))],"]],
   'a client that left is forgotten': [[RELAY, '            End::Settled => {}\n', '$0            End::Pending(_) if $P && self.shared.client_gone.get() => {}\n']],
-  'a refusal is stored too late': [[LIB, '        if let Err(e) = gate\n            .call::<_, serde_json::Value>(\n                "attempt/refused"', `        if $P { ${SLOW} }\n$0`]],
+  'a refusal is stored too late': [[LIB, '    gate.call::<_, serde_json::Value>("attempt/refused"', `    if $P { ${SLOW} }\n$0`]],
   'an unclear answer is stored too late': [[LIB, '    let status: Result<RequestStatus, _> = gate\n        .call(\n            "abandon"', `    if $P { ${SLOW} }\n$0`]],
   'a client that left is stored too late': [[RELAY, '                let status: Result<RequestStatus, _> = self\n                    .gate\n                    .call(\n                        "abandon"', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
 };

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use gannet_core::catalog::Catalog;
 use gannet_core::int::MAX_SAFE;
 use gannet_core::money::Amount;

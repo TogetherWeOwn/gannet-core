@@ -2,6 +2,8 @@
 //! Node's `fetch` parses each URL, and a server on 127.0.0.1 finds the request with
 //! `receipts_request` and reads it from a ledger reopened after writing.
 
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

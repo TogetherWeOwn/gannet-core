@@ -642,6 +642,10 @@ async function gap(t, name, gaps, fault) {
   return { acct, r, s };
 }
 
+/// When the last lease of a request ends, as the account object stored it.
+export const leaseEnd = (t, acct, req) => Number(t.rt.persisted('SELECT r.lease_expires_ms AS ends FROM request r, account a WHERE a.account = ? AND r.request = ?', acct, req)[0]?.ends);
+const output = (r) => r.lines.filter((l) => ['accepted', 'chunk', 'tool_call'].includes(l.type));
+
 export async function lease_timer_renewal(t) {
   for (const ms of [4500, 10000]) {
     const { r, s } = await gap(t, `gap${ms}`, { 3: ms });
@@ -669,9 +673,15 @@ export async function lease_slow_first_byte(t) {
   const cancel = { after: 1000, meanwhile: (acct, request) => call(t.base(), '/v1/cancel', acct, { request }) };
   const repeat = { after: 4000, meanwhile: (acct, request) => chat(t.base(), acct, body(request), { scenario: std() }) };
   const slow = { reject: true, hang_ms: 4500 };
+  const freeze = { after: 500, meanwhile: async (acct, request) => {
+    const first = leaseEnd(t, acct, request);
+    const renewed = await until(() => leaseEnd(t, acct, request) > first, 2000, 20);
+    await t.rt.freeze(3500);
+    return renewed;
+  } };
   const outcomes = (x) => x.s.attempts.map((a) => a.outcome).join();
   try {
-    const [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent] = await Promise.all([
+    const [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late, unpaid] = await Promise.all([
       run('slowok', std({ hang_ms: 4500 }), repeat),
       run('slowno', { 'syn-a': slow, 'syn-b': slow }),
       run('slowre', { ...std(), 'syn-a': slow }),
@@ -681,8 +691,12 @@ export async function lease_slow_first_byte(t) {
       run('slowbody12', { ...std(), 'syn-a': { reject: true, body_ms: 12000 } }),
       run('slowstop', std({ hang_ms: 4500, chunks: 20, pause_ms: 300 }), cancel),
       run('slowunsent', { ...std(), 'syn-a': slow }, cancel),
+      run('slowlate', std({ hang_ms: 4500 }), { fault: 'stall-renewal' }),
+      run('slowusage', std({ usage_ms: 4500 }), { fault: 'stall-renewal' }),
     ]);
-    const calls = [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent]
+    // This one alone, because it stops the whole runtime. The supplier answers during the stop.
+    const frozen = await run('slowfrozen', std({ hang_ms: 2000 }), freeze);
+    const calls = [answers, refuses, reroutes, dead, silent, body4, body12, stopped, unsent, late, unpaid, frozen]
       .map(({ s }) => [s.request, starts(t, from, s.request).map((e) => att(e)).join(), s.attempts.map((a) => a.attempt).join()]);
     t.check('each stored attempt was sent to its supplier once, and nothing else was sent', calls.every(([, sent, stored]) => sent && sent === stored), calls);
     t.check('a first byte after 4.5 s settles once', answers.kinds === 'credit,hold,settle' && last(answers.r, 'receipt')?.receipt.charged.total === CHARGE, [answers.kinds, answers.r.lines.at(-1)]);
@@ -709,6 +723,16 @@ export async function lease_slow_first_byte(t) {
     pendingChecks(t, stopped.s, 'cancelled', X);
     t.check('a cancel before a late refusal returns the whole hold and asks nobody else', unsent.r.status === 409 && unsent.r.body?.type === 'cancelled'
       && unsent.kinds === 'credit,hold,release' && outcomes(unsent) === 'refused' && unsent.s.balance.spendable === X, [unsent.r.status, unsent.kinds, unsent.s.attempts]);
+
+    t.check('the stop came after a renewal', frozen.during === true, frozen.during);
+    for (const [when, x] of [['without a renewal', late], ['after a renewal', frozen]]) {
+      t.check(`a 200 after a lease lost ${when} shows the client no output`, output(x.r).length === 0 && x.r.lines.at(-1)?.reason === 'lease_lost', x.r.lines);
+      t.check('its hold stays and nothing is charged', x.kinds === 'credit,hold,pending', x.kinds);
+      pendingChecks(t, x.s, 'lease_expired', X);
+    }
+    t.check('a completion after the lease ended is rejected, although its output came in time', unpaid.r.chunks === 4 && unpaid.r.lines.at(-1)?.reason === 'lease_lost'
+      && !last(unpaid.r, 'receipt') && unpaid.kinds === 'credit,hold,pending', [unpaid.kinds, unpaid.r.lines.at(-1)]);
+    pendingChecks(t, unpaid.s, 'lease_expired', X);
   } finally {
     t.rt.vars = vars;
     await t.rt.restart();
@@ -725,10 +749,13 @@ export async function lease_chunk_renewal_control(t) {
 export async function stale_completion(t) {
   const acct = t.acct('stale');
   await fund(t, acct, 'monthly', X);
-  const r = await chat(t.base(), acct, body('stale-1'), { scenario: std({ chunks: 6, pause_ms: 1000 }), fault: 'stall-renewal' });
-  t.check('the stalled writer’s completion is rejected', last(r, 'stopped')?.reason === 'lease_lost' && !r.lines.some((l) => l.type === 'receipt'), last(r, 'stopped'));
+  const r = await chat(t.base(), acct, body('stale-1'), { scenario: std({ chunks: 6, pause_ms: 1000, on_close: 'finish' }), fault: 'stall-renewal' });
+  t.check('the stalled writer ends with lease_lost and no receipt', last(r, 'stopped')?.reason === 'lease_lost' && !r.lines.some((l) => l.type === 'receipt'), last(r, 'stopped'));
+  const ends = leaseEnd(t, acct, 'stale-1');
+  t.check('the client gets output while the lease holds, and none after it', r.chunks > 0 && output(r).every((l) => l.g_ts <= ends), output(r).map((l) => [l.type, l.g_ts - ends]));
   const s = await status(t, acct, 'stale-1');
   pendingChecks(t, s, 'lease_expired', X);
+  await until(() => t.provider.attempts.get(`${acct}/stale-1#1`)?.evidence().state === 'completed', 5000);
   const rec = await call(t.base(), '/system/reconcile', acct, {});
   const mine = rec.json.find((x) => x.request === 'stale-1');
   t.check('reconciled once from the supplier record', mine?.result?.applied === true && mine.result.receipt.charged.total === CHARGE, mine?.result?.applied);

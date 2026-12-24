@@ -1,6 +1,8 @@
 //! After each upstream loss, the pools that remain must serve the book and the sale together.
 //!
 //! Expected results are worked out by hand or found by trying every choice, never by the crate.
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use std::collections::BTreeMap;

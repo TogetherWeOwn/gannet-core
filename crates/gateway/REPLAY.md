@@ -38,7 +38,9 @@ With the proof, it compares the whole reply. What the last supplier did decides 
 | --- | --- |
 | refused, or none was asked | `409` with `{"error":"stale_lease","detail":""}` |
 | gave no clear answer, or none within 10 seconds | `502` with the stored `pending` status |
-| sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status |
+| sent a stream | that `200` stream, which starts with `accepted` and ends with `stopped`, reason `lease_lost`. If the stream had to end as `pending` anyway, it can also end with the stored `pending` status. If the lease ended before the stream began, only its end |
+
+No `accepted`, chunk or tool call may carry a time after the end of the lease that the account object stored. The client must not see output of a request that Core can't settle any more.
 
 A client that left sees no reply. The Worker must then tell Core, with an `abandon`, unless Core refuses a renewal first. The replay accepts a lost lease only if one of the two came, and with the same proof. If neither came, the Worker forgot the client, and that is a difference.
 
@@ -68,7 +70,7 @@ The oracle's prices come from the approved price list `2026-12-18`, typed in aga
 
 A request counts once, however often it is sent. Eight kinds of customer share the requests: steady ones, ones that run out of money, small plans that burst, small plans that burst without money, racing ones, very large balances past 2^53 picodollars, metered holds, and computers.
 
-- **Endings.** The supplier answers, refuses, reroutes, breaks off, reports no usage, reports it twice, reports too much, names another model or stalls past the lease. The client leaves or cancels.
+- **Endings.** The supplier answers, refuses, reroutes, breaks off, reports no usage, reports it twice, reports too much, names another model or stalls past the lease, half of the time before its stream and half before its usage. The client leaves or cancels.
 - **Crashes.** `crash.js` resets the account object before an operation, after its writes and before the commit, or right after its first commit. It does so in each of twelve operations. Each group of customers also loses power twice, by SIGKILL, with requests before the supplier, in the stream and inside a transaction.
 - **Retries and races.** The same request again, a changed request under the same ID, up to eight copies at once, and up to eight different requests at once on one balance.
 - **Rounding.** Token lines are exact at these prices. Machine seconds round down, and the replay counts how often a line really did.

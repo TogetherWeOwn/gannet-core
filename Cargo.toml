@@ -31,3 +31,11 @@ required-features = ["native"]
 
 [dev-dependencies]
 jsonschema = { version = "0.66", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+dbg_macro = "deny"

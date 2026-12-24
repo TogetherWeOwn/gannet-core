@@ -27,11 +27,14 @@ pack() {
   tar -tvzf "$out/$tarball"
 }
 
+step shellcheck scripts/check.sh scripts/mutants.sh scripts/shared-target.sh crates/eligibility/mutants.sh crates/gateway/scripts/check.sh
 step cargo fmt --all --check
 step cargo clippy --locked --all-targets -- -D warnings
+step cargo deny --locked check
 step cargo test --locked
 step cargo fmt --manifest-path crates/eligibility/Cargo.toml --check
 step cargo clippy --manifest-path crates/eligibility/Cargo.toml --locked --all-targets -- -D warnings
+step cargo deny --locked --manifest-path crates/eligibility/Cargo.toml --config deny.toml check
 step cargo test --manifest-path crates/eligibility/Cargo.toml --locked
 step scripts/shared-target.sh
 step pack
