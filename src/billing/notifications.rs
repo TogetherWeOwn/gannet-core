@@ -401,10 +401,13 @@ impl Billing {
             }
             ctx.balance.wallet = ctx.balance.wallet.checked_add(quote.grant)?;
         } else {
+            // A renewal has no checkout to expire. The processor retries it after the term.
             let renewal = matches!(order.purchase, Purchase::Renew { .. });
+            // Seats add to the credit, so a hold that is still out settles as before.
+            let adds = matches!(order.purchase, Purchase::AddSeats { .. });
             if order.generation != self.generation
-                || ctx.now_ms >= order.expires
-                || ctx.balance.held != Amount::ZERO
+                || (!renewal && ctx.now_ms >= order.expires)
+                || (!adds && ctx.balance.held != Amount::ZERO)
                 || (!renewal && self.subscription.is_some_and(|s| ctx.now_ms >= s.end))
                 || (matches!(order.purchase, Purchase::Upgrade { .. })
                     && ctx.balance.monthly != quote.reclaim)
@@ -472,6 +475,11 @@ impl Billing {
             invoice.refund = invoice.refund.checked_sub(amount).ok_or(Error::Invalid)?;
             if order.undecided {
                 self.fulfill(ctx, &mut order)?;
+                // Its credit arrives only now, so nothing has spent it yet.
+                let credited = order.invoice.grant != Amount::ZERO;
+                if let Some(payment) = order.payment.as_mut().filter(|_| credited) {
+                    payment.wallet_debit = ctx.wallet_debit;
+                }
             } else if let Some(payment) = &mut order.payment {
                 let credited = invoice.grant != Amount::ZERO;
                 if credited && invoice.state == State::Refunded {
