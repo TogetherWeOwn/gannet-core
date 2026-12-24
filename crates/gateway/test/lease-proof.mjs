@@ -125,7 +125,7 @@ const LAST = { 'attempt/refused': [76, 100], settle: [76, 100], abandon: [76, 10
 /// The last answer for which a missing renewal is excused, at each time that the probes can have, as the earliest and the latest.
 const doubt = (facts, stop) => {
   const last = Array.from({ length: 25 }, (_, phase) => {
-    for (let answer = 1_300; answer > 900; answer--) if (lost(machine([[stop(answer), LEASE + 100]], 3, phase), facts(answer))) return answer;
+    for (let answer = 1_400; answer > 900; answer--) if (lost(machine([[stop(answer), LEASE + 100]], 3, phase), facts(answer))) return answer;
     return null;
   });
   return [Math.min(...last), Math.max(...last)];
@@ -137,8 +137,24 @@ for (const [name, renewed, sent, due] of [['a later', true, -100, 1_000], ['the 
       assert.deepEqual(doubt(once, (answer) => answer + 1), [due + earliest, due + latest], `${op}, a stop right after the answer`);
       // A second supplier is asked, and says something just before the lease ends. The stop comes long after the first answer.
       const twice = (answer) => ({ op, renewed, attempts: 2, supplier: LEASE - 50, timers: [sent, answer, answer + 20, LEASE - 50] });
-      assert.deepEqual(doubt(twice, () => 1_350), [due + 53, due + 77], `${op}, a later stop`);
+      assert.deepEqual(doubt(twice, () => 1_500), [due + 53, due + 77], `${op}, a later stop`);
     }
+  });
+}
+
+// Before the first renewal, the proof starts the second of a `renew` after all calls since `reserve`: two for one attempt, five for two.
+// That is up to 90 or 240 ms after the first attempt was sent, so an answer excuses a missing first renewal for longer.
+for (const [name, renewed, attempts, sent, due, atOnce, later] of [
+  ['a later renewal, one attempt', true, 1, -100, 1_000, [76, 100], [53, 77]],
+  ['a later renewal, two attempts', true, 2, -100, 1_000, [76, 100], [53, 77]],
+  ['the first renewal, one attempt', false, 1, 10, 1_010, [166, 190], [143, 167]],
+  ['the first renewal, two attempts', false, 2, 10, 1_010, [316, 340], [293, 317]],
+]) {
+  test(`${name}: the last answer that excuses a missing one before a \`renew\``, () => {
+    // With two attempts, the first supplier refused and the second is still silent.
+    const facts = (answer) => ({ op: 'renew', renewed, attempts, supplier: attempts === 2 ? answer + 20 : answer, timers: [sent, answer, ...(attempts === 2 ? [answer + 20] : [])] });
+    assert.deepEqual(doubt(facts, (answer) => answer + 1), atOnce.map((ms) => due + ms), 'a stop right after the answer');
+    assert.deepEqual(doubt(facts, () => 1_500), later.map((ms) => due + ms), 'a later stop');
   });
 }
 
