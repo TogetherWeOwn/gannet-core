@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import * as C from './cases.mjs';
 import * as Computers from './computers.mjs';
-import { t6_cancel_admission } from './cancel.mjs';
+import { t6_cancel_admission, t6_leave_in_admission, t6_leave_in_wait } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { t5_entry_points, t5_entry_points_outside_synthetic_mode, t5_former_owner, t5_isolation } from './isolation.mjs';
 import { storageCompatibility } from './compatibility.mjs';
@@ -158,7 +158,7 @@ try {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
     }
-    for (const fn of [t6_model_proof, t6_cancel_admission, T10.t7_actual_premium, t5_web, t5_web_work]) {
+    for (const fn of [t6_model_proof, t6_cancel_admission, t6_leave_in_wait, T10.t7_actual_premium, t5_web, t5_web_work]) {
       if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);
@@ -168,7 +168,7 @@ try {
     for (const name of PROMPT_CASES.filter(want)) await runCase(exact, route, name, Prompt[name], provider);
     if (route === 'direct') for (const name of ONCE.filter(want)) await runCase(exact, route, name, C[name], provider);
   }
-  for (const fn of [t5_entry_points, t5_former_owner, t5_isolation]) if (want(fn.name)) await runCase(exact, 'direct', fn.name, fn, provider);
+  for (const fn of [t5_entry_points, t5_former_owner, t5_isolation, t6_leave_in_admission]) if (want(fn.name)) await runCase(exact, 'direct', fn.name, fn, provider);
   // rr5 outside synthetic mode: the same build and storage, GANNET_MODE no longer "synthetic".
   if (['t10_rr5_outside_synthetic_mode', 't5_entry_points_outside_synthetic_mode'].some(want)) {
     exact.vars = { ...VARS, GANNET_MODE: 'non-synthetic' };

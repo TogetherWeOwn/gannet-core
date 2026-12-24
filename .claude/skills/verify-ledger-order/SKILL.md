@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of eleven mistakes, put into the model one at a time, breaks its property.
+3. Each of twelve mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 
@@ -45,10 +45,10 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | Action in `Ledger.tla` | Code |
 | --- | --- |
 | `Reserve` | `account.rs`: `reserve`, `denied_fingerprint`. `ledger.rs`: `hold`, `insert`, `prior` |
-| `Attempt`, `Refused` | `account.rs`: `"attempt"`, `"attempt/refused"`, `live` |
+| `Attempt`, `Refused`, `Unsent` | `account.rs`: `"attempt"`, `"attempt/refused"`, `live`. `lib.rs`: `chat`, `refused` |
 | `Call`, `Hear` | `lib.rs`: `chat`. `relay.rs`: `run`, `pump` |
 | `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused`. `ledger.rs`: `release`, `find_hold` |
-| `Settle` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
+| `Settle`, `SettleCancelled` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
 | `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
 | `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `recover_expired` |
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `reconcile` |
@@ -64,7 +64,7 @@ Assumptions:
 - A supplier that answers `not_started` never starts that attempt later. The simulated supplier keeps this promise. A real one must be asked.
 - An alarm that is due runs at some time.
 
-Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, a cancel, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
+Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, who cancels and when, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
 
 ## When the check fails
 

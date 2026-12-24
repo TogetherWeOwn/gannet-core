@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
-import { body, fund, HOLD, minus, state, ZERO } from './cases.mjs';
-import { call, chat } from './runtime.mjs';
+import { body, CHARGE, fund, HOLD, last, minus, state, std, until, USAGE, ZERO } from './cases.mjs';
+import { call, chat, get, sleep, wrapped } from './runtime.mjs';
 
 // Hold the supplier response until the caller has the cancellation acknowledgement.
 // B would succeed while A waits. When B waits, it already won admission.
@@ -91,3 +91,110 @@ export async function t6_cancel_admission(t) {
     }));
   }
 }
+
+const CREDIT = '1.000000000000';
+/// How a request looks after its client left. `sent` names the suppliers that were asked.
+const RETURNED = { state: 'released', cause: null, ledger: 'credit,hold,release', debited: ZERO, held: ZERO, wallet: CREDIT };
+const PENDING = { state: 'pending', ledger: 'credit,hold,pending', outcomes: 'uncertain', sent: 'syn-a', debited: ZERO, held: HOLD, wallet: minus(CREDIT, HOLD) };
+
+/// One request whose client leaves once `moment` is over: `cancel` asks to cancel, `gone` resets the connection, `both`
+/// does one after the other, and `stay` does nothing. Reconciliation then runs twice.
+async function leaver(t, how, name, scenario, moment = () => sleep(700)) {
+  const request = `${how}-${name}`;
+  const acct = t.acct(request.replace('!', '-'));
+  const from = t.provider.log.length;
+  await fund(t, acct, 'wallet', CREDIT);
+  const leave = Promise.withResolvers();
+  const running = chat(t.base(), acct, body(request), { scenario, reset: leave.promise });
+  await moment(request);
+  const ack = ['cancel', 'both'].includes(how) ? (await call(t.base(), '/v1/cancel', acct, { request })).json?.state : null;
+  if (['gone', 'both'].includes(how)) leave.resolve();
+  const reply = await running;
+  const read = async () => {
+    const s = (await call(t.base(), `/v1/requests/${request}`, acct, null, 'GET')).json;
+    const { entries } = await state(t, acct);
+    return {
+      state: s.state, cause: s.cause, ledger: entries.map((e) => e.kind).join(), outcomes: s.attempts.map((a) => a.outcome).join(),
+      sent: log().filter((e) => e.ev === 'start').map((e) => e.route).join(), debited: s.debited, held: s.balance.held, wallet: s.balance.wallet,
+    };
+  };
+  const log = () => t.provider.since(from).filter((e) => e.attempt?.startsWith(`${acct}/`));
+  const seen = await until(async () => {
+    const s = await read();
+    return s.state === 'active' ? null : s;
+  }, 12_000) ?? await read();
+  const reconciled = async () => {
+    for (let i = 0; i < 2; i++) await call(t.base(), '/system/reconcile', acct, {});
+    return read();
+  };
+  console.log('leave', t.route, request, JSON.stringify(seen));
+  return { ack, reply, log: log(), seen, after: await reconciled() };
+}
+
+/// The client leaves while a supplier still owes its answer. The answer comes within the first 3 s lease or after it. Only
+/// the direct path passes a broken connection on: the proxy of `wrangler dev` hides it.
+export async function t6_leave_in_wait(t) {
+  const { vars } = t.rt;
+  t.rt.vars = { ...vars, FIRST_BYTE_TIMEOUT_MS: '10000' };
+  await t.rt.restart();
+  const same = (what, seen, expected) => t.check(what, isDeepStrictEqual(seen, expected), seen);
+  const settled = { ...PENDING, state: 'settled', ledger: 'credit,hold,pending,settle', outcomes: 'completed', debited: CHARGE, held: ZERO, wallet: minus(CREDIT, CHARGE) };
+  const silent = { '*': { hang_ms: 11_000, on_close: 'finish', usage: USAGE } };
+  const waits = [['within the first lease', 1500], ['after it', 4500]];
+  try {
+    await Promise.all([
+      ...waits.map(([when, hang_ms]) => leaver(t, 'cancel', `short-${hang_ms}`, std({ hang_ms, chunks: 2 })).then((x) => {
+        t.check(`a cancel is acknowledged before a short answer ${when}`, x.ack === 'active', x.ack);
+        same(`it is not debited, and its hold waits for reconciliation, for an answer ${when}`, x.seen, { ...PENDING, cause: 'cancelled' });
+        t.check(`the client hears that it was cancelled, for an answer ${when}`, last(x.reply, 'pending')?.cause === 'cancelled' && !last(x.reply, 'receipt'), x.reply.lines.at(-1));
+        same(`the supplier's own record then settles it once, for an answer ${when}`, x.after, { ...settled, cause: 'cancelled' });
+      })),
+      leaver(t, 'cancel', 'silent', silent)
+        .then((x) => {
+          same('a supplier that stays silent after a cancel is still what is uncertain', x.seen, { ...PENDING, cause: 'upstream_uncertain' });
+          t.check('and the client hears so', x.reply.status === 502 && x.reply.body?.status?.cause === 'upstream_uncertain', [x.reply.status, x.reply.body?.status?.cause]);
+        }),
+      ...t.route === 'direct' ? [
+        ...waits.flatMap(([when, hang_ms]) => [
+          leaver(t, 'gone', `refused-${hang_ms}`, { ...std(), 'syn-a': { reject: true, hang_ms } })
+            .then((x) => same(`nobody else is asked for a client that left, and its hold returns, for a refusal ${when}`, x.seen, { ...RETURNED, outcomes: 'refused', sent: 'syn-a' })),
+          ...[['gone', 'client_gone'], ['both', 'cancelled']].map(([how, cause]) => leaver(t, how, `answer-${hang_ms}`, std({ hang_ms, chunks: 40, pause_ms: 100 })).then((x) => {
+            same(`an answer ${when} for a client that left (${how}) stays pending as ${cause} without a debit`, x.seen, { ...PENDING, cause });
+            const close = x.log.find((e) => e.ev === 'close');
+            t.check(`that supplier is stopped, for an answer ${when} (${how})`, close?.after < 5, close);
+          })),
+        ]),
+        leaver(t, 'gone', 'second', { 'syn-a': { reject: true }, 'syn-b': { reject: true, hang_ms: 1500 } })
+          .then((x) => same('a client that left during the second refusal gets its hold back', x.seen, { ...RETURNED, outcomes: 'refused,refused', sent: 'syn-a,syn-b' })),
+        leaver(t, 'gone', 'silent', silent)
+          .then((x) => same('a silent supplier keeps the hold of a client that left', x.seen, { ...PENDING, cause: 'upstream_uncertain' })),
+        leaver(t, 'both', 'stream', std({ chunks: 40, pause_ms: 100 }))
+          .then((x) => same('a client that cancels a stream and then leaves is stored as cancelled', x.seen, { ...PENDING, cause: 'cancelled' })),
+      ] : [],
+    ]);
+  } finally {
+    t.rt.vars = vars;
+    await t.rt.restart();
+  }
+}
+
+/// The client leaves while the account object admits an attempt: that attempt is stored, but no supplier has it yet.
+/// held.js lets the Worker go on only when the runtime has reported the loss, so the Worker can know it before it sends.
+export const t6_leave_in_admission = (t) => wrapped(t, 'admission', 'held.js', async (t) => {
+  const admitted = (request) => until(async () => JSON.parse((await get(`${t.base()}/held`)).text).includes(request), 5_000, 10);
+  const refusing = { ...std(), 'syn-a': { reject: true } };
+  const [first, second, stays] = await Promise.all([
+    leaver(t, 'gone', 'first!1', std(), admitted),
+    leaver(t, 'gone', 'second!2', refusing, admitted),
+    leaver(t, 'stay', 'second!2', refusing, admitted),
+  ]);
+  for (const [what, x, expected] of [
+    ['a client that left during the first admission: nobody is asked', first, { ...RETURNED, outcomes: 'refused', sent: '' }],
+    ['a client that left after a refusal, during the second admission: the second supplier is not asked', second, { ...RETURNED, outcomes: 'refused,refused', sent: 'syn-a' }],
+  ]) {
+    t.check(`${what}, and the whole hold returns`, isDeepStrictEqual(x.seen, expected), x.seen);
+    t.check(`${what}, and reconciliation changes nothing`, isDeepStrictEqual(x.after, x.seen), x.after);
+  }
+  t.check('a client that stays through the same admission gets the second answer', stays.seen.state === 'settled' && stays.seen.sent === 'syn-a,syn-b'
+    && last(stays.reply, 'receipt')?.receipt.charged.total === CHARGE, stays.seen);
+});
