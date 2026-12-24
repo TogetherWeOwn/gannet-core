@@ -268,7 +268,8 @@ export async function call(base, pathname, account, body, method = 'POST') {
 
 /// One streamed chat request. Records each NDJSON line with its receive time. Can drop
 /// the socket after N chunks, cancel after N chunks, or read slowly. `opts.token`
-/// replaces the owner's key; `null` sends none.
+/// replaces the owner's key; `null` sends none. `opts.reset`, a promise, resets the
+/// connection. workerd sees that at once. It sees a plain close only when a write fails.
 export async function chat(base, account, body, opts = {}) {
   const token = opts.token !== undefined ? opts.token : await ownerToken(base, account);
   const headers = { 'content-type': 'application/json', ...opts.headers };
@@ -343,6 +344,11 @@ export async function chat(base, account, body, opts = {}) {
     });
     req.on('error', (e) => (out.dropped_ts ? resolve(out) : reject(e)));
     req.end(JSON.stringify(body));
+    opts.reset?.then(() => {
+      out.dropped_ts = now();
+      req.socket.resetAndDestroy();
+      resolve(out);
+    });
   });
   return watched('/v1/chat', reply);
 }
