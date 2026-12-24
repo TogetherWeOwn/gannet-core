@@ -2,7 +2,7 @@
 // Each case gets `t`: { rt, route, base(), acct(), provider, check(), note() }.
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { call, chat, sleep, request } from './runtime.mjs';
+import { Runtime, call, chat, sleep, request } from './runtime.mjs';
 import { now, startProvider } from './provider.mjs';
 
 export const MODEL = 'deepseek-v4.1-flash-1214';
@@ -884,15 +884,25 @@ export async function t7_all_tiers(t) {
 // ---------- rollback of the storage change ----------
 
 export async function storage_rollback(t, fs, path) {
-  const acct = t.acct('rollback');
+  const acct = t.acct('rollback'), other = t.acct('rollback_other'), credit = '7.000000000000';
   await fund(t, acct, 'monthly', X);
   await chat(t.base(), acct, body('rb-1'), { scenario: std({ chunks: 2 }) });
+  // The change below leaves this account alone. The restore point has each kind of entry for it.
+  await fund(t, other, 'monthly', credit);
+  await fund(t, other, 'wallet', '3.000000000000');
+  await chat(t.base(), other, body('ro-settled'), { scenario: std({ chunks: 2 }) });
+  await chat(t.base(), other, body('ro-pending'), { scenario: std({ chunks: 2, no_usage: true }) });
+  const denied = await call(t.base(), '/v1/ledger/hold', other, { request: 'ro-denied', item: { kind: 'model', model: MODEL }, max: '100.000000000000' });
+  const released = await chat(t.base(), other, body('ro-released'), { scenario: { '*': { reject: true } } });
+  const kept = await state(t, other);
+  const kinds = [...new Set(kept.entries.map((e) => e.kind))].sort().join();
+  t.check('the other account has each kind of entry', kinds === 'credit,deny,hold,pending,release,settle', [kinds, denied.status, released.status]);
   t.rt.kill();
   await sleep(300);
   const restore = `${t.rt.persist}.restore-point`;
   fs.rmSync(restore, { recursive: true, force: true });
   fs.cpSync(t.rt.persist, restore, { recursive: true });
-  const rows = () => t.rt.persisted('SELECT e.seq, e.event_key, e.kind, e.receipt FROM entry e ORDER BY e.seq').map((r) => JSON.stringify(r, (_, v) => (typeof v === 'bigint' ? String(v) : v)));
+  const rows = (persist = t.rt.persist) => new Runtime({ persist }).persisted('SELECT (SELECT account FROM account) AS account, e.* FROM entry e ORDER BY e.seq').map((r) => JSON.stringify(r, (_, v) => (typeof v === 'bigint' ? String(v) : v)));
   const before = rows();
   await t.rt.start();
   await chat(t.base(), acct, body('rb-2'), { scenario: std({ chunks: 2 }) });
@@ -908,6 +918,37 @@ export async function storage_rollback(t, fs, path) {
   t.check('restore point brings back the exact prior rows', JSON.stringify(restored) === JSON.stringify(before), restored.length);
   const s = await state(t, acct);
   t.check('balance and receipts read back as before the change', s.balance.spendable === minus(X, CHARGE) && s.balance.wallet === ZERO && !s.entries.some((e) => e.event_key === 'rb-2'), s.balance);
+  const same = await state(t, other);
+  t.check('the other account reads back as before the change', isDeepStrictEqual([same.balance, same.entries], [kept.balance, kept.entries]), same.balance);
+
+  // The comparison of rows must fail for each of these, although the change never touched the other account. A swap keeps
+  // every total.
+  const swap = "UPDATE entry SET monthly_available = ? WHERE event_key = 'grant-monthly'";
+  const damages = {
+    'nothing changed': [],
+    'a credit is one picodollar higher': [[other, "UPDATE entry SET monthly_available = monthly_available + 1 WHERE event_key = 'grant-monthly'"]],
+    'a receipt is one picodollar higher': [[other, "UPDATE entry SET receipt = replace(receipt, ?, ?) WHERE kind = 'settle'", CHARGE, '0.000760000001']],
+    'a settlement is missing': [[other, "DELETE FROM entry WHERE kind = 'settle'"]],
+    'all entries of an account are missing': [[other, 'DELETE FROM entry']],
+    'two accounts swapped their credits': [[other, swap, pico(X)], [acct, swap, pico(credit)]],
+  };
+  const damaged = `${t.rt.persist}.damaged`;
+  for (const [name, edits] of Object.entries(damages)) {
+    fs.rmSync(damaged, { recursive: true, force: true });
+    fs.cpSync(restore, damaged, { recursive: true });
+    const changes = edits.map(([account, sql, ...values]) => {
+      let n = 0;
+      new Runtime({ persist: damaged }).edit((db) => {
+        if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'account'").get()) return;
+        if (db.prepare('SELECT account FROM account').get()?.account === account) n += db.prepare(sql).run(...values).changes;
+      });
+      return n;
+    });
+    const equal = JSON.stringify(rows(damaged)) === JSON.stringify(before);
+    t.check(`the comparison ${edits.length ? 'fails' : 'passes'} if ${name}`, changes.every((n) => n > 0) && equal === !edits.length, { changes, equal });
+  }
+  fs.rmSync(damaged, { recursive: true, force: true });
+
   t.rt.kill();
   await sleep(300);
   for (const f of t.rt.sqliteFiles()) {

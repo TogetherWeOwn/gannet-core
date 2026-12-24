@@ -58,13 +58,17 @@ jobs:
         run: cargo install worker-build --version 0.8.7 --locked
       - run: npm ci
         working-directory: crates/gateway
+      # The shard is this job's place in the list, so any list tries every error.
       - name: Catch every planted accounting error
         working-directory: crates/gateway
-        run: node replay/planted.mjs --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+        env:
+          INDEX: ${{ strategy.job-index }}
+          TOTAL: ${{ strategy.job-total }}
+        run: node replay/planted.mjs --shard "$((INDEX + 1))/$TOTAL"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: planted-reports-${{ matrix.shard }}
+          name: planted-reports-${{ strategy.job-index }}
           path: crates/gateway/target/planted/planted.json
 
   # A skipped or cancelled job fails it.
