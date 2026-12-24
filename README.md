@@ -45,8 +45,8 @@ GANNET_EVIDENCE_DIR=/some/dir cargo test      # keep each test's SQLite files fo
 ```
 
 GitHub Actions runs all of `scripts/check.sh` on every pull request, merge queue group and push to
-`main`: one job runs `scripts/check.sh --without-mutants`, and four share the mutants with
-`scripts/mutants.sh 1/4` to `4/4`. The check `gannet-core-check` passes only if all five did. It has
+`main`: one job runs `scripts/check.sh --without-mutants`, and five share the mutants with
+`scripts/mutants.sh 1/5` to `5/5`. The check `gannet-core-check` passes only if all six did. It has
 no path filter, so a change to issue forms alone still gets the check. `gannet-gateway-check` does
 the same for the parts of `crates/gateway/scripts/check.sh`.
 

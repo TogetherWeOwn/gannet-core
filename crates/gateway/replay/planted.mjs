@@ -2,7 +2,7 @@
 // Checks the replay itself. Builds one copy of the Worker that holds every accounting error below, each behind a
 // number, and replays the same customers against each error. The replay must fail each time. See ../REPLAY.md.
 //
-//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/4] [--out DIR] [--reuse]
+//   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/5] [--out DIR] [--reuse]
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,12 +105,13 @@ function build() {
 
 const mine = sharded(opt.shard);
 const built = (dir) => path.join(opt.out, 'source/crates/gateway', dir);
+/// Every shard replays without an error first. An error counts as caught only on a build and a machine where that passes.
 const cases = [
   { name: 'no error', args: [], clean: true },
   ...Object.keys(ERRORS).map((name, i) => ({ name, args: ['--first', '--plant', String(i + 1)] })),
   { name: EXACT, args: ['--first'], build: 'build-lossy' },
   { name: TAMPER, args: ['--tamper'] },
-].filter((c) => !opt.only || opt.only.includes(c.name)).filter((_, i) => mine(i));
+].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
