@@ -63,6 +63,8 @@ Assumptions:
 - `transactionSync` commits everything or nothing.
 - A supplier that answers `not_started` never starts that attempt later. The simulated supplier keeps this promise. A real one must be asked.
 - An alarm that is due runs at some time.
+- The deployment that may write opens at some time. Until then the alarm leaves `recover_expired` for later and stays set.
+- A new hold or denial after the billing stop writes nothing and gets 409 `billing_reconciliation`, which is not final. The model counts it as a `Reserve` that did not happen. A repeat of an earlier answer still gets that answer.
 
 Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, a cancel, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
 
