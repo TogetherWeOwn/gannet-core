@@ -23,14 +23,30 @@ export function due(beats, { op, from, renewed, attempts, supplier = 0, timers =
   const calls = (n) => {
     for (let left = n * PER_CALL; left > 0; left--) beat();
   };
+  // The `timers` of a correct writer. Before the first renewal, they start with the lease: each supplier takes as long to answer as
+  // it did, but a slow Worker sends the attempts later than a correct one.
+  let waited = timers;
+  let heard = Math.max(from, gone || supplier);
   if (!renewed) {
-    // Each attempt is stored, sent, and stored as refused before the next one.
+    waited = [];
+    calls(pot ? 1 : 0);
+    for (let i = 0; i < attempts; i++) {
+      // Each attempt is stored, sent, and stored as refused before the next one.
+      calls(i ? 3 : 2);
+      const [sent = at, answer = sent] = timers.slice(2 * i, 2 * i + 2);
+      const early = Math.max(0, sent - at);
+      waited.push(sent - early, answer - early);
+      at = (i === attempts - 1 ? Math.max(answer, supplier) : answer) - early;
+    }
+    heard = at;
+    at = from;
     const before = { attempt: 3 * attempts, 'attempt/refused': 3 * attempts - 1, release: 3 * attempts }[op] ?? 3 * attempts - 1;
     calls(before + (pot ? 1 : 0));
     at += stalls;
   }
   // When the second of a correct writer is over at the latest, and when it has surely sent its next renewal: an empty request that
-  // began after `due` was answered. `waits` is the start of the lease and then `timers`, so each attempt has its answer after it.
+  // began after `due` was answered. The list is the start of the lease and then `timers`. `waits` is only the `timers`, in pairs: when
+  // an attempt was sent, and its first answer.
   const renewal = ([start, ...waits]) => {
     let next;
     const wait = (t) => {
@@ -59,14 +75,16 @@ export function due(beats, { op, from, renewed, attempts, supplier = 0, timers =
   if (op === 'renew') {
     at = renewal([renewed ? at : Math.min(at, supplier), ...timers]).due;
     if (gone) at = Math.max(at, gone);
-  } else if (renewed) {
-    const next = renewal([from, ...timers]);
-    const heard = Math.max(from, gone || supplier);
+  } else if (renewed || !gone) {
+    // Without a renewal, the calls since `reserve` alone can take longer than the last answer and what follows it.
+    const least = renewed ? from : at;
+    const next = renewal([from, ...waited]);
     // A writer that still waited by then would have renewed the lease first.
     at = heard <= next.sent ? heard : next.due;
     // The refusal is stored first.
     if (!gone && (op === 'attempt' || op === 'release')) calls(1);
-  } else if (gone) at = Math.max(at, gone);
+    at = Math.max(at, least);
+  } else at = Math.max(at, gone);
   if (held) at = Math.max(at, held);
   calls(1);
   return at;
