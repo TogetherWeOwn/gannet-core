@@ -2414,3 +2414,109 @@ fn an_unpaid_renewal_ends_the_plan_and_returns_its_seats_once() {
     assert_eq!((late.review, late.monthly), (true, money(2000)));
     assert_eq!((late.tier, late.stock.units), (Some(Usd20), 1));
 }
+
+fn cents_of(amount: Amount) -> u64 {
+    amount.pico() / 10_000_000_000
+}
+
+#[test]
+fn a_seat_paid_during_a_hold_is_granted_once() {
+    let mut a = Account::new();
+    a.start(Usd100, 1, 10000, 10500);
+    let purchase = Purchase::AddSeats { seats: 1 };
+    let quote = a.quote(purchase);
+    a.confirm("seat", purchase, quote).unwrap();
+    // The open order does not stop new work. A request takes its hold now.
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+    a.ctx.balance.monthly = money(10200);
+    a.ctx.balance.held = money(300);
+    let event = paid("seat", cents_of(quote.due), 175);
+    let granted = money(10200).checked_add(quote.grant).unwrap();
+    for delivery in ["evt_seat", "evt_seat", "evt_seat_again"] {
+        let v = a.event(delivery, event.clone()).unwrap();
+        assert_eq!((v.seats, v.review, v.monthly), (2, false, granted));
+        assert_eq!(v.invoices[1].state, State::Paid);
+        assert!(!a.book.blocks_spend(a.ctx.now_ms));
+    }
+    // The request settles for $1.20 and releases the rest of its hold.
+    a.ctx.balance.held = Amount::ZERO;
+    a.ctx.balance.monthly = granted.checked_add(money(180)).unwrap();
+    let v = a.event("evt_seat_later", event).unwrap();
+    assert_eq!((v.seats, v.review), (2, false));
+    assert_eq!(v.monthly, granted.checked_add(money(180)).unwrap());
+    let report = a.book.report().unwrap();
+    assert_eq!(
+        report.gross,
+        money(10000).checked_add(quote.due).unwrap().into()
+    );
+    assert_eq!(report.suspense_pico, 0);
+}
+
+#[test]
+fn a_renewal_paid_after_a_decline_starts_the_term() {
+    let mut a = Account::new();
+    a.start(Usd100, 2, 20000, 21000);
+    a.ctx.now_ms += TERM_MS;
+    let end_ms = a.ctx.now_ms;
+    let boundary = Event::Boundary {
+        key: "renew".into(),
+        end_ms,
+    };
+    a.event("boundary", boundary).unwrap();
+    assert!(a.book.blocks_spend(a.ctx.now_ms));
+    // The card is declined, which leaves the order open. The processor retries two days
+    // later and the payment goes through.
+    a.ctx.now_ms += 2 * 86_400_000;
+    for delivery in ["evt_renew", "evt_renew", "evt_renew_again"] {
+        let v = a.pay_as(delivery, "renew", 20000, 610);
+        assert_eq!((v.tier, v.seats, v.review), (Some(Usd100), 2, false));
+        assert_eq!(v.monthly, money(21000));
+        assert_eq!(v.renew_at_ms, Some(a.ctx.now_ms + TERM_MS));
+        assert!(!a.book.blocks_spend(a.ctx.now_ms));
+    }
+    assert_eq!(a.book.report().unwrap().suspense_pico, 0);
+}
+
+#[test]
+fn a_second_refund_after_a_failed_early_one_removes_the_credit() {
+    let mut a = Account::new();
+    // The account has spent from other wallet money before.
+    a.ctx.balance.wallet = money(1000);
+    let link = wallet_order(&mut a, "wallet");
+    // The return arrives before the payment, so the credit waits for it.
+    let early = a.read(&link, money(20000), None);
+    a.apply(
+        Some(&link),
+        "evt_re_a",
+        returned(&link, "re_a", 20000),
+        Some(early),
+    )
+    .unwrap();
+    let event = payment(&link, 610, true);
+    a.observe(Some(&link), "evt_paid", event, money(20000))
+        .unwrap();
+    assert_eq!(a.ctx.balance.wallet, money(1000));
+    // Other wallet money is spent before the refund fails.
+    a.ctx.balance.wallet = money(900);
+    a.ctx.wallet_debit = 7;
+    let v = a
+        .fail(&link, "evt_failed", 0, &[failed("re_a", 20000)])
+        .unwrap();
+    assert_eq!((v.invoices[0].state, v.wallet), (State::Paid, money(21300)));
+    // A second refund returns the whole payment. Its credit is still unspent.
+    for delivery in ["evt_re_b", "evt_re_b", "evt_re_b_again"] {
+        let event = returned(&link, "re_b", 20000);
+        let v = a
+            .observe(Some(&link), delivery, event, money(20000))
+            .unwrap();
+        assert_eq!(v.invoices[0].state, State::Refunded);
+        assert_eq!((v.wallet, v.review), (money(900), false));
+    }
+    assert_eq!(a.cash(), (money(900), false, total(20000), -610, 0));
+}
+
+impl Account {
+    fn pay_as(&mut self, delivery: &str, key: &str, amount: u64, fee: u64) -> View {
+        self.event(delivery, paid(key, amount, fee)).unwrap()
+    }
+}
