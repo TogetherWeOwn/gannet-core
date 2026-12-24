@@ -9,12 +9,13 @@
 
 use std::cell::Cell;
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use futures_channel::mpsc;
+use futures_util::future::{Either, select};
 use futures_util::{SinkExt, Stream, StreamExt};
 use gannet_core::catalog::Usage;
 use gannet_core::receipt::{Receipt, RequestKey};
@@ -199,7 +200,9 @@ impl Renewer {
     }
 
     /// Whether the request can still be settled. Asks the account object only if the last
-    /// renewal is as old as a lease, and without its answer counts the lease as lost.
+    /// renewal is as old as a lease. An error, or no answer within one more lease, counts as
+    /// a lost lease unless the timer's own renewal succeeded in the meantime. A later answer
+    /// could not help, because the lease counts from when the renewal was sent.
     async fn holds_lease(&self) -> bool {
         let s = &self.shared;
         if s.lease_lost.get() {
@@ -208,7 +211,9 @@ impl Renewer {
         if s.lease_is_fresh() {
             return true;
         }
-        if !self.renew().await {
+        let renewal = pin!(self.renew());
+        let deadline = Delay::from(Duration::from_millis(s.lease_ms as u64));
+        if let Either::Left((false, _)) = select(renewal, pin!(deadline)).await {
             return false;
         }
         let fresh = s.lease_is_fresh();

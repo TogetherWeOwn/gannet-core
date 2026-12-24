@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import * as C from './cases.mjs';
 import * as Computers from './computers.mjs';
-import { t6_cancel_admission, t6_leave_in_admission, t6_leave_in_wait } from './cancel.mjs';
+import { t6_cancel_admission, t6_leave_in_admission, t6_leave_in_wait, t6_silent_renewal } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { t5_entry_points, t5_entry_points_outside_synthetic_mode, t5_former_owner, t5_isolation } from './isolation.mjs';
 import { storageCompatibility } from './compatibility.mjs';
@@ -158,7 +158,7 @@ try {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
     }
-    for (const fn of [t6_model_proof, t6_cancel_admission, t6_leave_in_wait, T10.t7_actual_premium, t5_web, t5_web_work]) {
+    for (const fn of [t6_model_proof, t6_cancel_admission, t6_leave_in_wait, t6_silent_renewal, T10.t7_actual_premium, t5_web, t5_web_work]) {
       if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);

@@ -643,7 +643,7 @@ async function gap(t, name, gaps, fault) {
 }
 
 /// When the last lease of a request ends, as the account object stored it.
-const leaseEnd = (t, acct, req) => Number(t.rt.persisted('SELECT r.lease_expires_ms AS ends FROM request r, account a WHERE a.account = ? AND r.request = ?', acct, req)[0]?.ends);
+export const leaseEnd = (t, acct, req) => Number(t.rt.persisted('SELECT r.lease_expires_ms AS ends FROM request r, account a WHERE a.account = ? AND r.request = ?', acct, req)[0]?.ends);
 const output = (r) => r.lines.filter((l) => ['accepted', 'chunk', 'tool_call'].includes(l.type));
 
 export async function lease_timer_renewal(t) {
