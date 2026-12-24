@@ -11,9 +11,10 @@ const PER_CALL = 2;
 /// they were sent, each with `from` and `to`. `to` is null while no answer has come.
 ///
 /// The lease started at `from`, with `reserve` or with a renewal. `attempts` is how many are stored. `supplier` is when the
-/// supplier last said something, `timer` when it first answered this attempt, or was asked if it has not, `gone` when the runtime found that the client had left, `held` when a hold of `--late` ended,
-/// `pot` whether the request had to ask for burst capacity, and `stalls` how long the supplier was told to stay silent.
-export function due(beats, { op, from, renewed, attempts, supplier = 0, timer = 0, gone, held, pot = false, stalls = 0 }, now = Date.now()) {
+/// supplier last said something, and `timers` when each attempt was sent and when it was first answered, in that order. `gone` is
+/// when the runtime found that the client had left, `held` when a hold of `--late` ended, `pot` whether the request had to ask for
+/// burst capacity, and `stalls` how long the supplier was told to stay silent.
+export function due(beats, { op, from, renewed, attempts, supplier = 0, timers = [], gone, held, pot = false, stalls = 0 }, now = Date.now()) {
   let at = from;
   const calls = (n) => {
     for (let left = n * PER_CALL; left > 0; left--) {
@@ -27,19 +28,32 @@ export function due(beats, { op, from, renewed, attempts, supplier = 0, timer = 
     calls(before + (pot ? 1 : 0));
     at += stalls;
   }
+  // When a correct writer sends its next renewal, and when that is done. It starts to wait again when it sends an attempt and
+  // when that is first answered. An answer that comes after the renewal can't put it off any more.
+  const renewal = (waits) => {
+    let next;
+    for (const t of waits) {
+      if (next && (t <= waits[0] || t >= next.done)) continue;
+      at = t;
+      calls(1);
+      const sent = at + RENEW_MS;
+      at = sent;
+      calls(1);
+      next = { sent, done: at };
+    }
+    return next;
+  };
   if (op === 'renew') {
-    // The writer waits from the first answer of the supplier, or from the renewal before this one. After a renewal that came
-    // before that answer, the stream starts to wait again.
-    at = renewed ? Math.max(at, timer) : Math.min(at, supplier);
-    calls(1);
-    at += RENEW_MS;
-  }
-  if (gone) at = Math.max(at, gone);
-  else if (renewed && op !== 'renew') {
-    at = Math.max(at, supplier);
+    at = renewal([renewed ? at : Math.min(at, supplier), ...timers]).sent;
+    if (gone) at = Math.max(at, gone);
+  } else if (renewed) {
+    const next = renewal([from, ...timers]);
+    const heard = Math.max(from, gone || supplier);
+    // A writer that still waited by then would have renewed the lease first.
+    at = heard < next.done ? heard : next.sent;
     // The refusal is stored first.
-    if (op === 'attempt' || op === 'release') calls(1);
-  }
+    if (!gone && (op === 'attempt' || op === 'release')) calls(1);
+  } else if (gone) at = Math.max(at, gone);
   if (held) at = Math.max(at, held);
   calls(1);
   return at;
