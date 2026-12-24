@@ -17,6 +17,9 @@
       "fn all_refused(": "0f589feb320485ab57b0789bef42b3dc195eba89e4d488988ab92116d3abbd53",
       "fn release_unstarted(": "9f22559110b404114e353097c7266f97a8567be8967b6395d831883656009ca6"
     },
+    "crates/gateway/src/billing.rs": {
+      "pub fn check_spend(": "73c92875647a7c13fe72b9595d8c98e96ddd672c105ec223f70f65b9150d54a3"
+    },
     "crates/gateway/src/ledger.rs": {
       "    pub fn hold(": "5244b87e644146c2d5588aac5596e5056bb9e1dcddc64c1426dbc67fa7d9bcb1",
       "    pub fn settle_with_fee(": "b850a10e16dbc12c5802eb6f36699056c7f801068321930c348db0b45dd991b0",

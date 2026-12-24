@@ -2,7 +2,7 @@
 
 `replay/replay.mjs` plays simulated customers against the built Worker in `wrangler dev --local`. For each answer it works out alone what the receipt, the balance or the refusal must be, to the picodollar. At the end it reads every account's SQLite file and compares each stored row. One difference fails the run.
 
-`replay/planted.mjs` checks the replay itself. It puts accounting errors into a copy of the Worker, one at a time, and each one must fail the replay.
+`replay/planted.mjs` checks the replay itself. It puts accounting errors into a copy of the Worker, one at a time, and each one must fail the replay. The errors in the billing stop must fail `test/billing-stop.mjs` instead.
 
 Everything runs on one machine with a simulated supplier. No account, network, model or money is involved.
 
@@ -13,7 +13,7 @@ Build the Worker first, as `scripts/check.sh` does.
 ```sh
 node replay/replay.mjs                                  # 4,000 requests, about a minute
 node replay/replay.mjs --requests 1000000 --shards 8 --lease-ms 8000   # the whole replay, 24 minutes on 16 shared cores
-node replay/planted.mjs                                 # builds the copy, then tries 27 errors
+node replay/planted.mjs                                 # builds the copy, then tries 35 errors
 node replay/replay.mjs --late --shards 1                # one account for each operation that is held past its lease
 node replay/replay.mjs --slow --shards 1                # the same for a Worker that is slow itself: this must fail
 ```
@@ -77,6 +77,7 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 
 - A real supplier, a real network, and Cloudflare's own storage, placement and limits.
 - Snapshots, forks, kept machines and lost stops of computers. `test/computers.mjs` has those.
+- An account that billing stops. `test/billing-stop.mjs` has one.
 - Teams with several members and their own caps. `test/members.mjs` has those.
 - Corrections, which only the native ledger in `src/ledger.rs` has.
 - A slow Worker at a moment when a correct one would have lost its lease as well. The two look the same there.
@@ -92,6 +93,6 @@ A request counts once, however often it is sent. Eight kinds of customer share t
 
 ## Errors it must catch
 
-`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run does not count as a catch if it did not finish, if a completed step left a failed reply unread, or if the machine stood still. It is repeated up to two times. `--first` stops at the first difference and excuses the unread replies of steps still in progress. That run still fails because of its difference, and it can count as a catch.
+`planted.mjs` lists each one with its change to the source, and replays 8,000 requests against it. For the errors in the billing stop it runs the drill. A change that no longer fits the source stops the check with the text it expected, so adapt it when you change that code. A run does not count as a catch if it did not finish, if a completed step left a failed reply unread, or if the machine stood still. It is repeated up to two times. `--first` stops at the first difference and excuses the unread replies of steps still in progress. That run still fails because of its difference, and it can count as a catch.
 
 When you add a rule about money, add an error that breaks it.

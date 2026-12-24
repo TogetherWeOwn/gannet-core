@@ -21,9 +21,10 @@ VARIABLES
   used,      \* the price of the usage that the supplier reports
   evidence,  \* what reconciliation heard and has not applied yet
   first,     \* the first final answer that the customer got
-  last       \* the newest answer
+  last,      \* the newest answer
+  stopped    \* whether billing stops new work now, as `check_spend` tells
 
-vars == <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence, first, last>>
+vars == <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence, first, last, stopped>>
 Attempts == 1..2
 Final == {"settled", "released", "denied"}
 Max == CHOOSE p \in Prices : \A q \in Prices : q <= p
@@ -43,6 +44,7 @@ Init ==
   /\ worker = [r \in Requests |-> "idle"]
   /\ outcome = [r \in Requests |-> [n \in Attempts |-> "none"]]
   /\ supplier = outcome
+  /\ stopped = FALSE
 
 Answer(r, a) ==
   /\ last' = [last EXCEPT ![r] = a]
@@ -62,17 +64,21 @@ Resolve(r, cost, state) ==
 \* reserve: the first request, a retry, or a copy. The price is of this moment, because the band moves.
 \* `first` and `last` follow the customer who asked first. Another question under the same ID matters only for an older
 \* denial, which the ledger returns to anyone at the same price. Its answer at another price was never fixed.
+\* While billing stops the account, a new request is refused and nothing is stored for it. So that is no step here.
 Reserve(r, price, question) ==
   \/ /\ row[r] \notin {"none", "denied"} /\ question = "first"
      /\ Answer(r, row[r])
-     /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence>>
+     /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence, stopped>>
   \/ /\ row[r] = "denied"
      /\ IF question = "first" /\ (known[r] # "older" \/ price = hold[r])
-        THEN Answer(r, IF known[r] = "first" \/ (known[r] # "other" /\ price = hold[r]) THEN "denied" ELSE "conflict")
+        THEN Answer(r, IF Break = "a stop comes before the first answer" /\ stopped THEN "stopped"
+                       ELSE IF known[r] = "first" \/ (known[r] # "other" /\ price = hold[r]) THEN "denied" ELSE "conflict")
         ELSE UNCHANGED <<first, last>>
      /\ known' = [known EXCEPT ![r] = IF Break = "a repeat claims an older denial" /\ @ = "older" /\ price = hold[r] THEN question ELSE @]
-     /\ UNCHANGED <<available, hold, charged, resolved, row, lease, outcome, worker, supplier, used, evidence>>
+     /\ UNCHANGED <<available, hold, charged, resolved, row, lease, outcome, worker, supplier, used, evidence, stopped>>
   \/ /\ row[r] = "none" /\ question = "first"
+     /\ \/ ~stopped \/ Break = "a stop refuses nothing"
+        \/ Break = "a stop lets a denial in" /\ price > available
      /\ hold' = [hold EXCEPT ![r] = price]
      /\ IF price <= available \/ Break = "a hold ignores the balance"
         THEN /\ available' = available - price
@@ -84,9 +90,9 @@ Reserve(r, price, question) ==
              /\ known' = [known EXCEPT ![r] = IF Break = "a denial is forgotten" THEN @ ELSE "first"]
              /\ Answer(r, "denied")
              /\ UNCHANGED <<available, lease, worker>>
-     /\ UNCHANGED <<charged, resolved, outcome, supplier, used, evidence>>
+     /\ UNCHANGED <<charged, resolved, outcome, supplier, used, evidence, stopped>>
 
-\* attempt: recorded before anything goes to a supplier.
+\* attempt: recorded before anything goes to a supplier. A stop does not hold it back, because the hold is older than the stop.
 Attempt(r) ==
   /\ worker[r] = "reserved"
   /\ LET n == IF outcome[r][1] = "none" THEN 1 ELSE 2 IN
@@ -96,7 +102,7 @@ Attempt(r) ==
         ELSE IF Live(r)
         THEN worker' = [worker EXCEPT ![r] = "calling"] /\ outcome' = [outcome EXCEPT ![r][n] = "dispatched"]
         ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED outcome
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last, stopped>>
 
 \* The Worker's fetch leaves. The supplier may act on it long after the Worker is gone.
 Call(r) ==
@@ -104,14 +110,14 @@ Call(r) ==
   /\ LET n == IF Break # "an attempt is recorded after the call" THEN Newest(r) ELSE IF supplier[r][1] = "none" THEN 1 ELSE 2 IN
      supplier' = [supplier EXCEPT ![r][n] = "asked"]
   /\ worker' = [worker EXCEPT ![r] = "waiting"]
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, used, evidence, first, last, stopped>>
 
 \* An explicit "not_started" is final: a supplier that says so never starts that attempt.
 Supplier(r, n) ==
   /\ supplier[r][n] = "asked"
   /\ \/ \E cost \in 0..Max + 1 : used' = [used EXCEPT ![r] = cost] /\ supplier' = [supplier EXCEPT ![r][n] = "completed"]
      \/ \E s \in {"refused", "not_started", "partial"} : supplier' = [supplier EXCEPT ![r][n] = s] /\ UNCHANGED used
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, evidence, first, last, stopped>>
 
 \* The Worker sees the end of the call. A completed answer can still lose its usage on the way.
 Hear(r) ==
@@ -122,7 +128,7 @@ Hear(r) ==
      \/ worker' = [worker EXCEPT ![r] = "uncertain"]
   /\ IF Break = "an attempt is recorded after the call"
      THEN outcome' = [outcome EXCEPT ![r][IF supplier[r][2] # "none" THEN 2 ELSE 1] = "dispatched"] ELSE UNCHANGED outcome
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last, stopped>>
 
 \* attempt/refused
 Refused(r) ==
@@ -131,7 +137,7 @@ Refused(r) ==
      THEN /\ outcome' = [outcome EXCEPT ![r][Newest(r)] = "refused"]
           /\ worker' = [worker EXCEPT ![r] = IF Newest(r) = 1 THEN "reserved" ELSE "no supply"]
      ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED outcome
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, supplier, used, evidence, first, last, stopped>>
 
 \* release: no supply, or no burst capacity before the first attempt.
 Release(r) ==
@@ -140,7 +146,7 @@ Release(r) ==
   /\ IF Live(r) /\ AllRefused(r)
      THEN Resolve(r, 0, "released") /\ Answer(r, "released")
      ELSE UNCHANGED <<available, charged, resolved, row, first, last>>
-  /\ UNCHANGED <<hold, known, lease, outcome, supplier, used, evidence>>
+  /\ UNCHANGED <<hold, known, lease, outcome, supplier, used, evidence, stopped>>
 
 \* settle: usage above the hold is refused, and the request becomes pending.
 Settle(r) ==
@@ -153,12 +159,12 @@ Settle(r) ==
                   ELSE Resolve(r, used[r], "settled") /\ worker' = [worker EXCEPT ![r] = "gone"] /\ Answer(r, "settled")
           ELSE worker' = [worker EXCEPT ![r] = "uncertain"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
      ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
-  /\ UNCHANGED <<hold, known, lease, supplier, used, evidence>>
+  /\ UNCHANGED <<hold, known, lease, supplier, used, evidence, stopped>>
 
 SecondWrite(r) ==
   /\ worker[r] = "half settled"
   /\ row' = [row EXCEPT ![r] = "settled"] /\ worker' = [worker EXCEPT ![r] = "gone"] /\ Answer(r, "settled")
-  /\ UNCHANGED <<available, hold, charged, resolved, known, lease, outcome, supplier, used, evidence>>
+  /\ UNCHANGED <<available, hold, charged, resolved, known, lease, outcome, supplier, used, evidence, stopped>>
 
 ToPending(r) ==
   /\ row' = [row EXCEPT ![r] = "pending"]
@@ -169,29 +175,30 @@ Abandon(r) ==
   /\ worker[r] = "uncertain"
   /\ worker' = [worker EXCEPT ![r] = "gone"]
   /\ IF row[r] = "active" THEN ToPending(r) /\ Answer(r, "pending") ELSE UNCHANGED <<row, outcome, first, last>>
-  /\ UNCHANGED <<available, hold, charged, resolved, known, lease, supplier, used, evidence>>
+  /\ UNCHANGED <<available, hold, charged, resolved, known, lease, supplier, used, evidence, stopped>>
 
 \* The invocation, or the whole object, dies between two steps. A lost answer is the same.
 Crash(r) ==
   /\ worker[r] \notin {"idle", "gone"}
   /\ worker' = [worker EXCEPT ![r] = "gone"]
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, supplier, used, evidence, first, last, stopped>>
 
 \* No renewal arrived in time. The Worker may be alive and slow.
 Expire(r) ==
   /\ Live(r)
   /\ lease' = [lease EXCEPT ![r] = "expired"]
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, outcome, worker, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, outcome, worker, supplier, used, evidence, first, last, stopped>>
 
 \* recover_expired: the alarm, or a renewal that came too late.
 Recover(r) ==
   /\ Break # "there is no alarm"
   /\ row[r] = "active" /\ lease[r] = "expired"
+  /\ ~(Break = "a stop refuses every entry" /\ stopped)
   /\ IF AllRefused(r) \/ Break = "a lost lease returns the money"
      THEN Resolve(r, 0, "released") /\ UNCHANGED outcome
      ELSE IF Break = "unknown usage is charged in full" THEN Resolve(r, hold[r], "settled") /\ UNCHANGED outcome
      ELSE ToPending(r) /\ UNCHANGED <<available, charged, resolved>>
-  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, evidence, first, last>>
+  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, evidence, first, last, stopped>>
 
 \* reconcile asks the supplier outside the account object. Only one attempt can be uncertain.
 AskSupplier(r) ==
@@ -201,7 +208,7 @@ AskSupplier(r) ==
      evidence' = [evidence EXCEPT ![r] = CASE said \in {"completed", "not_started"} -> said
        [] said \in {"none", "asked"} /\ Break = "no record counts as not started" -> "not_started"
        [] OTHER -> "none"]
-  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, first, last>>
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, first, last, stopped>>
 
 \* reconcile/apply
 Apply(r) ==
@@ -211,9 +218,14 @@ Apply(r) ==
      ELSE IF evidence[r] = "not_started" THEN Resolve(r, 0, "released") /\ UNCHANGED outcome
      ELSE IF used[r] <= hold[r] THEN Resolve(r, used[r], "settled") /\ outcome' = [outcome EXCEPT ![r][Newest(r)] = "completed"]
      ELSE UNCHANGED <<available, charged, resolved, row, outcome>>
-  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, first, last>>
+  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, first, last, stopped>>
 
-Next == \E r \in Requests :
+\* A paid month ends, or a refund has no explanation. A payment or a statement ends the stop. Either can come at any time.
+Billing ==
+  /\ stopped' = ~stopped
+  /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, evidence, first, last>>
+
+Next == Billing \/ \E r \in Requests :
   \/ \E price \in Prices, question \in {"first", "other"} : Reserve(r, price, question)
   \/ Attempt(r) \/ Call(r) \/ (\E n \in Attempts : Supplier(r, n)) \/ Hear(r) \/ Refused(r) \/ Release(r)
   \/ Settle(r) \/ SecondWrite(r) \/ Abandon(r) \/ Crash(r) \/ Expire(r) \/ Recover(r) \/ AskSupplier(r) \/ Apply(r)
@@ -235,6 +247,8 @@ ReleasedMeansNoWork == \A r \in Requests : row[r] = "released" => \A n \in Attem
 RowsAgree == \A r \in Requests : (row[r] \in {"settled", "released"}) = (resolved[r] > 0)
 \* A final answer never changes, however often the customer asks.
 AnswerNeverChanges == \A r \in Requests : first[r] # "none" => last[r] = first[r]
+\* While billing stops the account, no request gets a hold or a denial.
+StoppedStartsNothing == [][stopped => \A r \in Requests : row[r] = "none" => row'[r] = "none"]_vars
 \* A request whose Worker died does not stay active for ever.
 NothingIsStranded == \A r \in Requests : (row[r] = "active" /\ worker[r] = "gone") ~> row[r] # "active"
 =============================================================================
