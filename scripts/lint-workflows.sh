@@ -169,7 +169,7 @@ def is_reusable_doc(doc):
 
 def expr_operands(raw):
     m = EXPR_RE.fullmatch(raw)
-    return {op.strip().lower() for op in m.group(1).split("||")} if m else {raw}
+    return {op.strip().lower() for op in m.group(1).split("||")} if m else {None}
 
 def checks_out_source(repo_val, ref_val):
     repo = "" if repo_val is None else str(repo_val).strip()
@@ -178,7 +178,6 @@ def checks_out_source(repo_val, ref_val):
     refs = expr_operands(ref or "${{ github.sha }}")
     if repos == {RUN_REPO}:
         return refs <= RUN_REFS | PR_HEAD_REFS or PULL_REF_RE.fullmatch(ref) is not None
-    # In a fork, only the pull request's own head is the source under review.
     return repos <= {RUN_REPO, PR_HEAD_REPO} and refs <= RUN_REFS | PR_HEAD_REFS and bool(refs & PR_HEAD_REFS)
 
 def parse_checkout(step):
@@ -500,7 +499,7 @@ end
 
 def expr_operands(raw)
   m = EXPR_RE.match(raw)
-  m ? m[1].split("||", -1).map { |op| op.strip.downcase }.uniq : [raw]
+  m ? m[1].split("||", -1).map { |op| op.strip.downcase }.uniq : [nil]
 end
 
 def checks_out_source?(repo_val, ref_val)
@@ -510,7 +509,6 @@ def checks_out_source?(repo_val, ref_val)
   refs = expr_operands(ref.empty? ? "${{ github.sha }}" : ref)
   known_refs = (refs - RUN_REFS - PR_HEAD_REFS).empty?
   return known_refs || PULL_REF_RE.match?(ref) if repos == [RUN_REPO]
-  # In a fork, only the pull request's own head is the source under review.
   (repos - [RUN_REPO, PR_HEAD_REPO]).empty? && known_refs && (refs & PR_HEAD_REFS).any?
 end
 
