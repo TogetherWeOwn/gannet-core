@@ -376,3 +376,238 @@ test("unrelated staged changes skip workflow linters and ignore unstaged broken 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("quoted uses keys catch missing local actions in block and flow mappings without false positives", () => {
+  const validAction = `name: Valid action
+description: Valid synthetic local action
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`;
+  const missingWorkflow = `name: Missing quoted uses
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - "uses": ./.github/actions/missing-block-dq
+      - 'uses': ./.github/actions/missing-block-sq
+      - { name: "step #1", "uses": "./.github/actions/missing-flow-dq" }
+      - { 'uses': './.github/actions/missing-flow-sq', name: "uses: ./.github/actions/decoy" }
+`;
+  const validWorkflow = `name: Valid quoted uses and block scalar non-matches
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - "uses": ./.github/actions/valid-act
+      - 'uses': './.github/actions/valid-act'
+      - { name: "step #1", "uses": "./.github/actions/valid-act" }
+      - { 'uses': './.github/actions/valid-act', name: "uses: ./.github/actions/not-a-key" }
+      - run: "echo '{ uses: ./.github/actions/fake-inline-run }'"
+      - run: |
+          "uses": ./.github/actions/fake-block-dq
+          'uses': ./.github/actions/fake-block-sq
+          - { "uses": "./.github/actions/fake-block-flow" }
+      - "run": |-
+          "uses": ./.github/actions/fake-quoted-block
+      # "uses": ./.github/actions/fake-comment
+`;
+  const dir = makeSyntheticRepo({
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    ".github/actions/valid-act/action.yml": validAction,
+    ".github/workflows/valid.yml": validWorkflow,
+  });
+  try {
+    const validFull = runLint(dir);
+    assert.equal(validFull.status, 0, `${validFull.stdout}${validFull.stderr}`);
+
+    writeFileSync(join(dir, ".github/workflows/valid.yml"), `${validWorkflow}\n`, "utf8");
+    git(dir, ["add", ".github/workflows/valid.yml"]);
+    const validStaged = runLint(dir, ["--staged"]);
+    assert.equal(validStaged.status, 0, `${validStaged.stdout}${validStaged.stderr}`);
+
+    writeFileSync(join(dir, ".github/workflows/missing.yml"), missingWorkflow, "utf8");
+    git(dir, ["add", ".github/workflows/missing.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      const out = `${res.stdout}${res.stderr}`;
+      assert.notEqual(res.status, 0, `expected failure for args=${JSON.stringify(args)}`);
+      assert.match(out, /missing-block-dq/);
+      assert.match(out, /missing-block-sq/);
+      assert.match(out, /missing-flow-dq/);
+      assert.match(out, /missing-flow-sq/);
+      assert.doesNotMatch(out, /decoy/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("large reusable workflow (>=90KB) with early workflow_call rechecks unchanged callers under pipefail", () => {
+  const padding = Array.from(
+    { length: 1100 },
+    (_, i) => `      - run: echo line-${String(i).padStart(5, "0")} ${"x".repeat(70)}\n`,
+  ).join("");
+  const reusableV1 = `name: Large Reusable
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          TARGET: \${{ inputs.target }}
+        run: echo "$TARGET"
+${padding}`;
+  assert.ok(Buffer.byteLength(reusableV1, "utf8") >= 90 * 1024);
+
+  const caller = `name: Caller
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: ./.github/workflows/big-reusable.yml
+    with:
+      target: web
+`;
+  const dir = makeSyntheticRepo({
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    ".github/workflows/big-reusable.yml": reusableV1,
+    ".github/workflows/caller.yml": caller,
+  });
+  try {
+    const clean = runLint(dir);
+    assert.equal(clean.status, 0, `${clean.stdout}${clean.stderr}`);
+
+    writeFileSync(
+      join(dir, ".github/workflows/big-reusable.yml"),
+      reusableV1.replace(/target/g, "env_name"),
+      "utf8",
+    );
+    git(dir, ["add", ".github/workflows/big-reusable.yml"]);
+    const res = runLint(dir, ["--staged"]);
+    assert.notEqual(res.status, 0, "expected staged lint to recheck unchanged caller");
+    assert.match(`${res.stdout}${res.stderr}`, /caller\.yml/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("deleting, renaming, or editing an in-repo action outside .github validates callers in staged and full modes", () => {
+  const extAction = `name: External local action
+description: In-repo action outside .github
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`;
+  const extCaller = `name: External action caller
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./tools/ext-act
+`;
+  const dir = makeSyntheticRepo({
+    ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+    "tools/ext-act/action.yml": extAction,
+    ".github/workflows/ext-caller.yml": extCaller,
+  });
+  try {
+    const clean = runLint(dir);
+    assert.equal(clean.status, 0, `${clean.stdout}${clean.stderr}`);
+
+    git(dir, ["rm", "-q", "tools/ext-act/action.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.notEqual(res.status, 0, `expected delete failure for args=${JSON.stringify(args)}`);
+      assert.match(`${res.stdout}${res.stderr}`, /missing local action.*tools\/ext-act/);
+    }
+
+    writeFileSync(
+      join(dir, ".github/workflows/ext-caller.yml"),
+      extCaller.replace("uses: ./tools/ext-act", "run: echo ok"),
+      "utf8",
+    );
+    git(dir, ["add", ".github/workflows/ext-caller.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.equal(res.status, 0, `${res.stdout}${res.stderr}`);
+    }
+
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    git(dir, ["mv", "tools/ext-act", "tools/ext-act-v2"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.notEqual(res.status, 0, `expected rename failure for args=${JSON.stringify(args)}`);
+      assert.match(`${res.stdout}${res.stderr}`, /missing local action.*tools\/ext-act/);
+    }
+
+    writeFileSync(
+      join(dir, ".github/workflows/ext-caller.yml"),
+      extCaller.replace("uses: ./tools/ext-act", "uses: ./tools/ext-act-v2"),
+      "utf8",
+    );
+    git(dir, ["add", ".github/workflows/ext-caller.yml"]);
+    for (const args of [["--staged"], []]) {
+      const res = runLint(dir, args);
+      assert.equal(res.status, 0, `${res.stdout}${res.stderr}`);
+    }
+
+    git(dir, ["reset", "-q", "--hard", "HEAD"]);
+    writeFileSync(
+      join(dir, "tools/ext-act/action.yml"),
+      `name: External local action
+description: In-repo action outside .github
+inputs:
+  req_outside:
+    description: Required input
+    required: true
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`,
+      "utf8",
+    );
+    git(dir, ["add", "tools/ext-act/action.yml"]);
+    const inputRes = runLint(dir, ["--staged"]);
+    assert.notEqual(inputRes.status, 0, "expected staged lint to fail on missing required input");
+    assert.match(`${inputRes.stdout}${inputRes.stderr}`, /req_outside/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
