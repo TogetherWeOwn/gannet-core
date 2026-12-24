@@ -9,10 +9,11 @@ const ROOT = resolve(__dirname, "..");
 const SCRIPT = join(ROOT, "scripts", "lint-workflows.sh");
 const HOOK = join(ROOT, ".githooks", "pre-commit");
 
-function runLint(cwd, args = []) {
+function runLint(cwd, args = [], env = process.env) {
   return spawnSync("bash", ["scripts/lint-workflows.sh", ...args], {
     cwd,
     encoding: "utf8",
+    env,
   });
 }
 
@@ -896,3 +897,99 @@ jobs:
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const PR_HEAD_SHA = "${{ github.event.pull_request.head.sha }}";
+const PR_HEAD_REPO = "${{ github.event.pull_request.head.repo.full_name }}";
+
+const SOURCE_CHECKOUTS = {
+  "head-sha": { ref: PR_HEAD_SHA },
+  "head-sha-compact": { ref: "${{github.event.pull_request.head.sha}}" },
+  "head-branch": { ref: "${{ github.event.pull_request.head.ref }}" },
+  "head-ref": { ref: "${{ github.head_ref }}" },
+  "head-sha-fallback": { ref: "${{ github.event.pull_request.head.sha || github.sha }}" },
+  "head-ref-fallback": { ref: "${{ github.head_ref || github.ref_name }}" },
+  "pull-head": { ref: "refs/pull/${{ github.event.pull_request.number }}/head" },
+  "pull-merge": { ref: "refs/pull/${{ github.event.number }}/merge" },
+  "named-repo": { repository: "${{ github.repository }}", ref: PR_HEAD_SHA },
+  "fork-head": { repository: PR_HEAD_REPO, ref: PR_HEAD_SHA },
+  "fork-head-fallback": {
+    repository: "${{ github.event.pull_request.head.repo.full_name || github.repository }}",
+    ref: "${{ github.event.pull_request.head.sha || github.sha }}",
+  },
+  relocated: { ref: PR_HEAD_SHA, path: "pr" },
+};
+
+const UNRELATED_CHECKOUTS = {
+  "other-repo": { repository: "owner/other" },
+  "other-repo-head-ref": { repository: "owner/other", ref: "${{ github.head_ref }}" },
+  "other-repo-relocated": { repository: "owner/other", path: "ext" },
+  "fork-default-branch": { repository: PR_HEAD_REPO },
+  "base-sha": { ref: "${{ github.event.pull_request.base.sha }}" },
+  "head-or-tag": { ref: "${{ github.head_ref || 'v1' }}" },
+  tag: { ref: "v1" },
+};
+
+function checkoutWorkflow(inputs, action) {
+  const withLines = Object.entries(inputs).map(([key, value]) => `          ${key}: ${value}\n`).join("");
+  return `name: Checkout
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+${withLines}      - uses: ./${inputs.path ? `${inputs.path}/` : ""}${action}
+`;
+}
+
+for (const [runtime, hidden] of [["python3", "ruby"], ["ruby", "python3"]]) {
+  test(`${runtime} checks local actions after a checkout of the pull request head, not of unrelated code`, () => {
+    const dir = makeSyntheticRepo({
+      ".github/zizmor.yml": ZIZMOR_DISABLE_SELF_REPO,
+      ".github/actions/present/action.yml": `name: Present
+description: Present action
+runs:
+  using: composite
+  steps:
+    - run: echo ok
+      shell: bash
+`,
+    });
+    const shims = mkdtempSync(join(tmpdir(), "gannet-wf-shims-"));
+    writeFileSync(join(shims, hidden), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const env = { ...process.env, PATH: `${shims}:${process.env.PATH}` };
+    const stage = (checkouts, action) => {
+      for (const [name, inputs] of Object.entries(checkouts)) {
+        const file = join(dir, ".github/workflows", `${name}.yml`);
+        mkdirSync(resolve(file, ".."), { recursive: true });
+        writeFileSync(file, checkoutWorkflow(inputs, action), "utf8");
+      }
+      git(dir, ["add", "."]);
+    };
+    try {
+      stage(SOURCE_CHECKOUTS, ".github/actions/present");
+      stage(UNRELATED_CHECKOUTS, ".github/actions/missing");
+      for (const args of [["--staged"], []]) {
+        const res = runLint(dir, args, env);
+        assert.equal(res.status, 0, `expected valid checkouts to pass for ${JSON.stringify(args)}:\n${res.stdout}${res.stderr}`);
+      }
+
+      stage(SOURCE_CHECKOUTS, ".github/actions/missing");
+      const refused = (args) => {
+        const res = runLint(dir, args, env);
+        const names = [...res.stderr.matchAll(/^\.github\/workflows\/(.+)\.yml: missing local action /gm)].map((m) => m[1]);
+        return { status: res.status, names: names.sort() };
+      };
+      const expected = { status: 1, names: Object.keys(SOURCE_CHECKOUTS).sort() };
+      assert.deepEqual({ staged: refused(["--staged"]), full: refused([]) }, { staged: expected, full: expected });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(shims, { recursive: true, force: true });
+    }
+  });
+}

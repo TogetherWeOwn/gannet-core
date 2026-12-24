@@ -124,6 +124,12 @@ ensure_yaml_runtime() {
 import os, re, subprocess, sys, yaml
 
 CHECKOUT_RE = re.compile(r"^actions/checkout(?:@|$)", re.IGNORECASE)
+EXPR_RE = re.compile(r"\$\{\{(.*)\}\}", re.DOTALL)
+PULL_REF_RE = re.compile(r"refs/pull/\$\{\{\s*github\.event\.(?:pull_request\.)?number\s*\}\}/(?:head|merge)", re.IGNORECASE)
+RUN_REFS = {"github.sha", "github.ref", "github.ref_name"}
+PR_HEAD_REFS = {"github.head_ref", "github.event.pull_request.head.ref", "github.event.pull_request.head.sha"}
+RUN_REPO = "github.repository"
+PR_HEAD_REPO = "github.event.pull_request.head.repo.full_name"
 
 def load_yaml_text(text):
     return yaml.safe_load(text)
@@ -161,6 +167,20 @@ def is_reusable_doc(doc):
         return "workflow_call" in on_val
     return False
 
+def expr_operands(raw):
+    m = EXPR_RE.fullmatch(raw)
+    return {op.strip().lower() for op in m.group(1).split("||")} if m else {raw}
+
+def checks_out_source(repo_val, ref_val):
+    repo = "" if repo_val is None else str(repo_val).strip()
+    ref = "" if ref_val is None else str(ref_val).strip()
+    repos = expr_operands(repo or "${{ github.repository }}")
+    refs = expr_operands(ref or "${{ github.sha }}")
+    if repos == {RUN_REPO}:
+        return refs <= RUN_REFS | PR_HEAD_REFS or PULL_REF_RE.fullmatch(ref) is not None
+    # In a fork, only the pull request's own head is the source under review.
+    return repos <= {RUN_REPO, PR_HEAD_REPO} and refs <= RUN_REFS | PR_HEAD_REFS and bool(refs & PR_HEAD_REFS)
+
 def parse_checkout(step):
     uses = step.get("uses")
     if not isinstance(uses, str) or not CHECKOUT_RE.match(uses.strip()):
@@ -168,11 +188,7 @@ def parse_checkout(step):
     w = step.get("with")
     if not isinstance(w, dict):
         w = {}
-    repo_val = w.get("repository")
-    ref_val = w.get("ref")
     path_val = w.get("path")
-    same_repo = repo_val is None or str(repo_val).strip() in ("", "${{ github.repository }}")
-    same_ref = ref_val is None or str(ref_val).strip() in ("", "${{ github.sha }}", "${{ github.ref }}")
     norm_path = ""
     if path_val is not None:
         p = str(path_val).strip()
@@ -184,7 +200,7 @@ def parse_checkout(step):
         if p == ".":
             p = ""
         norm_path = p
-    return (norm_path, same_repo and same_ref)
+    return (norm_path, checks_out_source(w.get("repository"), w.get("ref")))
 
 def collect_step_refs(steps):
     refs = []
@@ -430,6 +446,12 @@ PY
     yaml_helper_file="$tmp_root/yaml_helper.rb"
     cat <<'RB' > "$yaml_helper_file"
 CHECKOUT_RE = %r{\Aactions/checkout(?:@|\z)}i
+EXPR_RE = /\A\$\{\{(.*)\}\}\z/m
+PULL_REF_RE = %r{\Arefs/pull/\$\{\{\s*github\.event\.(?:pull_request\.)?number\s*\}\}/(?:head|merge)\z}i
+RUN_REFS = %w[github.sha github.ref github.ref_name]
+PR_HEAD_REFS = %w[github.head_ref github.event.pull_request.head.ref github.event.pull_request.head.sha]
+RUN_REPO = "github.repository"
+PR_HEAD_REPO = "github.event.pull_request.head.repo.full_name"
 
 def stringify_symbols(obj)
   case obj
@@ -476,15 +498,27 @@ def reusable_doc?(doc)
   false
 end
 
+def expr_operands(raw)
+  m = EXPR_RE.match(raw)
+  m ? m[1].split("||", -1).map { |op| op.strip.downcase }.uniq : [raw]
+end
+
+def checks_out_source?(repo_val, ref_val)
+  repo = repo_val.to_s.strip
+  ref = ref_val.to_s.strip
+  repos = expr_operands(repo.empty? ? "${{ github.repository }}" : repo)
+  refs = expr_operands(ref.empty? ? "${{ github.sha }}" : ref)
+  known_refs = (refs - RUN_REFS - PR_HEAD_REFS).empty?
+  return known_refs || PULL_REF_RE.match?(ref) if repos == [RUN_REPO]
+  # In a fork, only the pull request's own head is the source under review.
+  (repos - [RUN_REPO, PR_HEAD_REPO]).empty? && known_refs && (refs & PR_HEAD_REFS).any?
+end
+
 def parse_checkout(step)
   uses = step["uses"]
   return nil unless uses.is_a?(String) && CHECKOUT_RE.match?(uses.strip)
   w = step["with"].is_a?(Hash) ? step["with"] : {}
-  repo_val = w["repository"]
-  ref_val = w["ref"]
   path_val = w["path"]
-  same_repo = repo_val.nil? || ["", "${{ github.repository }}"].include?(repo_val.to_s.strip)
-  same_ref = ref_val.nil? || ["", "${{ github.sha }}", "${{ github.ref }}"].include?(ref_val.to_s.strip)
   norm_path = ""
   unless path_val.nil?
     p = path_val.to_s.strip
@@ -494,7 +528,7 @@ def parse_checkout(step)
     p = "" if p == "."
     norm_path = p
   end
-  [norm_path, same_repo && same_ref]
+  [norm_path, checks_out_source?(w["repository"], w["ref"])]
 end
 
 def collect_step_refs(steps)
