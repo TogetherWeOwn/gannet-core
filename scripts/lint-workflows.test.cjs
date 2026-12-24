@@ -902,6 +902,8 @@ const PR_HEAD_SHA = "${{ github.event.pull_request.head.sha }}";
 const PR_HEAD_REPO = "${{ github.event.pull_request.head.repo.full_name }}";
 
 const SOURCE_CHECKOUTS = {
+  "run-sha": { ref: "${{ github.sha }}" },
+  "run-repo": { repository: "${{ github.repository }}" },
   "head-sha": { ref: PR_HEAD_SHA },
   "head-sha-compact": { ref: "${{github.event.pull_request.head.sha}}" },
   "head-branch": { ref: "${{ github.event.pull_request.head.ref }}" },
@@ -927,6 +929,9 @@ const UNRELATED_CHECKOUTS = {
   "base-sha": { ref: "${{ github.event.pull_request.base.sha }}" },
   "head-or-tag": { ref: "${{ github.head_ref || 'v1' }}" },
   tag: { ref: "v1" },
+  "literal-sha": { ref: "github.sha" },
+  "literal-head-ref": { ref: "github.head_ref" },
+  "literal-repo": { repository: "github.repository" },
 };
 
 function checkoutWorkflow(inputs, action) {
@@ -971,22 +976,21 @@ runs:
       }
       git(dir, ["add", "."]);
     };
+    const refusals = (args) => {
+      const res = runLint(dir, args, env);
+      const names = [...res.stderr.matchAll(/^\.github\/workflows\/(.+)\.yml: missing local action /gm)].map((m) => m[1]);
+      return { status: res.status, names: names.sort() };
+    };
+    const scan = () => ({ staged: refusals(["--staged"]), full: refusals([]) });
     try {
       stage(SOURCE_CHECKOUTS, ".github/actions/present");
       stage(UNRELATED_CHECKOUTS, ".github/actions/missing");
-      for (const args of [["--staged"], []]) {
-        const res = runLint(dir, args, env);
-        assert.equal(res.status, 0, `expected valid checkouts to pass for ${JSON.stringify(args)}:\n${res.stdout}${res.stderr}`);
-      }
+      const accepted = { status: 0, names: [] };
+      assert.deepEqual(scan(), { staged: accepted, full: accepted });
 
       stage(SOURCE_CHECKOUTS, ".github/actions/missing");
-      const refused = (args) => {
-        const res = runLint(dir, args, env);
-        const names = [...res.stderr.matchAll(/^\.github\/workflows\/(.+)\.yml: missing local action /gm)].map((m) => m[1]);
-        return { status: res.status, names: names.sort() };
-      };
-      const expected = { status: 1, names: Object.keys(SOURCE_CHECKOUTS).sort() };
-      assert.deepEqual({ staged: refused(["--staged"]), full: refused([]) }, { staged: expected, full: expected });
+      const refused = { status: 1, names: Object.keys(SOURCE_CHECKOUTS).sort() };
+      assert.deepEqual(scan(), { staged: refused, full: refused });
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(shims, { recursive: true, force: true });
