@@ -11,10 +11,9 @@ permissions:
   contents: read
 
 jobs:
-  gannet-replay:
-    name: gannet-replay
+  replay-ledger:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -32,15 +31,50 @@ jobs:
       - name: Replay 20,000 requests against the independent ledger
         working-directory: crates/gateway
         run: node replay/replay.mjs --requests 20000
-      - name: Catch every planted accounting error
-        working-directory: crates/gateway
-        run: node replay/planted.mjs
       - name: Check the order of the ledger's steps
         run: node .claude/skills/verify-ledger-order/check.mjs --stale-ok
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: replay-reports
-          path: |
-            crates/gateway/target/replay/report.json
-            crates/gateway/target/planted/planted.json
+          path: crates/gateway/target/replay/report.json
+
+  replay-planted:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - name: Install worker-build 0.8.7
+        working-directory: crates/gateway
+        run: cargo install worker-build --version 0.8.7 --locked
+      - run: npm ci
+        working-directory: crates/gateway
+      - name: Catch every planted accounting error
+        working-directory: crates/gateway
+        run: node replay/planted.mjs --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: planted-reports-${{ matrix.shard }}
+          path: crates/gateway/target/planted/planted.json
+
+  # A skipped or cancelled job fails it.
+  gannet-replay:
+    name: gannet-replay
+    if: ${{ always() }}
+    needs: [replay-ledger, replay-planted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"

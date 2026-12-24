@@ -10,10 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  gannet-core-check:
-    name: gannet-core-check
+  core-checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,17 +21,49 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.22.3
-      - run: scripts/check.sh
+      - run: scripts/check.sh --without-mutants
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gannet-contract-1.1.2-rc.4
           path: target/package/gannet-contract-1.1.2-rc.4.tgz
           if-no-files-found: error
 
-  gannet-gateway-check:
-    name: gannet-gateway-check
+  core-mutants:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+      - run: scripts/mutants.sh ${{ matrix.shard }}/${{ strategy.job-total }}
+
+  # The required check. A skipped or cancelled job fails it.
+  gannet-core-check:
+    name: gannet-core-check
+    if: ${{ always() }}
+    needs: [core-checks, core-mutants]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
+
+  # Each part builds what it needs. The drills and the cases keep fixed ports and time limits, so none share a machine.
+  gateway:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, drills 1/2, drills 2/2, cases 1/4, cases 2/4, cases 3/4, cases 4/4, lossy]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +73,7 @@ jobs:
         with:
           node-version: 24.22.3
       - name: Install worker-build 0.8.7
+        if: matrix.part != 'lint'
         working-directory: crates/gateway
         run: cargo install worker-build --version 0.8.7 --locked
       # Linux 6.16 raised the largest TCP receive buffer from 6 to 32 MiB. t3_slow_reader counts what those buffers
@@ -50,6 +82,18 @@ jobs:
         run: |
           sysctl net.ipv4.tcp_rmem
           sudo sysctl -w net.ipv4.tcp_rmem="4096 131072 6291456"
-      # Builds the exact and lossy-control Workers and runs every case, Worker T5 included,
+      # The parts together build the exact and lossy-control Workers and run every case, Worker T5 included,
       # and every drill against wrangler dev --local with synthetic suppliers.
-      - run: crates/gateway/scripts/check.sh
+      - run: crates/gateway/scripts/check.sh ${{ matrix.part }}
+
+  # The required check. A skipped or cancelled job fails it.
+  gannet-gateway-check:
+    name: gannet-gateway-check
+    if: ${{ always() }}
+    needs: [gateway]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success"
