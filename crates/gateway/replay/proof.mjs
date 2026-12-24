@@ -16,44 +16,75 @@ const PER_CALL = 2;
 /// burst capacity, and `stalls` how long the supplier was told to stay silent.
 export function due(beats, { op, from, renewed, attempts, supplier = 0, timers = [], gone, held, pot = false, stalls = 0 }, now = Date.now()) {
   let at = from;
-  const calls = (n) => {
-    for (let left = n * PER_CALL; left > 0; left--) {
-      const next = beats.find((b) => b.from >= at);
-      at = Math.max(at, next ? (next.to ?? now) : now);
-    }
+  const beat = () => {
+    const next = beats.find((b) => b.from >= at);
+    at = Math.max(at, next ? (next.to ?? now) : now);
   };
+  const calls = (n) => {
+    for (let left = n * PER_CALL; left > 0; left--) beat();
+  };
+  // The `timers` of a correct writer. Before the first renewal, they start with the lease: each supplier takes as long to answer as
+  // it did, but a slow Worker sends the attempts later than a correct one.
+  let waited = timers;
+  let heard = Math.max(from, gone || supplier);
   if (!renewed) {
-    // Each attempt is stored, sent, and stored as refused before the next one.
+    waited = [];
+    calls(pot ? 1 : 0);
+    for (let i = 0; i < attempts; i++) {
+      // Each attempt is stored, sent, and stored as refused before the next one.
+      calls(i ? 3 : 2);
+      const [sent = at, answer = sent] = timers.slice(2 * i, 2 * i + 2);
+      const early = Math.max(0, sent - at);
+      waited.push(sent - early, answer - early);
+      at = (i === attempts - 1 ? Math.max(answer, supplier) : answer) - early;
+    }
+    heard = at;
+    at = from;
     const before = { attempt: 3 * attempts, 'attempt/refused': 3 * attempts - 1, release: 3 * attempts }[op] ?? 3 * attempts - 1;
     calls(before + (pot ? 1 : 0));
     at += stalls;
   }
-  // When a correct writer sends its next renewal, and when that is done. It starts to wait again when it sends an attempt and
-  // when that is first answered. An answer that comes after the renewal can't put it off any more.
-  const renewal = (waits) => {
+  // When the second of a correct writer is over at the latest, and when it has surely sent its next renewal: an empty request that
+  // began after `due` was answered. The list is the start of the lease and then `timers`. `waits` is only the `timers`, in pairs: when
+  // an attempt was sent, and its first answer.
+  const renewal = ([start, ...waits]) => {
     let next;
-    for (const t of waits) {
-      if (next && (t <= waits[0] || t >= next.done)) continue;
+    const wait = (t) => {
       at = t;
       calls(1);
-      const sent = at + RENEW_MS;
-      at = sent;
-      calls(1);
-      next = { sent, done: at };
+      const due = at + RENEW_MS;
+      at = due;
+      beat();
+      next = { due, sent: at };
+    };
+    wait(start);
+    for (let i = 0; i < waits.length; i += 2) {
+      const [sent, answer] = [waits[i], waits[i + 1]];
+      if (sent > start) {
+        // Nothing is renewed between a refusal and the next attempt. A slow Worker sends that later than a correct one.
+        at = Math.max(start, waits[i - 1] ?? start);
+        calls(3);
+        wait(Math.min(sent, at));
+      }
+      // An answer that comes after the renewal can't put it off any more, and neither can what follows.
+      if (answer > next.sent) break;
+      if (answer > start) wait(answer);
     }
     return next;
   };
   if (op === 'renew') {
-    at = renewal([renewed ? at : Math.min(at, supplier), ...timers]).sent;
+    at = renewal([renewed ? at : Math.min(at, supplier), ...timers]).due;
     if (gone) at = Math.max(at, gone);
-  } else if (renewed) {
-    const next = renewal([from, ...timers]);
-    const heard = Math.max(from, gone || supplier);
+  } else if (renewed || !gone) {
+    // Without a renewal, the calls since `reserve` alone can take longer than the last answer and what follows it.
+    const least = renewed ? from : at;
+    const next = renewal([from, ...waited]);
     // A writer that still waited by then would have renewed the lease first.
-    at = heard < next.done ? heard : next.sent;
+    at = heard <= next.sent ? heard : next.due;
     // The refusal is stored first.
     if (!gone && (op === 'attempt' || op === 'release')) calls(1);
-  } else if (gone) at = Math.max(at, gone);
+    at = Math.max(at, least);
+  } else at = Math.max(at, gone);
   if (held) at = Math.max(at, held);
   calls(1);
   return at;

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 mod common;
 
 use common::{MODEL_A, ai, held_reasons, model, sale, two_group_pools, two_route_world, world};

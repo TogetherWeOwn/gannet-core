@@ -4,7 +4,7 @@
 // Scenario keys: reject, body_ms (the refusal's body follows its head this much later), status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
 // tool_call_at, die_after, model, usage {input, output, cached}, usage_twice
 // ("same" | "different" | "truncated"), usage_model and duplicate_model (null omits the field),
-// no_usage, drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
+// no_usage, usage_ms (the usage follows the last chunk this much later), drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
 // routes naming one key share a quota that accepts at most rpm calls per rolling 60 s.
 // stop_evidence: once the gateway closed an unfinished attempt, its evidence confirms the
 // stop (state "stopped") without a final usage record. redirect: answer 307 to that route.
@@ -186,6 +186,7 @@ export function startProvider(port, scenarios = new Map(), keys = null) {
     state.done = true;
     record({ ev: 'finish', route, attempt, usage });
     if (!s.no_usage) {
+      if (s.usage_ms) await sleep(s.usage_ms);
       const event = (identity = model) => ({ type: 'usage', ...usage, model: identity ?? undefined });
       await write(event(s.usage_model));
       if (s.usage_twice === 'same') await write(event(s.duplicate_model));

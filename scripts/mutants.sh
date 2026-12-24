@@ -263,12 +263,16 @@ mutate client-fetch-without-bytes packages/contract/index.js \
   "if (typeof response?.arrayBuffer !== 'function') {" 'if (false) {' node
 mutate client-undeclared-name packages/contract/index.js \
   'NAMES.has(key) ?' 'true ?' node
+# shellcheck disable=SC2016 # Literal JavaScript template strings, not shell expansions.
 mutate client-echo-account packages/contract/index.js \
   "'the account of \$[0]: one history has one account'" '`${show(receipts[0].account)}: one history has one account`' node
+# shellcheck disable=SC2016 # Literal JavaScript template strings, not shell expansions.
 mutate client-echo-sequence packages/contract/index.js \
   'more than $[${i - 1}].sequence:' 'more than ${prior.sequence}:' node
+# shellcheck disable=SC2016 # Literal JavaScript template strings, not shell expansions.
 mutate client-echo-settle-event packages/contract/index.js \
   '`the event of the settle at $[${settle}]`' 'show(settled.event)' node
+# shellcheck disable=SC2016 # Literal JavaScript template strings, not shell expansions.
 mutate client-echo-settle-sequence packages/contract/index.js \
   '`the sequence of the settle at $[${settle}]`' 'String(settled.sequence)' node
 
