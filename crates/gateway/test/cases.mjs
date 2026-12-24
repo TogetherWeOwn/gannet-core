@@ -716,8 +716,9 @@ export async function streams_third_refused(t) {
   t.check('still refused with paid bursts enabled', d.status === 429 && d.body?.reason === 'streams', d.body?.reason);
   const [ra, rb] = await Promise.all([a, b]);
   t.check('both open streams settle', last(ra, 'receipt') && last(rb, 'receipt'), [ra.status, rb.status]);
-  const { balance } = await state(t, acct);
-  t.check('the balance paid for the two open streams only', balance.monthly === minus(X, CHARGE, CHARGE) && balance.wallet === '1.000000000000' && balance.held === ZERO, balance);
+  const s = await state(t, acct);
+  t.check('refusals wrote nothing to the ledger', !s.entries.some((e) => e.event_key === 'st-c' || e.event_key === 'st-d'), s.entries.length);
+  t.check('the balance paid for the two open streams only', s.balance.monthly === minus(X, CHARGE, CHARGE) && s.balance.wallet === '1.000000000000' && s.balance.held === ZERO, s.balance);
   const known = [];
   for (const id of ['st-a', 'st-b', 'st-c', 'st-d']) known.push(await status(t, acct, id));
   t.check('only the two open streams are on record', known.map((k) => k.state ?? k.error).join() === 'settled,settled,unknown_request,unknown_request', known.map((k) => k.state ?? k.error));
@@ -817,7 +818,8 @@ export async function t7_wallet_and_disabled(t) {
   const c = await tinyCall(t, acct, 'nw-5', T + 5);
   t.check('an empty wallet cannot pay a premium', c.status === 429 && c.refused?.reason === 'burst_needs_wallet', c.refused);
   const s = await state(t, acct);
-  t.check('monthly credit was available but untouched by the refusal', pico(s.balance.monthly) > 0n && isDeepStrictEqual(s.balance, paid.balance), s.balance);
+  t.check('monthly credit was available but untouched by the refusal', pico(s.balance.monthly) > 0n && !s.entries.some((e) => e.event_key === 'nw-5'), s.balance.monthly);
+  t.check('the refusal changed no balance', isDeepStrictEqual(s.balance, paid.balance), s.balance);
   const [before, refused] = [await status(t, acct, 'nw-4'), await status(t, acct, 'nw-5')];
   t.check('only the calls that were paid for are on record', before.state === 'settled' && refused.error === 'unknown_request', [before.state, refused.error]);
   const off = t.acct('burstoff');
