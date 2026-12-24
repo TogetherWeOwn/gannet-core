@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of twelve mistakes, put into the model one at a time, breaks its property.
+3. Each of thirteen mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 
@@ -44,17 +44,19 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 
 | Action in `Ledger.tla` | Code |
 | --- | --- |
-| `Reserve` | `account.rs`: `reserve`, `denied_fingerprint`. `ledger.rs`: `hold`, `insert`, `prior` |
+| `Reserve` | `account.rs`: `"reserve"`, `reserve`, `denied_fingerprint`. `ledger.rs`: `hold`, `insert`, `prior` |
 | `Attempt`, `Refused`, `Unsent` | `account.rs`: `"attempt"`, `"attempt/refused"`, `live`. `lib.rs`: `chat`, `refused` |
 | `Call`, `Hear` | `lib.rs`: `chat`. `relay.rs`: `run`, `pump` |
 | `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused`. `ledger.rs`: `release`, `find_hold` |
 | `Settle`, `SettleCancelled` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
 | `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
-| `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `recover_expired` |
-| `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `reconcile` |
-| One action is one step | `account.rs`: `transaction` |
+| `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `alarm`, `arm`, `recover_expired` |
+| `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `"reconcile/apply"`, `reconcile` |
+| One action is one step | `account.rs`: `tx`, `transaction` |
 
 The model starts with any of the requests already denied by an older Worker, which stored no question for the ID. Another question may then ask for the same ID.
+
+Two reconciliations may overlap. Both hear the same, because a supplier's final answer about an attempt does not change. So the evidence stays in the model, and each of them may apply it at any later step.
 
 Bounds: two requests, a credit of 3, prices of 1 and 2, usage from 0 to 3, two attempts for each request. `NothingIsStranded` uses one request.
 
@@ -62,7 +64,7 @@ Assumptions:
 
 - `transactionSync` commits everything or nothing.
 - A supplier that answers `not_started` never starts that attempt later. The simulated supplier keeps this promise. A real one must be asked.
-- An alarm that is due runs at some time.
+- An active request has an alarm, and an alarm that is due runs at some time. `"reserve"` sets the alarm after its transaction, so the model takes for granted that the object does not die between the two.
 
 Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, who cancels and when, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
 
@@ -73,11 +75,13 @@ Not covered: amounts and rounding, which purse pays, rate windows and bursts, th
 - If none did, record the code with `check.mjs --confirm` and commit `covered.json`.
 - If one did, change the action first, so that the model does what the code now does. Run the check. Record the code only when the model describes it and passes.
 
-**A property fails.** The line lists the actions of the shortest way there. Tell it with `/statechart`. Then decide:
+**A property fails.** The line lists the actions of the shortest way there. The check stops at that line, because a later run of a model with this fault may have no end. Tell it with `/statechart`. Then decide:
 
 - *A real bug:* every action on the path does what its code does. Write a failing test for the path in `crates/gateway/test`, and fix the code. Never weaken the property.
 - *A modeling error:* some action does what its code cannot do. Correct the action and name the line of code that proves it.
 
 **A mistake no longer breaks its property.** The model has lost that case. Restore it before you trust a pass.
+
+After you change `check.mjs` or `covered.json`, run `node --test .claude/skills/verify-ledger-order/check.test.mjs`. It breaks the alarm and the transactions in a copy of the code, and expects the check to name each broken part. It takes a second and needs no Java.
 
 After larger changes without a check, `/maintain-formal-verification-skill` brings the model back in line.
