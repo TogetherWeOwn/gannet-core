@@ -118,6 +118,13 @@ export class Runtime {
     this.killed_at = now();
   }
 
+  /// Stops every process of the runtime for so long, as on a machine that stands still.
+  async freeze(ms) {
+    process.kill(-this.child.pid, 'SIGSTOP');
+    await sleep(ms);
+    process.kill(-this.child.pid, 'SIGCONT');
+  }
+
   async restart() {
     this.kill();
     await sleep(300);
