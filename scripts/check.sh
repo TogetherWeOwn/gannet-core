@@ -27,7 +27,7 @@ pack() {
   tar -tvzf "$out/$tarball"
 }
 
-step shellcheck scripts/check.sh scripts/mutants.sh scripts/shared-target.sh crates/eligibility/mutants.sh crates/gateway/scripts/check.sh
+step shellcheck .githooks/pre-commit scripts/check.sh scripts/lint-workflows.sh scripts/mutants.sh scripts/shared-target.sh crates/eligibility/mutants.sh crates/gateway/scripts/check.sh
 step cargo fmt --all --check
 step cargo clippy --locked --all-targets -- -D warnings
 step cargo deny --locked check

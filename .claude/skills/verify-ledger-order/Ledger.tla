@@ -19,7 +19,7 @@ VARIABLES
   worker,    \* the next step of the Worker invocation that runs the request
   supplier,  \* what the supplier did with each attempt
   used,      \* the price of the usage that the supplier reports
-  evidence,  \* what reconciliation heard and has not applied yet
+  evidence,  \* what reconciliation heard. It stays, because a second reconciliation may have heard the same
   first,     \* the first final answer that the customer got
   last,      \* the newest answer
   stopped    \* whether billing stops new work now, as `check_spend` tells
@@ -224,15 +224,14 @@ AskSupplier(r) ==
        [] OTHER -> "none"]
   /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, worker, supplier, used, first, last, stopped>>
 
-\* reconcile/apply
+\* reconcile/apply: once for each reconciliation that heard the evidence, in any order with the other steps.
 Apply(r) ==
   /\ evidence[r] # "none"
-  /\ evidence' = [evidence EXCEPT ![r] = "none"]
-  /\ IF row[r] # "pending" THEN UNCHANGED <<available, charged, resolved, row, outcome>>
+  /\ IF row[r] # "pending" /\ Break # "a second reconciliation applies again" THEN UNCHANGED <<available, charged, resolved, row, outcome>>
      ELSE IF evidence[r] = "not_started" THEN Resolve(r, 0, "released") /\ UNCHANGED outcome
      ELSE IF used[r] <= hold[r] THEN Resolve(r, used[r], "settled") /\ outcome' = [outcome EXCEPT ![r][Newest(r)] = "completed"]
      ELSE UNCHANGED <<available, charged, resolved, row, outcome>>
-  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, first, last, stopped>>
+  /\ UNCHANGED <<hold, known, lease, worker, supplier, used, evidence, first, last, stopped>>
 
 \* A paid month ends, or a refund has no explanation. A payment or a statement ends the stop. Either can come at any time.
 Billing ==
