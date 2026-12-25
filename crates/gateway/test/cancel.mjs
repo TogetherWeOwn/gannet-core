@@ -260,7 +260,6 @@ export async function t6_silent_renewal(t) {
       lost('stay', 'tc!mute-2', toolcall),
       lost('cancel', 'wait!lost-1', wait),
       lost('cancel', 'stream!lost-2', stream, renewed),
-      // Silent settle and abandon must end within their deadlines instead of waiting without end.
       bounded('st!settle-lost-1', std({ chunks: 2 }), DEADLINE, 7,
         (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'stream_broken',
         { ...PENDING, cause: 'stream_broken' }, { ...reconciled, cause: 'stream_broken' }),
@@ -286,7 +285,6 @@ export async function t6_silent_renewal(t) {
       bounded('all!both-lost-1', std({ chunks: 2 }), 2 * DEADLINE, 13,
         (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'stream_broken' && r.lines.at(-1).status === null,
         expired, { ...reconciled, cause: 'lease_expired' }),
-      // The answers are slow, but come before the deadline, after the lease was stale or at settle/abandon.
       settles('wait!slow-1', std({ hang_ms: 4_200, chunks: 4 })),
       settles('st!settle-slow-1', std({ chunks: 2 })),
       settles('wait', std({ hang_ms: 4_200, chunks: 4 })),
