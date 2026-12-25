@@ -70,7 +70,8 @@ export function startProvider(port, scenarios = new Map(), keys = null) {
       const a = attempts.get(id);
       const evidence = a ? a.evidence() : { state: 'not_received' };
       record({ ev: 'evidence', attempt: id, state: evidence.state, reused });
-      await beforeResponse.get(id)?.();
+      const pause = beforeResponse.get(id);
+      if (typeof pause === 'function') await pause();
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ attempt: id, ...evidence }));
       return;
