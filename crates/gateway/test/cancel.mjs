@@ -199,14 +199,19 @@ export const t6_leave_in_admission = (t) => wrapped(t, 'admission', 'held.js', a
     && last(stays.reply, 'receipt')?.receipt.charged.total === CHARGE, stays.seen);
 });
 
-/// The account object stops answering renewals, and only those (silent.js). The output that finds the lease stale may wait
-/// for one more lease, and then the stream ends. `wait` loses its renewals before a late 200, `stream` after the first one.
+/// The account object stops answering renewals, settle, or abandon (silent.js). A stale-lease renewal waits for one
+/// lease before ending the stream; settle and abandon wait for at most two leases so a silent object never leaves the
+/// client waiting without end.
 export async function t6_silent_renewal(t) {
   const LEASE = 3_000;
+  const DEADLINE = 2 * LEASE;
   const vars = { ...t.rt.vars, FIRST_BYTE_TIMEOUT_MS: '10000' };
   const wait = std({ hang_ms: 4_200, chunks: 200, pause_ms: 100 });
   const stream = std({ chunks: 200, pause_ms: 100 });
+  const toolcall = std({ chunks: 200, pause_ms: 100, tool_call_at: 1, tool_call_delay_ms: 4_800 });
   const expired = { ...PENDING, cause: 'lease_expired' };
+  const settled = { ...PENDING, state: 'settled', cause: null, ledger: 'credit,hold,settle', outcomes: 'completed', debited: CHARGE, held: ZERO, wallet: minus(CREDIT, CHARGE) };
+  const reconciled = { ...PENDING, state: 'settled', ledger: 'credit,hold,pending,settle', outcomes: 'completed', debited: CHARGE, held: ZERO, wallet: minus(CREDIT, CHARGE) };
   await wrapped({ ...t, rt: { ...t.rt, vars } }, 'silent', 'silent.js', async (t) => {
     const renewed = async (request) => {
       const end = () => leaseEnd(t, t.acct(request.replace('!', '-')), request);
@@ -219,31 +224,77 @@ export async function t6_silent_renewal(t) {
       const output = lines.filter((l) => ['accepted', 'chunk', 'tool_call'].includes(l.type));
       const kept = lines.filter((l) => l.type === 'keepalive');
       const close = x.log.find((e) => e.ev === 'close');
-      const waited = end_ts - (output.at(-1)?.recv_ts ?? x.log.find((e) => e.ev === 'chunk').t);
+      const tc = x.log.find((e) => e.ev === 'tool_call');
+      const trigger = scenario === toolcall ? tc.t : (output.at(-1)?.recv_ts ?? x.log.find((e) => e.ev === 'chunk').t);
+      const waited = end_ts - trigger;
+      const keptAfter = scenario === toolcall ? kept.filter((l) => l.recv_ts >= tc.t) : kept;
       t.check(`${what}: the stream ends within a lease of the output that found it stale`, waited < LEASE + 1_000, waited);
       t.check(`${what}: its last line is lease_lost, after few keepalives`, lines.at(-1)?.type === 'stopped' && lines.at(-1).reason === 'lease_lost'
-        && lines.filter((l) => l.type === 'stopped').length === 1 && kept.length <= 4, [kept.length, lines.at(-1)]);
-      t.check(`${what}: there is output only while the stored lease holds`, (scenario === stream) === output.length > 0
-        && output.every((l) => l.g_ts <= x.ends), [output.length, output.at(-1)?.g_ts - x.ends]);
+        && lines.filter((l) => l.type === 'stopped').length === 1 && keptAfter.length <= 4, [keptAfter.length, lines.at(-1)]);
+      t.check(`${what}: there is output only while the stored lease holds`, (scenario !== wait) === output.length > 0
+        && lines.filter((l) => l.type === 'tool_call').length === 0 && output.every((l) => l.g_ts <= x.ends), [output.length, output.at(-1)?.g_ts - x.ends]);
       t.check(`${what}: the supplier is stopped with the stream`, close && Math.abs(close.t - end_ts) < 1_000, close && close.t - end_ts);
       t.check(`${what}: the hold stays without a debit`, isDeepStrictEqual(x.seen, expired), x.seen);
       t.check(`${what}: reconciliation changes nothing`, isDeepStrictEqual(x.after, x.seen), x.after);
     });
-    const settles = (name, scenario) => leaver(t, 'stay', name, scenario).then((x) => {
+    const settles = (name, scenario) => leaver(t, 'stay', name, scenario, () => {}).then((x) => {
       t.check(`${name}: settles once with all its output`, x.seen.state === 'settled' && x.seen.debited === CHARGE && x.seen.ledger === 'credit,hold,settle'
         && x.reply.chunks === scenario['*'].chunks && x.reply.lines.at(-1)?.type === 'receipt', [x.seen, x.reply.lines.at(-1)]);
+    });
+    const bounded = (name, scenario, limit, maxKeepalives, checkReply, seen, after) => leaver(t, 'stay', name, scenario, () => {}).then((x) => {
+      const { lines, end_ts } = x.reply;
+      const trigger = x.log.find((e) => e.ev === 'finish' || e.ev === 'status').t;
+      const waited = end_ts - trigger;
+      const kept = lines.filter((l) => l.type === 'keepalive');
+      t.check(`${name}: ends within the account-call deadline`, waited < limit + 1_500 && kept.length <= maxKeepalives, [waited, kept.length]);
+      t.check(`${name}: sends the bounded fallback reply`, checkReply(x.reply), [x.reply.status, x.reply.lines.at(-1) ?? x.reply.body]);
+      t.check(`${name}: leaves the expected stored state`, isDeepStrictEqual(x.seen, seen), x.seen);
+      t.check(`${name}: reconciles to the expected state`, isDeepStrictEqual(x.after, after), x.after);
     });
     await Promise.all([
       lost('stay', 'wait!lost-1', wait),
       lost('stay', 'wait!mute-1', wait),
       lost('stay', 'stream!lost-2', stream),
       lost('stay', 'stream!mute-2', stream),
+      lost('stay', 'tc!lost-2', toolcall),
+      lost('stay', 'tc!mute-2', toolcall),
       lost('cancel', 'wait!lost-1', wait),
       lost('cancel', 'stream!lost-2', stream, renewed),
-      // The answers are slow, but come before the deadline, after the lease was stale.
+      bounded('st!settle-lost-1', std({ chunks: 2 }), DEADLINE, 7,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'stream_broken',
+        { ...PENDING, cause: 'stream_broken' }, { ...reconciled, cause: 'stream_broken' }),
+      bounded('st!settle-mute-1', std({ chunks: 2 }), DEADLINE, 7,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).status?.state === 'settled',
+        settled, settled),
+      bounded('dup!settle-lost-2', std({ chunks: 2, usage_twice: 'same' }), DEADLINE, 7,
+        (r) => r.status === 200 && last(r, 'receipt')?.receipt.charged.total === CHARGE
+          && r.lines.at(-1)?.type === 'duplicate_usage' && r.lines.at(-1).result === 'rejected' && r.lines.at(-1).status === 504,
+        settled, settled),
+      bounded('ab!abandon-lost-1', std({ chunks: 2, no_usage: true }), DEADLINE, 7,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'missing_usage' && r.lines.at(-1).status === null,
+        expired, { ...reconciled, cause: 'lease_expired' }),
+      bounded('ab!abandon-mute-1', std({ chunks: 2, no_usage: true }), DEADLINE, 7,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'missing_usage' && r.lines.at(-1).status === null,
+        { ...PENDING, cause: 'missing_usage' }, { ...reconciled, cause: 'missing_usage' }),
+      bounded('unc!abandon-lost-1', { '*': { status: 500 } }, DEADLINE, 0,
+        (r) => r.status === 502 && r.body?.type === 'pending' && r.body?.status === null,
+        expired, expired),
+      bounded('unc!abandon-mute-1', { '*': { status: 500 } }, DEADLINE, 0,
+        (r) => r.status === 502 && r.body?.type === 'pending' && r.body?.status === null,
+        { ...PENDING, cause: 'upstream_uncertain' }, { ...PENDING, cause: 'upstream_uncertain' }),
+      bounded('all!both-lost-1', std({ chunks: 2 }), 2 * DEADLINE, 13,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'stream_broken' && r.lines.at(-1).status === null,
+        expired, { ...reconciled, cause: 'lease_expired' }),
       settles('wait!slow-1', std({ hang_ms: 4_200, chunks: 4 })),
+      settles('st!settle-slow-1', std({ chunks: 2 })),
       settles('wait', std({ hang_ms: 4_200, chunks: 4 })),
       settles('stream', std({ chunks: 60, pause_ms: 100 })),
+      bounded('ab!abandon-slow-1', std({ chunks: 2, no_usage: true }), DEADLINE, 3,
+        (r) => r.status === 200 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).status?.cause === 'missing_usage',
+        { ...PENDING, cause: 'missing_usage' }, { ...reconciled, cause: 'missing_usage' }),
+      bounded('unc!abandon-slow-1', { '*': { status: 500 } }, DEADLINE, 0,
+        (r) => r.status === 502 && r.body?.type === 'pending' && r.body?.status?.cause === 'upstream_uncertain',
+        { ...PENDING, cause: 'upstream_uncertain' }, { ...PENDING, cause: 'upstream_uncertain' }),
       leaver(t, 'cancel', 'stream', stream, renewed).then((x) => {
         t.check('a cancel with healthy renewals ends the stream as cancelled without a debit', last(x.reply, 'pending')?.cause === 'cancelled'
           && isDeepStrictEqual(x.seen, { ...PENDING, cause: 'cancelled' }), [x.reply.lines.at(-1), x.seen]);

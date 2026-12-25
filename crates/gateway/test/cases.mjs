@@ -748,13 +748,22 @@ export async function lease_chunk_renewal_control(t) {
 
 export async function stale_completion(t) {
   const acct = t.acct('stale');
-  await fund(t, acct, 'monthly', X);
-  const r = await chat(t.base(), acct, body('stale-1'), { scenario: std({ chunks: 6, pause_ms: 1000, on_close: 'finish' }), fault: 'stall-renewal' });
+  const acctTc = t.acct('staletc');
+  await Promise.all([fund(t, acct, 'monthly', X), fund(t, acctTc, 'monthly', X)]);
+  const [r, rTc] = await Promise.all([
+    chat(t.base(), acct, body('stale-1'), { scenario: std({ chunks: 6, pause_ms: 1000, on_close: 'finish' }), fault: 'stall-renewal' }),
+    chat(t.base(), acctTc, body('staletc-1'), { scenario: std({ chunks: 4, pause_ms: 200, tool_call_at: 1, tool_call_delay_ms: 4_200, on_close: 'finish' }), fault: 'stall-renewal' }),
+  ]);
   t.check('the stalled writer ends with lease_lost and no receipt', last(r, 'stopped')?.reason === 'lease_lost' && !r.lines.some((l) => l.type === 'receipt'), last(r, 'stopped'));
   const ends = leaseEnd(t, acct, 'stale-1');
   t.check('the client gets output while the lease holds, and none after it', r.chunks > 0 && output(r).every((l) => l.g_ts <= ends), output(r).map((l) => [l.type, l.g_ts - ends]));
-  const s = await status(t, acct, 'stale-1');
+  const endsTc = leaseEnd(t, acctTc, 'staletc-1');
+  t.check('a tool call after the lease ended is never forwarded', last(rTc, 'stopped')?.reason === 'lease_lost'
+    && rTc.lines.filter((l) => l.type === 'tool_call').length === 0 && rTc.chunks === 1
+    && output(rTc).every((l) => l.g_ts <= endsTc), [rTc.lines.map((l) => [l.type, l.g_ts - endsTc])]);
+  const [s, sTc] = await Promise.all([status(t, acct, 'stale-1'), status(t, acctTc, 'staletc-1')]);
   pendingChecks(t, s, 'lease_expired', X);
+  pendingChecks(t, sTc, 'lease_expired', X);
   await until(() => t.provider.attempts.get(`${acct}/stale-1#1`)?.evidence().state === 'completed', 5000);
   const rec = await call(t.base(), '/system/reconcile', acct, {});
   const mine = rec.json.find((x) => x.request === 'stale-1');
