@@ -45,6 +45,7 @@ const PER_ROUTE = [
   'probe_int', 'm1_fixtures', 'sequence_past_2_53', 'numeric_wire_rejected', 'last_credit_race', 'gateway_last_credit_race',
   'gateway_vectors', 't3_incremental', 't3_slow_reader', 't3_disconnect', 'abort_signals', 't3_silence_keepalive', 't3_cancel',
   't3_reload_after_settlement', 't3_crash_mid_stream',
+  't6_ledger_names',
   't6_reroute', 't6_all_refuse', 't6_one_replacement', 't6_timeout_then_reconcile', 't6_uncertain_status', 't6_partial_stream',
   't6_tool_call_failure', 't6_missing_usage', 't6_duplicate_usage', 't6_substitution', 't6_client_retry',
   'lease_timer_renewal', 'lease_slow_first_byte', 'lease_chunk_renewal_control', 'stale_completion', 'kill_writer_recover',
