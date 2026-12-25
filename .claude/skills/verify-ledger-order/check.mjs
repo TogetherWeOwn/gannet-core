@@ -2,6 +2,7 @@
 // Checks the order of the ledger's steps with TLC. See SKILL.md.
 //   node .claude/skills/verify-ledger-order/check.mjs              the covered code, the model, and each broken variant
 //   node .claude/skills/verify-ledger-order/check.mjs --confirm    records that the model describes the code as it is now
+//   node .claude/skills/verify-ledger-order/check.mjs --code-only  compares only the covered code, and says nothing about the model
 //   node .claude/skills/verify-ledger-order/check.mjs --stale-ok   only warns when covered code changed, for CI
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -20,6 +21,7 @@ const BREAKS = {
   'the unused part is lost': 'MoneyIsConserved',
   'a hold ignores the balance': 'NeverOverspent',
   'a late worker settles again': 'OneResolution',
+  'a second reconciliation applies again': 'OneResolution',
   'unknown usage is charged in full': 'ChargedForWork',
   'an attempt is recorded after the call': 'ReleasedMeansNoWork',
   'a lost lease returns the money': 'ReleasedMeansNoWork',
@@ -100,10 +102,16 @@ const say = (ok, text) => {
 const stale = changed(record);
 if (stale.length && process.argv.includes('--stale-ok')) console.log(`::warning::The model of the ledger's steps may be out of date. Use the skill verify-ledger-order. Changed: ${stale.join(', ')}`);
 else say(!stale.length, stale.length ? `covered code changed since the last commit of covered.json. Compare it with the model:\n     ${stale.join('\n     ')}` : 'the covered code is what the model was last compared with');
+if (process.argv.includes('--code-only')) process.exit(failed ? 1 : 0);
 const tool = await jar();
 for (const [requests, properties] of [['r1, r2', SAFETY], ['r1', ['NothingIsStranded']]]) {
   const { violated, states, steps } = await tlc(tool, { requests, properties });
   say(!violated, violated ? `${violated} fails: ${steps.join(', ')}` : `true in all ${Number(states.replaceAll(',', '')).toLocaleString('en')} states of requests ${requests}: ${properties.join(', ')}`);
+  // Every later run takes for granted that this one passed. In a model with this fault, a later run may have no end.
+  if (violated) {
+    console.log('     stopped here, so the other checks of the model did not run');
+    process.exit(1);
+  }
 }
 for (const [mistake, property] of Object.entries(BREAKS)) {
   const { violated, steps } = await tlc(tool, { mistake, requests: property === 'NothingIsStranded' ? 'r1' : 'r1, r2', properties: [property] });
