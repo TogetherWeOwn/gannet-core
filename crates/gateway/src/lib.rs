@@ -181,6 +181,20 @@ impl Gate {
         })
     }
 
+    pub async fn call_within<T: Serialize, R: DeserializeOwned>(
+        &self,
+        limit: Duration,
+        op: &str,
+        body: &T,
+    ) -> Option<Result<R, CallError>> {
+        let call = std::pin::pin!(self.call(op, body));
+        let deadline = std::pin::pin!(Delay::from(limit));
+        match select(call, deadline).await {
+            Either::Left((result, _)) => Some(result),
+            Either::Right((_, _)) => None,
+        }
+    }
+
     pub async fn call_text<T: Serialize>(&self, op: &str, body: &T) -> Result<String, CallError> {
         let body = serde_json::to_string(body).map_err(|e| CallError {
             status: 500,
@@ -216,6 +230,10 @@ impl Gate {
             Err(CallError { status, body: text })
         }
     }
+}
+
+pub(crate) fn account_deadline(env: &Env) -> Duration {
+    Duration::from_millis((var_i64(env, "LEASE_MS", 3_000).max(1) as u64).saturating_mul(2))
 }
 
 pub(crate) fn synthetic(env: &Env) -> bool {
@@ -885,8 +903,9 @@ async fn uncertain(
     cause: PendingCause,
     failure: &str,
 ) -> worker::Result<Response> {
-    let status: Result<RequestStatus, _> = gate
-        .call(
+    let status = match gate
+        .call_within::<_, RequestStatus>(
+            account_deadline(&gate.env),
             "abandon",
             &AbandonIn {
                 request: request.clone(),
@@ -896,10 +915,11 @@ async fn uncertain(
                 signal_aborted: (cause == ClientGone).then_some(true),
             },
         )
-        .await;
-    let status = match status {
-        Ok(s) => s,
-        Err(e) => return passthrough(e),
+        .await
+    {
+        Some(Ok(s)) => Some(s),
+        Some(Err(e)) => return passthrough(e),
+        None => None,
     };
     let body = serde_json::json!({ "type": "pending", "status": status });
     let mut response = json(502, &body)?;

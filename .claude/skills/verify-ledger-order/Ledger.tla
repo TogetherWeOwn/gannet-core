@@ -156,7 +156,8 @@ Release(r) ==
      ELSE UNCHANGED <<available, charged, resolved, row, first, last>>
   /\ UNCHANGED <<hold, known, lease, outcome, supplier, used, evidence, stopped>>
 
-\* settle: usage above the hold is refused, and the request becomes pending.
+\* settle: usage above the hold is refused, and the request becomes pending. A lost or timed-out reply leaves the
+\* Worker uncertain even after the settlement commits, so it still calls abandon.
 Settle(r) ==
   /\ worker[r] = "has usage"
   /\ IF Live(r) \/ (Break = "a late worker settles again" /\ row[r] # "active")
@@ -164,14 +165,16 @@ Settle(r) ==
           THEN /\ outcome' = [outcome EXCEPT ![r][Newest(r)] = "completed"]
                /\ IF Break = "a settlement is two writes"
                   THEN Resolve(r, used[r], row[r]) /\ worker' = [worker EXCEPT ![r] = "half settled"] /\ UNCHANGED <<first, last>>
-                  ELSE Resolve(r, used[r], "settled") /\ worker' = [worker EXCEPT ![r] = "gone"] /\ Answer(r, "settled")
+                  ELSE /\ Resolve(r, used[r], "settled")
+                       /\ \/ worker' = [worker EXCEPT ![r] = "gone"] /\ Answer(r, "settled")
+                          \/ worker' = [worker EXCEPT ![r] = "uncertain"] /\ UNCHANGED <<first, last>>
           ELSE worker' = [worker EXCEPT ![r] = "uncertain"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
      ELSE worker' = [worker EXCEPT ![r] = "gone"] /\ UNCHANGED <<available, charged, resolved, row, outcome, first, last>>
   /\ UNCHANGED <<hold, known, lease, supplier, used, evidence, stopped>>
 
-\* settle for a request that the client cancelled. Any request may be: the model does not follow who cancels.
+\* settle for a cancelled request, or a settle call that timed out before reaching the object.
 SettleCancelled(r) ==
-  /\ worker[r] = "has usage" /\ Live(r)
+  /\ worker[r] = "has usage"
   /\ worker' = [worker EXCEPT ![r] = "uncertain"]
   /\ UNCHANGED <<available, hold, charged, resolved, row, known, lease, outcome, supplier, used, evidence, first, last, stopped>>
 
@@ -188,7 +191,7 @@ ToPending(r) ==
 Abandon(r) ==
   /\ worker[r] = "uncertain"
   /\ worker' = [worker EXCEPT ![r] = "gone"]
-  /\ IF row[r] = "active" THEN ToPending(r) /\ Answer(r, "pending") ELSE UNCHANGED <<row, outcome, first, last>>
+  /\ IF row[r] = "active" \/ Break = "abandon overwrites a settled row" THEN ToPending(r) /\ Answer(r, "pending") ELSE UNCHANGED <<row, outcome, first, last>>
   /\ UNCHANGED <<available, hold, charged, resolved, known, lease, supplier, used, evidence, stopped>>
 
 \* The invocation, or the whole object, dies between two steps. A lost answer is the same.

@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of seventeen mistakes, put into the model one at a time, breaks its property.
+3. Each of eighteen mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 

@@ -55,9 +55,11 @@ const ERRORS = {
     [ACCOUNT, '            vec![int(window_now - WINDOW_MS)],', '            vec![int(window_now - WINDOW_MS), int(i64::from($P))],']],
   'an account cap ignores open holds': [[ACCESS, 'AS spent FROM spend WHERE period = ?1",\n            vec![period.into()],', "AS spent FROM spend WHERE period = ?1 AND (CAST(?2 AS INTEGER) = 0 OR state = 'closed')\",\n            vec![period.into(), int(i64::from($P))],"]],
   'a client that left is forgotten': [[RELAY, '            End::Settled => {}\n', '$0            End::Pending(_) if $P && self.shared.client_gone.get() => {}\n']],
+  'output is sent after the lease ended': [[RELAY, '            if !renewer.holds_lease().await {\n', '            if !$P && !renewer.holds_lease().await {\n']],
   'a refusal is stored too late': [[LIB, '    gate.call::<_, serde_json::Value>("attempt/refused"', `    if $P { ${SLOW} }\n$0`]],
-  'an unclear answer is stored too late': [[LIB, '    let status: Result<RequestStatus, _> = gate\n        .call(\n            "abandon"', `    if $P { ${SLOW} }\n$0`]],
-  'a client that left is stored too late': [[RELAY, '                let status: Result<RequestStatus, _> = self\n                    .gate\n                    .call(\n                        "abandon"', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
+  'an unclear answer is stored too late': [[LIB, '    let status = match gate\n        .call_within::<_, RequestStatus>(\n            account_deadline(&gate.env),\n            "abandon",', `    if $P { ${SLOW} }\n$0`]],
+  'a client that left is stored too late': [[RELAY, '                let status: Option<RequestStatus> = self\n                    .gate\n                    .call_within(\n                        account_deadline(&self.gate.env),\n                        "abandon",', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
+  'a second usage that got no answer counts as refused': [[RELAY, 'status: Some(e.status),', 'status: Some(if $P { 504 } else { e.status }),']],
 };
 /// The drill `test/billing-stop.mjs` has to catch these. Three change the same condition and keep its text for the next. 'a stop comes before the first answer' adds that text a second time, so it comes after them.
 const NEW = 'matches!(entry.kind, Kind::Hold | Kind::Deny)';

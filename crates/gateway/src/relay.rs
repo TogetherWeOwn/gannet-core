@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use futures_channel::mpsc;
 use futures_util::future::{Either, select};
-use futures_util::{SinkExt, Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use gannet_core::catalog::Usage;
 use gannet_core::receipt::{Receipt, RequestKey};
 use serde::Deserialize;
@@ -24,7 +24,7 @@ use worker::{Context, Delay, Response};
 
 use crate::account::{AbandonIn, Lease, PendingCause, Renewed, RequestStatus, SettleIn};
 use crate::limits::Band;
-use crate::{Faults, Gate, Route, var_i64};
+use crate::{Faults, Gate, Route, account_deadline, var_i64};
 
 pub struct Start {
     pub gate: Gate,
@@ -149,7 +149,7 @@ pub fn start(s: Start) -> worker::Result<Response> {
         shared: shared.clone(),
         renewer,
         renew_on_chunks: s.faults.renew_on_chunks,
-        tx,
+        out: sink::StreamSink::new(tx, shared.clone()),
     };
     s.ctx.wait_until(driver.run(s.upstream, s.hold));
     let out = Out {
@@ -246,7 +246,7 @@ struct Driver {
     shared: Rc<Shared>,
     renewer: Renewer,
     renew_on_chunks: bool,
-    tx: mpsc::Sender<Vec<u8>>,
+    out: sink::StreamSink,
 }
 
 enum End {
@@ -255,39 +255,151 @@ enum End {
     LeaseLost,
 }
 
+fn broken(s: &Shared) -> End {
+    if s.lease_lost.get() {
+        End::LeaseLost
+    } else if s.client_gone.get() {
+        End::Pending(PendingCause::ClientGone)
+    } else if s.cancel.get() {
+        End::Pending(PendingCause::Cancelled)
+    } else {
+        End::Pending(PendingCause::StreamBroken)
+    }
+}
+
+mod sink {
+    use std::rc::Rc;
+
+    use futures_channel::mpsc;
+    use futures_util::SinkExt;
+    use gannet_core::int::SafeUint;
+    use gannet_core::receipt::{Receipt, RequestKey};
+    use serde::Serialize;
+
+    use super::{End, Renewer, Shared, broken, now};
+    use crate::account::{PendingCause, RequestStatus};
+    use crate::limits::Band;
+
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub(super) enum OutputLine<'a> {
+        Accepted {
+            request: &'a RequestKey,
+            attempt: &'a str,
+            route: &'a str,
+            band: Band,
+            hold: &'a Receipt,
+        },
+        Chunk {
+            attempt: &'a str,
+            seq: u64,
+            p_ts: Option<f64>,
+            data: serde_json::Value,
+        },
+        ToolCall {
+            attempt: &'a str,
+            id: String,
+            name: serde_json::Value,
+            arguments: serde_json::Value,
+        },
+    }
+
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub(super) enum ControlLine<'a> {
+        Stopped {
+            reason: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expected: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            got: Option<&'a str>,
+        },
+        Pending {
+            cause: PendingCause,
+            status: Option<RequestStatus>,
+        },
+        Receipt {
+            receipt: Receipt,
+        },
+        DuplicateUsage {
+            result: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sequence: Option<SafeUint>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            status: Option<u16>,
+        },
+    }
+
+    #[derive(Serialize)]
+    struct Stamped<T> {
+        #[serde(flatten)]
+        event: T,
+        g_ts: f64,
+    }
+
+    pub(super) fn encode<T: Serialize>(event: T, g_ts: f64) -> Vec<u8> {
+        let mut bytes =
+            serde_json::to_vec(&Stamped { event, g_ts }).expect("a stream event always serializes");
+        bytes.push(b'\n');
+        bytes
+    }
+
+    pub(super) struct StreamSink {
+        tx: mpsc::Sender<Vec<u8>>,
+        shared: Rc<Shared>,
+    }
+
+    impl StreamSink {
+        pub(super) fn new(tx: mpsc::Sender<Vec<u8>>, shared: Rc<Shared>) -> Self {
+            Self { tx, shared }
+        }
+
+        async fn send(&mut self, bytes: Vec<u8>) -> bool {
+            if self.tx.send(bytes).await.is_err() {
+                self.shared.stop(&self.shared.client_gone);
+                return false;
+            }
+            true
+        }
+
+        pub(super) async fn forward(
+            &mut self,
+            renewer: &Renewer,
+            output: OutputLine<'_>,
+        ) -> Result<(), End> {
+            if !renewer.holds_lease().await {
+                return Err(broken(&self.shared));
+            }
+            if !self.send(encode(output, now())).await {
+                return Err(End::Pending(PendingCause::ClientGone));
+            }
+            Ok(())
+        }
+
+        pub(super) async fn control(&mut self, event: ControlLine<'_>) -> bool {
+            self.send(encode(event, now())).await
+        }
+
+        pub(super) fn close(&mut self) {
+            self.tx.close_channel();
+        }
+    }
+}
+
+use sink::{ControlLine, OutputLine};
+
 impl Driver {
-    async fn send(&mut self, bytes: Vec<u8>) -> bool {
-        if self.tx.send(bytes).await.is_err() {
-            self.shared.stop(&self.shared.client_gone);
-            return false;
-        }
-        true
-    }
-
-    /// Sends output, but never from a request that can no longer be settled.
-    async fn forward(&mut self, output: Vec<u8>) -> Result<(), End> {
-        if !self.renewer.holds_lease().await {
-            return Err(self.broken());
-        }
-        if !self.send(output).await {
-            return Err(End::Pending(PendingCause::ClientGone));
-        }
-        Ok(())
-    }
-
     async fn run(mut self, mut upstream: Response, hold: Receipt) {
-        let accepted = line(serde_json::json!({
-            "type": "accepted",
-            "request": self.request,
-            "attempt": self.attempt,
-            "route": self.route.id,
-            "band": self.band,
-            "hold": hold,
-            "g_ts": now(),
-        }));
+        let accepted = OutputLine::Accepted {
+            request: &self.request,
+            attempt: &self.attempt,
+            route: &self.route.id,
+            band: self.band,
+            hold: &hold,
+        };
         let end = match upstream.stream() {
             Err(_) => End::Pending(PendingCause::StreamBroken),
-            Ok(body) => match self.forward(accepted).await {
+            Ok(body) => match self.out.forward(&self.renewer, accepted).await {
                 Ok(()) => self.pump(body).await,
                 Err(end) => end,
             },
@@ -295,15 +407,19 @@ impl Driver {
         match end {
             End::Settled => {}
             End::LeaseLost => {
-                let stopped = line(
-                    serde_json::json!({ "type": "stopped", "reason": "lease_lost", "g_ts": now() }),
-                );
-                self.send(stopped).await;
+                self.out
+                    .control(ControlLine::Stopped {
+                        reason: "lease_lost",
+                        expected: None,
+                        got: None,
+                    })
+                    .await;
             }
             End::Pending(cause) => {
-                let status: Result<RequestStatus, _> = self
+                let status: Option<RequestStatus> = self
                     .gate
-                    .call(
+                    .call_within(
+                        account_deadline(&self.gate.env),
                         "abandon",
                         &AbandonIn {
                             request: self.request.clone(),
@@ -313,20 +429,17 @@ impl Driver {
                             signal_aborted: self.shared.signal_at_detection.get(),
                         },
                     )
-                    .await;
+                    .await
+                    .and_then(Result::ok);
                 if !self.shared.client_gone.get() {
-                    let pending = line(serde_json::json!({
-                        "type": "pending",
-                        "cause": cause,
-                        "status": status.ok(),
-                        "g_ts": now(),
-                    }));
-                    self.send(pending).await;
+                    self.out
+                        .control(ControlLine::Pending { cause, status })
+                        .await;
                 }
             }
         }
         self.shared.finished.set(true);
-        self.tx.close_channel();
+        self.out.close();
     }
 
     async fn pump(&mut self, mut body: worker::ByteStream) -> End {
@@ -360,11 +473,13 @@ impl Driver {
                         if model != self.route.model {
                             return self.substituted(&model).await;
                         }
-                        let forwarded = line(serde_json::json!({
-                            "type": "chunk", "attempt": self.attempt, "seq": seq,
-                            "p_ts": p_ts, "g_ts": now(), "data": data,
-                        }));
-                        if let Err(end) = self.forward(forwarded).await {
+                        let chunk = OutputLine::Chunk {
+                            attempt: &self.attempt,
+                            seq,
+                            p_ts,
+                            data,
+                        };
+                        if let Err(end) = self.out.forward(&self.renewer, chunk).await {
                             return end;
                         }
                         self.shared.forwarded.set(self.shared.forwarded.get() + 1);
@@ -381,11 +496,13 @@ impl Driver {
                         if model != self.route.model {
                             return self.substituted(&model).await;
                         }
-                        let forwarded = line(serde_json::json!({
-                            "type": "tool_call", "attempt": self.attempt, "id": id,
-                            "name": name, "arguments": arguments, "g_ts": now(),
-                        }));
-                        if let Err(end) = self.forward(forwarded).await {
+                        let tool_call = OutputLine::ToolCall {
+                            attempt: &self.attempt,
+                            id,
+                            name,
+                            arguments,
+                        };
+                        if let Err(end) = self.out.forward(&self.renewer, tool_call).await {
                             return end;
                         }
                         self.shared.forwarded.set(self.shared.forwarded.get() + 1);
@@ -427,54 +544,62 @@ impl Driver {
         let Some(mut input) = first else {
             return End::Pending(PendingCause::MissingUsage);
         };
-        let receipt = match self.gate.call::<_, Receipt>("settle", &input).await {
-            Ok(r) => r,
-            Err(e) if e.is("cancelled") => return End::Pending(PendingCause::Cancelled),
-            Err(e) if e.status == 409 => {
+        let deadline = account_deadline(&self.gate.env);
+        let receipt = match self
+            .gate
+            .call_within::<_, Receipt>(deadline, "settle", &input)
+            .await
+        {
+            Some(Ok(r)) => r,
+            Some(Err(e)) if e.is("cancelled") => return End::Pending(PendingCause::Cancelled),
+            Some(Err(e)) if e.status == 409 => {
                 self.shared.stop(&self.shared.lease_lost);
                 return End::LeaseLost;
             }
-            Err(_) => return End::Pending(PendingCause::StreamBroken),
+            Some(Err(_)) | None => return End::Pending(PendingCause::StreamBroken),
         };
-        let out = serde_json::json!({ "type": "receipt", "receipt": receipt, "g_ts": now() });
-        self.send(line(out)).await;
+        self.out.control(ControlLine::Receipt { receipt }).await;
         for usage in [repeated, conflict].into_iter().flatten() {
             input.usage = usage;
-            let out = match self.gate.call::<_, Receipt>("settle", &input).await {
-                Ok(r) => serde_json::json!({
-                    "type": "duplicate_usage", "result": "original_receipt",
-                    "sequence": r.sequence, "g_ts": now(),
-                }),
-                Err(e) => serde_json::json!({
-                    "type": "duplicate_usage", "result": "rejected",
-                    "status": e.status, "g_ts": now(),
-                }),
+            let event = match self
+                .gate
+                .call_within::<_, Receipt>(deadline, "settle", &input)
+                .await
+            {
+                Some(Ok(r)) => ControlLine::DuplicateUsage {
+                    result: "original_receipt",
+                    sequence: Some(r.sequence),
+                    status: None,
+                },
+                Some(Err(e)) => ControlLine::DuplicateUsage {
+                    result: "rejected",
+                    sequence: None,
+                    status: Some(e.status),
+                },
+                None => ControlLine::DuplicateUsage {
+                    result: "rejected",
+                    sequence: None,
+                    status: Some(504),
+                },
             };
-            self.send(line(out)).await;
+            self.out.control(event).await;
         }
         End::Settled
     }
 
     fn broken(&self) -> End {
-        let s = &self.shared;
-        if s.lease_lost.get() {
-            End::LeaseLost
-        } else if s.client_gone.get() {
-            End::Pending(PendingCause::ClientGone)
-        } else if s.cancel.get() {
-            End::Pending(PendingCause::Cancelled)
-        } else {
-            End::Pending(PendingCause::StreamBroken)
-        }
+        broken(&self.shared)
     }
 
     async fn substituted(&mut self, model: &str) -> End {
         self.shared.controller.abort();
-        let stopped = line(serde_json::json!({
-            "type": "stopped", "reason": "substitution",
-            "expected": self.route.model, "got": model, "g_ts": now(),
-        }));
-        self.send(stopped).await;
+        self.out
+            .control(ControlLine::Stopped {
+                reason: "substitution",
+                expected: Some(&self.route.model),
+                got: Some(model),
+            })
+            .await;
         End::Pending(PendingCause::Substitution)
     }
 }
@@ -520,5 +645,110 @@ impl Drop for Out {
         if !self.shared.finished.get() {
             self.shared.stop(&self.shared.client_gone);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sink::{ControlLine, OutputLine, encode};
+    use crate::account::PendingCause;
+    use gannet_core::int::SafeUint;
+
+    #[test]
+    fn stream_lines_keep_wire_format() {
+        let chunk: serde_json::Value = serde_json::from_slice(&encode(
+            OutputLine::Chunk {
+                attempt: "r1#1",
+                seq: 1,
+                p_ts: Some(12.5),
+                data: serde_json::json!("hi"),
+            },
+            99.0,
+        ))
+        .expect("valid json");
+        assert_eq!(
+            chunk,
+            serde_json::json!({
+                "type": "chunk",
+                "attempt": "r1#1",
+                "seq": 1,
+                "p_ts": 12.5,
+                "data": "hi",
+                "g_ts": 99.0,
+            })
+        );
+
+        let tool: serde_json::Value = serde_json::from_slice(&encode(
+            OutputLine::ToolCall {
+                attempt: "r1#1",
+                id: "c1".into(),
+                name: serde_json::json!("lookup"),
+                arguments: serde_json::json!({ "q": "a" }),
+            },
+            100.0,
+        ))
+        .expect("valid json");
+        assert_eq!(
+            tool,
+            serde_json::json!({
+                "type": "tool_call",
+                "attempt": "r1#1",
+                "id": "c1",
+                "name": "lookup",
+                "arguments": { "q": "a" },
+                "g_ts": 100.0,
+            })
+        );
+
+        let stopped: serde_json::Value = serde_json::from_slice(&encode(
+            ControlLine::Stopped {
+                reason: "lease_lost",
+                expected: None,
+                got: None,
+            },
+            101.0,
+        ))
+        .expect("valid json");
+        assert_eq!(
+            stopped,
+            serde_json::json!({ "type": "stopped", "reason": "lease_lost", "g_ts": 101.0 })
+        );
+
+        let pending: serde_json::Value = serde_json::from_slice(&encode(
+            ControlLine::Pending {
+                cause: PendingCause::MissingUsage,
+                status: None,
+            },
+            102.0,
+        ))
+        .expect("valid json");
+        assert_eq!(
+            pending,
+            serde_json::json!({
+                "type": "pending",
+                "cause": "missing_usage",
+                "status": null,
+                "g_ts": 102.0,
+            })
+        );
+
+        let dup: serde_json::Value = serde_json::from_slice(&encode(
+            ControlLine::DuplicateUsage {
+                result: "original_receipt",
+                sequence: Some(SafeUint::try_from(7_i64).expect("safe")),
+                status: None,
+            },
+            103.0,
+        ))
+        .expect("valid json");
+        assert_eq!(
+            dup,
+            serde_json::json!({
+                "type": "duplicate_usage",
+                "result": "original_receipt",
+                "sequence": 7,
+                "g_ts": 103.0,
+            })
+        );
     }
 }

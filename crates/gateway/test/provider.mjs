@@ -2,7 +2,7 @@
 // the client's x-synthetic-scenario header: {"<route>": {...}, "*": {...}}.
 //
 // Scenario keys: reject, body_ms (the refusal's body follows its head this much later), status, hang_ms, chunks, pause_ms, gaps {seq: ms}, bytes,
-// tool_call_at, die_after, model, usage {input, output, cached}, usage_twice
+// tool_call_at, tool_call_delay_ms, die_after, model, usage {input, output, cached}, usage_twice
 // ("same" | "different" | "truncated"), usage_model and duplicate_model (null omits the field),
 // no_usage, usage_ms (the usage follows the last chunk this much later), drop_before_start, on_close ("stop" | "finish"), pool {key, rpm}: the
 // routes naming one key share a quota that accepts at most rpm calls per rolling 60 s.
@@ -173,6 +173,8 @@ export function startProvider(port, scenarios = new Map(), keys = null) {
       record({ ev: 'chunk', route, attempt, seq, p_ts });
       await write({ type: 'chunk', seq, model, p_ts, data: answered ? answered.piece(seq) : pad });
       if (s.tool_call_at === seq) {
+        if (s.tool_call_delay_ms) await sleep(s.tool_call_delay_ms);
+        if (state.closed && s.on_close !== 'finish') return;
         record({ ev: 'tool_call', route, attempt, id: `call-${attempt}-1` });
         await write({ type: 'tool_call', id: `call-${attempt}-1`, model, name: 'lookup', arguments: { q: 'synthetic' } });
       }
