@@ -1402,7 +1402,10 @@ async function gated(makeOwner) {
       for (const r of [await rt.user(account, '/v1/balance', undefined, 503), await hold(account, 'closed', 503), await rt.system(account, 'billing/report', {}, 503)]) assert.equal(r.error, 'not_migrated', why);
       await assert.rejects(
         rt.owner(account, makeOwner)({ op: 'view' }),
-        err => err instanceof Error && (err.message === 'view HTTP 503' || err.message === 'Owner billing unavailable.'),
+        err => err instanceof Error && (
+          err.message === 'Owner billing unavailable.'
+          || (err.code === 'ERR_ASSERTION' && err.actual === 503 && err.expected === 200 && /^view HTTP 503(?:\n|$)/.test(err.message))
+        ),
         why,
       );
     }
