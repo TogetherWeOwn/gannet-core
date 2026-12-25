@@ -946,6 +946,10 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             Err(e) => return passthrough(e),
         };
     let routes = routes(&gate.env)?;
+    let limit = Duration::from_millis(var_i64(&gate.env, "FIRST_BYTE_TIMEOUT_MS", 10_000) as u64);
+    // Routes that gave no answer in time. This run asks them nothing more, or each of their
+    // requests would keep the ones after it waiting.
+    let mut silent = Vec::new();
     let mut results = Vec::new();
     for item in pending {
         let mut completed = Vec::new();
@@ -966,20 +970,33 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             else {
                 continue;
             };
+            if silent.contains(&&route.id) {
+                continue;
+            }
             // Attempt IDs contain '#': unencoded, the supplier would be asked about the request.
             let mut url = Url::parse(&format!("{}/evidence", route.url))?;
             let asked = supplier_attempt(&gate.account, &a.attempt);
             url.query_pairs_mut().append_pair("attempt", &asked);
             let init = supplier_init(&gate.env, route, Method::Get)?;
             let ask = Request::new_with_init(url.as_str(), &init)?;
-            let Ok(mut resp) = Fetch::Request(ask).send().await else {
-                continue;
-            };
-            if resp.status_code() != 200 {
-                continue;
-            }
-            let Ok(text) = resp.text().await else {
-                continue;
+            let controller = web_sys::AbortController::new().map_err(worker::Error::from)?;
+            let signal = AbortSignal::from(controller.signal());
+            let ask = Fetch::Request(ask);
+            let answer = std::pin::pin!(async {
+                let mut resp = ask.send_with_signal(&signal).await.ok()?;
+                if resp.status_code() != 200 {
+                    return None;
+                }
+                resp.text().await.ok()
+            });
+            let text = match select(answer, std::pin::pin!(Delay::from(limit))).await {
+                Either::Left((Some(text), _)) => text,
+                Either::Left((None, _)) => continue,
+                Either::Right(_) => {
+                    controller.abort();
+                    silent.push(&route.id);
+                    continue;
+                }
             };
             let Ok(v) = serde_json::from_str::<SupplierEvidence>(&text) else {
                 continue;

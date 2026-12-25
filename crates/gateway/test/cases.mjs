@@ -568,6 +568,37 @@ export async function t6_timeout_then_reconcile(t) {
   t.check('one stored settlement', settleRows(await state(t, acct)) === 1, null);
 }
 
+/// A supplier that takes the evidence question and never answers must not keep the money of requests at other suppliers.
+export async function t6_silent_evidence(t) {
+  const acct = t.acct('silentev');
+  await fund(t, acct, 'monthly', X);
+  const lost = std({ chunks: 2, no_usage: true });
+  for (const request of ['ev-1', 'ev-2']) await chat(t.base(), acct, body(request), { scenario: lost });
+  await chat(t.base(), acct, body('ev-3'), { scenario: { ...lost, 'syn-a': { reject: true } } });
+  const states = () => Promise.all(['ev-1', 'ev-2', 'ev-3'].map(async (request) => (await status(t, acct, request)).state));
+  t.check('three requests wait for evidence, the last one at another supplier', (await states()).join() === 'pending,pending,pending', await states());
+
+  const from = t.provider.log.length;
+  const answers = Promise.withResolvers();
+  const silent = ['ev-1#1', 'ev-2#1'].map((attempt) => `${acct}/${attempt}`);
+  for (const id of silent) t.provider.beforeResponse.set(id, () => answers.promise);
+  try {
+    const rec = await call(t.base(), '/system/reconcile', acct, {}).catch((e) => ({ error: String(e) }));
+    t.check('reconciliation ends although one supplier is silent', rec.status === 200, rec.error ?? rec.text);
+    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence').map(att);
+    t.check('it waits for the silent supplier once', asked.join() === 'ev-1#1,ev-3#2', asked);
+    t.check('the request at the other supplier is settled, the others stay pending', (await states()).join() === 'pending,pending,settled', await states());
+    const { balance } = await state(t, acct);
+    t.check('one charge, and only the holds without evidence remain', balance.held === usd(2n * pico(HOLD)) && balance.spendable === minus(X, HOLD, HOLD, CHARGE), balance);
+  } finally {
+    for (const id of silent) t.provider.beforeResponse.delete(id);
+    answers.resolve();
+  }
+  await call(t.base(), '/system/reconcile', acct, {});
+  const after = await state(t, acct);
+  t.check('once the supplier answers again, the others settle too', settleRows(after) === 3 && after.balance.held === ZERO && after.balance.spendable === minus(X, CHARGE, CHARGE, CHARGE), after.balance);
+}
+
 export async function t6_uncertain_status(t) {
   const a = await uncertain(t, 'u500', { 'syn-a': { status: 500 } }, 502);
   pendingChecks(t, a.s, 'upstream_uncertain', X);

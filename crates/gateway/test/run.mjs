@@ -47,6 +47,7 @@ const PER_ROUTE = [
   't3_reload_after_settlement', 't3_crash_mid_stream',
   't6_reroute', 't6_all_refuse', 't6_one_replacement', 't6_timeout_then_reconcile', 't6_uncertain_status', 't6_partial_stream',
   't6_tool_call_failure', 't6_missing_usage', 't6_duplicate_usage', 't6_substitution', 't6_client_retry',
+  't6_silent_evidence',
   'lease_timer_renewal', 'lease_slow_first_byte', 'lease_chunk_renewal_control', 'stale_completion', 'kill_writer_recover',
   'streams_third_refused',
   't7_twenty_bands', 't7_clock_boundaries', 't7_tokens', 't7_wallet_and_disabled', 't7_plan_change',
