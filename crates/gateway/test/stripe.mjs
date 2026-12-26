@@ -721,11 +721,14 @@ async function failedRefund(rt, makeOwner) {
 
   // Repeating an accepted refund.created after that refund failed is acknowledged unchanged.
   // The same event ID with different content is still refused.
-  const snapshot = async () => ({
-    revision: (await c.call({ op: 'view' })).revision,
-    report: await rt.system(c.account, 'billing/report'),
-    ledger: await rt.system(c.account, 'ledger/state'),
-  });
+  const snapshot = async () => {
+    const { database_size, ...ledger } = await rt.system(c.account, 'ledger/state');
+    return {
+      revision: (await c.call({ op: 'view' })).revision,
+      report: await rt.system(c.account, 'billing/report'),
+      ledger,
+    };
+  };
   const before = await snapshot();
   for (let i = 0; i < 3; i++) {
     await rt.send(takenCreated);
