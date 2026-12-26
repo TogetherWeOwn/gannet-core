@@ -15,6 +15,7 @@
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `invalid_json`, `invalid_prompt` | The body breaks a rule above. The detail gives a position and never repeats the body. |
+| 400 | `invalid_request` | The request ID is a name that the ledger gives its own entries: `pending:`, `settle:`, `release:` or `reconcile:` and 32 hex digits. |
 | 400 | `unknown_model` | The catalog has no such model. |
 | 401 | `unauthenticated` | The key is missing or wrong. |
 | 402 | (a denied receipt) | The balance does not cover the bound. |

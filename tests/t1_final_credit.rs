@@ -343,23 +343,23 @@ fn accounts_are_isolated() {
 fn second_writer_waits_then_fails_busy() {
     let t = TestStore::new("second_writer_waits_then_fails_busy");
     let impatient = at(t.dir(), Duration::from_millis(100));
+    let assert_busy = || match impatient.open(&acct("acct_a")) {
+        Err(OpenError::WriterBusy) => {}
+        Err(err) => panic!("expected WriterBusy, got {err:?}"),
+        Ok(_) => panic!("a second writer opened acct_a"),
+    };
+
     let created = t.open("acct_a");
-    let second = impatient.open(&acct("acct_a"));
-    assert!(
-        matches!(second, Err(OpenError::WriterBusy)),
-        "{:?}",
-        second.err()
-    );
+    assert_busy();
     drop(created);
+
     let reopened = t.open("acct_a");
-    let second = impatient.open(&acct("acct_a"));
-    assert!(
-        matches!(second, Err(OpenError::WriterBusy)),
-        "{:?}",
-        second.err()
-    );
+    assert_busy();
     drop(reopened);
-    assert!(impatient.open(&acct("acct_a")).is_ok());
+
+    let retry = impatient.open(&acct("acct_a")).unwrap();
+    assert_busy();
+    drop(retry);
 }
 
 const CRASH_DIR: &str = "GANNET_CRASH_DIR";
