@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use gannet_core::catalog::{Catalog, Item, MachineSize, PRICE_VERSION, Usage};
+use gannet_core::catalog::{
+    Catalog, Item, Line, MachineSize, Meter, PRICE_VERSION, Per, PriceError, Usage,
+};
 use gannet_core::int::MAX_SAFE;
 use gannet_core::ledger::{Correction, Credit, Hold, Ledger, LedgerError, OpenError, Source};
 use gannet_core::money::Amount;
@@ -100,6 +102,31 @@ fn one_call_costs_the_same_every_time() {
         tokens(0, 0, 1),
     );
     assert_eq!(charged(&cached).total.to_string(), "0.000000004800");
+
+    for (quantity, safe) in [
+        (9_007_199_254_740_991, true),
+        (9_007_199_254_740_992, false),
+    ] {
+        let priced = Line::price(
+            Meter::CachedTokens,
+            quantity,
+            usd("0.000000000001"),
+            Per::MillionTokens,
+        );
+        if safe {
+            let wire = serde_json::to_value(priced.unwrap()).unwrap();
+            assert_eq!(
+                wire["quantity"],
+                serde_json::json!(9_007_199_254_740_991_u64)
+            );
+            assert_eq!(wire["amount"], "0.009007199254");
+        } else {
+            assert!(
+                matches!(priced, Err(PriceError::UnsafeInteger(_))),
+                "{quantity}: {priced:?}"
+            );
+        }
+    }
 }
 
 #[test]
