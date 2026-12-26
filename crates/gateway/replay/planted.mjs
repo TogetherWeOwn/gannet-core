@@ -121,11 +121,14 @@ const wrongCharge = ({ differences: [first, ...rest] = [] }) => /\.charged\.\w+$
 
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
+  const file = path.join(out, 'report.json');
+  // Each try needs a report of its own.
+  fs.rmSync(file, { force: true });
   const began = performance.now();
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(import.meta.dirname, 'replay.mjs'), '--requests', opt.requests, '--each', '100', '--shards', '4', '--port', String(25000 + lane * 20), '--build', built(dir), '--out', out, ...args], { stdio: 'ignore' });
     child.on('exit', (code) => {
-      const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
+      const report = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { failed: 1, count: {}, differences: [] };
       const [first] = report.differences;
       const stood = !report.failed && !!report.count['standstills in ms'];
       // Such a run proves nothing about the ledger, except by a wrong charge.
