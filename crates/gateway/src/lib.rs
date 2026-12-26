@@ -22,12 +22,13 @@ mod system;
 mod web;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::time::Duration;
 
 use futures_channel::oneshot;
 use futures_util::StreamExt;
-use futures_util::future::{Either, select};
+use futures_util::future::{Either, join_all, select};
 use gannet_core::access::policy::Refusal;
 use gannet_core::access::{AccessError, ApiKey};
 use gannet_core::catalog::{Catalog, Usage};
@@ -44,7 +45,7 @@ use worker::{
 
 pub use account::Account;
 use account::{
-    AbandonIn, AttemptIn, AttemptRef, Evidence, Fail, Lease,
+    AbandonIn, AttemptIn, AttemptRef, AttemptView, Evidence, Fail, Lease,
     PendingCause::{self, ClientGone, UpstreamUncertain},
     PendingItem, ReconcileIn, Reconciled, Renewed, RequestRef, RequestStatus, ReserveIn, Reserved,
     json, var_i64,
@@ -937,6 +938,10 @@ fn supplier_request(
     Request::new_with_init(&format!("{}/v1/stream", route.url), &init)
 }
 
+/// How many pending requests one reconciliation asks about at once. Cloudflare lets a Worker wait
+/// for the response headers of six connections.
+const EVIDENCE_AT_ONCE: usize = 6;
+
 /// Asks each supplier for its own record of every attempt on a pending request and
 /// applies the result once. Partial or conflicting evidence stays pending.
 async fn reconcile(gate: Gate) -> worker::Result<Response> {
@@ -946,8 +951,13 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             Err(e) => return passthrough(e),
         };
     let routes = routes(&gate.env)?;
-    let mut results = Vec::new();
-    for item in pending {
+    // No client waits for this answer, so it may take longer than the first byte of a stream.
+    let limit = Duration::from_millis(
+        (var_i64(&gate.env, "FIRST_BYTE_TIMEOUT_MS", 10_000).max(1) as u64).saturating_mul(2),
+    );
+    let (gate, routes) = (&gate, &routes);
+    let ask = |item: PendingItem| async move {
+        let mut unanswered = Vec::new();
         let mut completed = Vec::new();
         let mut no_work = 0;
         let mut stopped = 0;
@@ -972,14 +982,24 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             url.query_pairs_mut().append_pair("attempt", &asked);
             let init = supplier_init(&gate.env, route, Method::Get)?;
             let ask = Request::new_with_init(url.as_str(), &init)?;
-            let Ok(mut resp) = Fetch::Request(ask).send().await else {
-                continue;
-            };
-            if resp.status_code() != 200 {
-                continue;
-            }
-            let Ok(text) = resp.text().await else {
-                continue;
+            let controller = web_sys::AbortController::new().map_err(worker::Error::from)?;
+            let signal = AbortSignal::from(controller.signal());
+            let ask = Fetch::Request(ask);
+            let answer = std::pin::pin!(async {
+                let mut resp = ask.send_with_signal(&signal).await.ok()?;
+                if resp.status_code() != 200 {
+                    return None;
+                }
+                resp.text().await.ok()
+            });
+            let text = match select(answer, std::pin::pin!(Delay::from(limit))).await {
+                Either::Left((Some(text), _)) => text,
+                Either::Left((None, _)) => continue,
+                Either::Right(_) => {
+                    controller.abort();
+                    unanswered.push(route.id.clone());
+                    continue;
+                }
             };
             let Ok(v) = serde_json::from_str::<SupplierEvidence>(&text) else {
                 continue;
@@ -1013,20 +1033,41 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             (0, n, s) if s > 0 && n + s == uncertain.len() => Evidence::Ended,
             _ => Evidence::Inconclusive,
         };
-        let applied: Result<Reconciled, _> = gate
-            .call(
-                "reconcile/apply",
-                &ReconcileIn {
-                    request: item.request.clone(),
-                    evidence,
-                },
-            )
-            .await;
-        match applied {
-            Ok(r) => results.push(serde_json::json!({ "request": item.request, "result": r })),
-            Err(e) => results.push(
-                serde_json::json!({ "request": item.request, "error": e.status, "detail": e.body }),
-            ),
+        Ok::<_, worker::Error>((item.request, evidence, unanswered))
+    };
+    let mut results = Vec::new();
+    let mut queue = VecDeque::from(pending);
+    // After a question without an answer, the other requests of that supplier go behind those of
+    // the others. They are still asked about in this run, because the next one starts like this one.
+    let mut silent = Vec::new();
+    let mut behind = VecDeque::new();
+    while !queue.is_empty() {
+        let mut round = Vec::new();
+        while round.len() < EVIDENCE_AT_ONCE
+            && let Some(item) = queue.pop_front()
+        {
+            let waits = |a: &AttemptView| a.outcome != "refused" && silent.contains(&a.route);
+            if item.attempts.iter().any(waits) {
+                behind.push_back(item);
+            } else {
+                round.push(ask(item));
+            }
+        }
+        for asked in join_all(round).await {
+            let (request, evidence, unanswered) = asked?;
+            silent.extend(unanswered);
+            let input = ReconcileIn { request, evidence };
+            let applied: Result<Reconciled, _> = gate.call("reconcile/apply", &input).await;
+            results.push(match applied {
+                Ok(r) => serde_json::json!({ "request": input.request, "result": r }),
+                Err(e) => {
+                    serde_json::json!({ "request": input.request, "error": e.status, "detail": e.body })
+                }
+            });
+        }
+        if queue.is_empty() {
+            silent.clear();
+            std::mem::swap(&mut queue, &mut behind);
         }
     }
     json(200, &results)
