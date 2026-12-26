@@ -42,7 +42,7 @@
     },
     "crates/gateway/src/relay.rs": {
       "    async fn run(mut self": "c99abc0b24eebf3a8ccf12e254b7991c92433a82c2e4c4cc7c455853996c4ef6",
-      "    async fn pump(": "e4748988c7946ab4d18cc53bcf2247e8557e658559ed3b14e4409240d551eeef",
+      "    async fn pump(": "5b5c9a5f8f3ff3a0a4e06f55263e3be0ec88884fb46cbce05c6b187c850d9f8f",
       "    async fn renew(": "b5d3196f194f5718e3ca0194b6bf1aee1b6df7139b7bab32f6adf3928807b491"
     }
   }

@@ -53,6 +53,7 @@ const PER_ROUTE = [
   'streams_third_refused',
   't6_status_encoded_key',
   't7_twenty_bands', 't7_clock_boundaries', 't7_tokens', 't7_wallet_and_disabled', 't7_plan_change',
+  't6_silent_mid_answer',
 ];
 /// Worker T5: M4 access in the account object.
 const T5_CASES = ['t5_credentials', 't5_valid_controls', 't5_same_name_teams', 't5_concurrent_caps',
