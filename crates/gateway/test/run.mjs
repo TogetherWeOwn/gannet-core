@@ -7,7 +7,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import * as C from './cases.mjs';
 import * as Computers from './computers.mjs';
-import { t6_cancel_admission, t6_leave_in_admission, t6_leave_in_wait, t6_silent_renewal } from './cancel.mjs';
+import { t6_cancel_admission, t6_late_settle, t6_leave_in_admission, t6_leave_in_wait, t6_silent_renewal } from './cancel.mjs';
 import { t6_model_proof } from './identity.mjs';
 import { t5_entry_points, t5_entry_points_outside_synthetic_mode, t5_former_owner, t5_isolation } from './isolation.mjs';
 import { storageCompatibility } from './compatibility.mjs';
@@ -48,8 +48,10 @@ const PER_ROUTE = [
   't6_ledger_names',
   't6_reroute', 't6_all_refuse', 't6_one_replacement', 't6_timeout_then_reconcile', 't6_uncertain_status', 't6_partial_stream',
   't6_tool_call_failure', 't6_missing_usage', 't6_duplicate_usage', 't6_substitution', 't6_client_retry',
+  't6_silent_evidence', 't6_stuck_evidence',
   'lease_timer_renewal', 'lease_slow_first_byte', 'lease_chunk_renewal_control', 'stale_completion', 'kill_writer_recover',
   'streams_third_refused',
+  't6_status_encoded_key',
   't7_twenty_bands', 't7_clock_boundaries', 't7_tokens', 't7_wallet_and_disabled', 't7_plan_change',
   't6_silent_mid_answer',
 ];
@@ -160,7 +162,7 @@ try {
       const fn = ['m1_fixtures', 'last_credit_race', 'gateway_vectors'].includes(name) ? fixtureCase(C[name]) : C[name];
       await runCase(exact, route, name, fn, provider);
     }
-    for (const fn of [t6_model_proof, t6_cancel_admission, t6_leave_in_wait, t6_silent_renewal, T10.t7_actual_premium, t5_web, t5_web_work]) {
+    for (const fn of [t6_model_proof, t6_cancel_admission, t6_leave_in_wait, t6_silent_renewal, t6_late_settle, T10.t7_actual_premium, t5_web, t5_web_work]) {
       if (want(fn.name)) await runCase(exact, route, fn.name, fn, provider);
     }
     for (const name of T5_CASES.filter(want)) await runCase(exact, route, name, T5[name], provider);
