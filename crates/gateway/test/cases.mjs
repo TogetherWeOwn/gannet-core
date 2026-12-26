@@ -629,6 +629,29 @@ export async function t6_client_retry(t) {
   t.check('changed payload conflicts', conflict.status === 409, conflict.status);
 }
 
+/// A client puts the key into the path with `encodeURIComponent`, as for `/v1/receipts/`. After a broken stream this is how it
+/// learns that its money is held. "Unknown request" would tell it to ask, and pay, again under a new key.
+export async function t6_status_encoded_key(t) {
+  const acct = t.acct('enckey');
+  await fund(t, acct, 'monthly', X);
+  const read = async (path) => {
+    const { status, json } = await call(t.base(), `/v1/requests/${path}`, acct, null, 'GET');
+    return { status, json };
+  };
+  const cut = { 'syn-a': { chunks: 8, pause_ms: 50, die_after: 3, usage: USAGE } };
+  const keys = ['chat:2026-12-25/7', '50%25+#1?'];
+  for (const key of keys) {
+    const r = await chat(t.base(), acct, body(key), { scenario: cut });
+    t.check(`${key} broke off and is pending`, last(r, 'pending')?.status?.request === key, last(r, 'pending'));
+    const s = await read(encodeURIComponent(key));
+    t.check(`its status is found under the encoded key`, s.status === 200 && s.json.request === key && s.json.state === 'pending' && s.json.disputed === HOLD, [s.status, s.json?.error]);
+  }
+  const raw = await read(keys[0]);
+  t.check('a key with a bare slash and colon is still found', raw.status === 200 && raw.json.request === keys[0], raw.status);
+  const bad = await read('50%');
+  t.check('a path that is not encoded correctly is refused', bad.status === 400 && bad.json.error === 'invalid_request_key', bad);
+}
+
 // ---------- leases ----------
 
 async function gap(t, name, gaps, fault) {

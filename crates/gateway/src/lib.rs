@@ -344,7 +344,9 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
             }
         }
         (Method::Get, p) if p.starts_with("/v1/requests/") => {
-            let Ok(request) = RequestKey::parse(&p["/v1/requests/".len()..]) else {
+            // The path keeps the client's percent-encoding: `chat:7` comes as `chat%3A7`.
+            let key = js_sys::decode_uri_component(&p["/v1/requests/".len()..]);
+            let Some(Ok(request)) = key.ok().map(|k| RequestKey::parse(String::from(k))) else {
                 return error(400, "invalid_request_key");
             };
             match gate.call_text("status", &RequestRef { request }).await {
