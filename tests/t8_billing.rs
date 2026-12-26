@@ -2573,6 +2573,118 @@ fn refund_of_spent_wallet_credit_does_not_take_a_later_top_up() {
     assert!(a.book.blocks_spend(a.ctx.now_ms));
 }
 
+#[test]
+fn repeated_refund_delivery_after_failure_is_acknowledged_and_mismatched_content_is_refused() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    a.deliver(Some(&link), "evt_paid", payment(&link, 610, true))
+        .unwrap();
+    let refund_failed = |refund: &str, cents: u64| Event::RefundFailed {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: refund.into(),
+        amount: money(cents),
+    };
+    a.observe(
+        Some(&link),
+        "evt_re_1",
+        returned(&link, "re_1", 20000),
+        money(20000),
+    )
+    .unwrap();
+    a.fail(&link, "evt_fail_1", 0, &[failed("re_1", 20000)])
+        .unwrap();
+    a.observe(
+        Some(&link),
+        "evt_re_2",
+        returned(&link, "re_2", 20000),
+        money(20000),
+    )
+    .unwrap();
+    a.fail(&link, "evt_fail_2", 0, &[failed("re_2", 20000)])
+        .unwrap();
+    let rev = serde_json::to_value(&a.book).unwrap()["revision"].clone();
+    let books = a.books();
+    let cash = a.cash();
+    a.observe(
+        Some(&link),
+        "evt_re_1",
+        refund_failed("re_1", 20000),
+        Amount::ZERO,
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&a.book).unwrap()["revision"], rev);
+    assert_eq!(a.books(), books);
+    assert_eq!(a.cash(), cash);
+    for bad in [
+        refund_failed("re_2", 20000),
+        refund_failed("re_1", 19900),
+        Event::Pending {
+            key: link.key.clone(),
+        },
+        payment(&link, 610, true),
+    ] {
+        assert_eq!(
+            a.observe(Some(&link), "evt_re_1", bad, Amount::ZERO)
+                .unwrap_err(),
+            Error::Conflict
+        );
+    }
+    a.observe(
+        Some(&link),
+        "evt_re_live",
+        returned(&link, "re_live", 20000),
+        money(20000),
+    )
+    .unwrap();
+    for delivery in ["evt_bad_fail", "evt_re_live"] {
+        assert_eq!(
+            a.observe(
+                Some(&link),
+                delivery,
+                refund_failed("re_live", 20000),
+                money(20000),
+            )
+            .unwrap_err(),
+            Error::Conflict
+        );
+    }
+
+    // Exact repeat arriving after failure at the processor and before refund.failed
+    // restores the credit once and acknowledges a subsequent exact repeat unchanged.
+    let mut b = Account::new();
+    let link = wallet_order(&mut b, "wallet");
+    b.deliver(Some(&link), "evt_paid", payment(&link, 610, true))
+        .unwrap();
+    b.observe(
+        Some(&link),
+        "evt_re_early",
+        returned(&link, "re_early", 20000),
+        money(20000),
+    )
+    .unwrap();
+    let read = b.read(&link, Amount::ZERO, Some(&[failed("re_early", 20000)]));
+    let event = Event::RefundFailed {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: "re_early".into(),
+        amount: money(20000),
+    };
+    let v = b
+        .apply(Some(&link), "evt_re_early", event.clone(), Some(read))
+        .unwrap();
+    assert_eq!((v.invoices[0].state, v.wallet), (State::Paid, money(20400)));
+    let rev = serde_json::to_value(&b.book).unwrap()["revision"].clone();
+    let books = b.books();
+    let cash = b.cash();
+    let repeat_read = b.read(&link, Amount::ZERO, Some(&[failed("re_early", 20000)]));
+    b.apply(Some(&link), "evt_re_early", event, Some(repeat_read))
+        .unwrap();
+    assert_eq!(serde_json::to_value(&b.book).unwrap()["revision"], rev);
+    assert_eq!(b.books(), books);
+    assert_eq!(b.cash(), cash);
+}
+
 impl Account {
     fn pay_as(&mut self, delivery: &str, key: &str, amount: u64, fee: u64) -> View {
         self.event(delivery, paid(key, amount, fee)).unwrap()

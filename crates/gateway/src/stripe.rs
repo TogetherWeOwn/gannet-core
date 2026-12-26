@@ -629,6 +629,7 @@ async fn settle<'a>(
         delivery: match (event_id, &event) {
             (Some(id), _) => id.to_owned(),
             (None, Event::Refund { refund, .. }) => format!("recheck_{refund}"),
+            (None, Event::RefundFailed { refund, .. }) => format!("recheck_failed_{refund}"),
             (None, _) => format!("recheck_{}", link.charge),
         },
         event,
@@ -883,7 +884,12 @@ async fn refund_event(
     let key = link.key.clone();
     // Only the complete list can say what a failure changed.
     if has_failed(&refund) {
-        return Ok(Event::Pending { key });
+        return Ok(Event::RefundFailed {
+            key,
+            payment: link.intent.clone(),
+            refund: refund_id.to_owned(),
+            amount: amount(cents)?,
+        });
     }
     require(refund["status"] == "succeeded" && cents <= refunded)?;
     let debit = -i64::try_from(cents).map_err(|_| Reject::Mismatch)?;
@@ -1133,6 +1139,7 @@ async fn reconcile(
     let known = [expected.since.total, expected.since.recorded];
     let unexplained = match &change {
         Err(_) | Ok(Event::Refund { .. }) => false,
+        Ok(Event::RefundFailed { .. }) => true,
         Ok(Event::Pending { .. }) if kind.starts_with("refund.") => true,
         Ok(_) => {
             known != [returned; 2] || expected.reread || api.seen(link).values().any(|r| r.failed)

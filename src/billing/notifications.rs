@@ -47,6 +47,12 @@ pub enum Event {
         refund: String,
         amount: Amount,
     },
+    RefundFailed {
+        key: String,
+        payment: String,
+        refund: String,
+        amount: Amount,
+    },
     Trigger {
         key: String,
     },
@@ -62,7 +68,8 @@ impl Event {
             Self::Pending { key } | Self::Failed { key } => Some((key, None)),
             Self::Paid { key, payment, .. }
             | Self::Settled { key, payment, .. }
-            | Self::Refund { key, payment, .. } => Some((key, Some(payment))),
+            | Self::Refund { key, payment, .. }
+            | Self::RefundFailed { key, payment, .. } => Some((key, Some(payment))),
             Self::Trigger { .. } | Self::Boundary { .. } => None,
         }
     }
@@ -253,6 +260,19 @@ impl Billing {
                     let order = next.orders.get_mut(key).ok_or(Error::NotFound)?;
                     order.reverse(&mut ctx, *amount)?;
                     next.refunds.insert(refund.clone(), link);
+                }
+            }
+            Event::RefundFailed {
+                key,
+                payment,
+                refund,
+                amount,
+            } => {
+                next.check_link(key, payment)?;
+                check_key(refund)?;
+                let failed = next.failures.get(refund).ok_or(Error::Conflict)?;
+                if (failed.key.as_str(), failed.amount) != (key.as_str(), *amount) {
+                    return Err(Error::Conflict);
                 }
             }
         }

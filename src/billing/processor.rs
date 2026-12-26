@@ -613,6 +613,30 @@ impl Billing {
         {
             *settled = *original;
         }
+        // A refund that was accepted before it failed is read back as failed on
+        // retry. Replay the original event only when every field still matches
+        // and that refund's failure is recorded.
+        if let (
+            Some(
+                original @ Event::Refund {
+                    key: old_key,
+                    payment: old_payment,
+                    refund: old_refund,
+                    amount: old_amount,
+                },
+            ),
+            Event::RefundFailed {
+                key,
+                payment,
+                refund,
+                amount,
+            },
+        ) = (self.deliveries.get(&input.delivery), &input.event)
+            && (old_key, old_payment, old_refund, old_amount) == (key, payment, refund, amount)
+            && self.failures.contains_key(refund)
+        {
+            input.event = original.clone();
+        }
         self.reconcile(ctx, input)
     }
 }

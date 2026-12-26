@@ -707,7 +707,8 @@ async function failedRefund(rt, makeOwner) {
 
   // The refund was recorded and its credit removed. Its failure puts the credit back once.
   const taken = refunds.add(wallet.cents);
-  await rt.send(refunds.notice(taken, 'refund.created'));
+  const takenCreated = refunds.notice(taken, 'refund.created');
+  await rt.send(takenCreated);
   await check({ refunded: wallet.cents, orders: 1, state: 'refunded' });
   const shown = ['charges/' + sale.charge.id, list, 'refunds/' + taken.id];
   const old = shown.map(path => structuredClone(rt.records.get(path))), created = refunds.notice(taken, 'refund.created', 'old');
@@ -717,6 +718,42 @@ async function failedRefund(rt, makeOwner) {
   await Promise.all(['refund.failed', 'refund.updated', 'refund.created'].map(type => rt.send(refunds.notice(taken, type, 'again'))));
   for (const event of [failed, late, sale.event]) await rt.send(event);
   assert.equal(await check({}), 4);
+
+  // Repeating an accepted refund.created after that refund failed is acknowledged unchanged.
+  // The same event ID with different content is still refused.
+  const snapshot = async () => ({
+    revision: (await c.call({ op: 'view' })).revision,
+    report: await rt.system(c.account, 'billing/report'),
+    ledger: await rt.system(c.account, 'ledger/state'),
+  });
+  const before = await snapshot();
+  for (let i = 0; i < 3; i++) {
+    await rt.send(takenCreated);
+    assert.deepEqual(await snapshot(), before);
+  }
+  await rt.reopen();
+  await rt.send(takenCreated);
+  assert.deepEqual(await snapshot(), before);
+  const eventPath = 'events/' + takenCreated.id;
+  const savedEvent = rt.records.get(eventPath);
+  const alteredAmount = structuredClone(takenCreated);
+  alteredAmount.data.object.amount = wallet.cents - 1;
+  const differentType = { ...notice(sale, 'invoice.paid', 'swap'), id: takenCreated.id };
+  const otherFailed = { ...refunds.notice(lost, 'refund.created', 'swap'), id: takenCreated.id };
+  for (const [body, swap] of [
+    [alteredAmount, false],
+    [alteredAmount, true],
+    [differentType, false],
+    [differentType, true],
+    [otherFailed, true],
+  ]) {
+    rt.records.set(eventPath, swap ? structuredClone(body) : savedEvent);
+    await rt.send(body, 409);
+    assert.deepEqual(await snapshot(), before);
+  }
+  rt.records.set(eventPath, savedEvent);
+  await rt.send(takenCreated);
+  assert.deepEqual(await snapshot(), before);
 
   // An answer from before that failure changes nothing, and the processor has to try again.
   const now = shown.map(path => rt.records.get(path));
@@ -747,7 +784,22 @@ async function failedRefund(rt, makeOwner) {
   await rt.send(first.notice(returnedFirst, 'refund.failed'));
   await rt.send(early.event);
   assert.equal(await check({ refunded: wallet.cents, orders: 2, of: early }), 8);
-  console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 2) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=8');
+
+  // Repeating an accepted refund.created after failure, before refund.failed arrives, restores
+  // the credit once and acknowledges subsequent exact repeats unchanged.
+  const repeatSale = await fund(rt, c, 'undone_repeat');
+  orders++;
+  const repeatRefunds = refundsOf(repeatSale, rt.records), repeatRefund = repeatRefunds.add(wallet.cents);
+  const repeatCreated = repeatRefunds.notice(repeatRefund, 'refund.created');
+  await rt.send(repeatCreated);
+  await check({ refunded: 2 * wallet.cents, orders: 2, state: 'refunded', of: repeatSale });
+  repeatRefunds.fail(repeatRefund);
+  await rt.send(repeatCreated);
+  assert.equal(await check({ refunded: wallet.cents, orders: 3, of: repeatSale }), 11);
+  const afterRestore = await snapshot();
+  await rt.send(repeatCreated);
+  assert.deepEqual(await snapshot(), afterRestore);
+  console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 2) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=11');
 }
 
 // A refund is pending, takes the money and fails or is canceled. Nobody says where the money is.
