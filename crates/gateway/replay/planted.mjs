@@ -58,6 +58,7 @@ const ERRORS = {
   'a refusal is stored too late': [[LIB, '    gate.call::<_, serde_json::Value>("attempt/refused"', `    if $P { ${SLOW} }\n$0`]],
   'an unclear answer is stored too late': [[LIB, '    let status = match gate\n        .call_within::<_, RequestStatus>(\n            account_deadline(&gate.env),\n            "abandon",', `    if $P { ${SLOW} }\n$0`]],
   'a client that left is stored too late': [[RELAY, '                let status: Option<RequestStatus> = self\n                    .gate\n                    .call_within(\n                        account_deadline(&self.gate.env),\n                        "abandon",', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
+  'a second usage that got no answer counts as refused': [[RELAY, 'status: Some(e.status),', 'status: Some(if $P { 504 } else { e.status }),']],
 };
 /// These two need no change to the source.
 const EXACT = 'integers above 2^53 lose their last digits';

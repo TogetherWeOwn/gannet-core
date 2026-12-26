@@ -536,6 +536,36 @@ fn substituted_impossible_and_fractional_replies_fail_over_http() {
     for call in before["calls"].as_array().unwrap() {
         assert!(call.get("receipts").is_some(), "1.1.1 accepted {call}");
     }
+
+    let twice_corrected = rows("%2e%2e");
+    for (field, path) in [
+        (None, None),
+        (Some("event"), Some("$[3].corrects.event")),
+        (Some("sequence"), Some("$[3].corrects.sequence")),
+    ] {
+        let mut history = twice_corrected.clone();
+        let expected = match path {
+            None => json!({ "receipts": twice_corrected }),
+            Some(path) => refused(path),
+        };
+        if let Some(field) = field {
+            history[3]["corrects"][field] = history[2][field].clone();
+        }
+        let bytes = body(history);
+        let server = replay(&[(receipts_target(&req("%2e%2e")), bytes.clone())]);
+        let after = node(&current, &[(server.base.as_str(), "%2e%2e")], &[]);
+        server.stop();
+        assert_eq!(
+            after["calls"],
+            json!([expected]),
+            "second correction {field:?}"
+        );
+        let message = after["messages"][0].as_str().unwrap_or("");
+        assert!(
+            echoed(message, &bytes, "%2e%2e").is_empty(),
+            "second correction {field:?}: {message}"
+        );
+    }
 }
 
 /// Every history a ledger records in up to four operations on one request reads back exactly
