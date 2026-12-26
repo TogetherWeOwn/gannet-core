@@ -599,6 +599,41 @@ export async function t6_silent_evidence(t) {
   t.check('once the supplier answers again, the others settle too', settleRows(after) === 3 && after.balance.held === ZERO && after.balance.spendable === minus(X, CHARGE, CHARGE, CHARGE), after.balance);
 }
 
+/// A stuck question must not keep the money of the requests after it at the same supplier. Every run starts with the same
+/// request, so a run that gives up on the supplier there would never reach the others.
+export async function t6_stuck_evidence(t) {
+  const acct = t.acct('stuckev');
+  await fund(t, acct, 'monthly', X);
+  await setPlan(t, acct, { seat_price: '100.000000000000' });
+  const all = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `sq-${n}`);
+  for (const request of all) await chat(t.base(), acct, body(request), { scenario: std({ chunks: 2, no_usage: true }) });
+  const states = async () => (await Promise.all(all.map(async (request) => (await status(t, acct, request)).state))).join();
+  const six = Array(6).fill('pending').join();
+  t.check('eight requests wait for evidence of one supplier', await states() === `${six},pending,pending`, await states());
+
+  // As many stuck questions as a Worker can have open. The answer for the seventh comes later than a stream's first byte may.
+  const from = t.provider.log.length;
+  const answers = Promise.withResolvers();
+  const ids = all.map((request) => `${acct}/${request}#1`);
+  for (const id of ids.slice(0, 6)) t.provider.beforeResponse.set(id, () => answers.promise);
+  t.provider.beforeResponse.set(ids[6], () => sleep(2200));
+  try {
+    const rec = await call(t.base(), '/system/reconcile', acct, {}).catch((e) => ({ error: String(e) }));
+    t.check('reconciliation ends and reports each request in order', rec.status === 200 && rec.json.map((x) => x.request).join() === all.join(), rec.error ?? rec.text);
+    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence').map((e) => e.attempt).sort();
+    t.check('one run asks about every request once', asked.join() === ids.join(), asked);
+    t.check('the requests behind the stuck ones settle in that run', await states() === `${six},settled,settled`, await states());
+    const { balance } = await state(t, acct);
+    t.check('two charges, and only the stuck holds remain', balance.held === usd(6n * pico(HOLD)) && balance.spendable === minus(X, ...Array(6).fill(HOLD), CHARGE, CHARGE), balance);
+  } finally {
+    for (const id of ids) t.provider.beforeResponse.delete(id);
+    answers.resolve();
+  }
+  await call(t.base(), '/system/reconcile', acct, {});
+  const after = await state(t, acct);
+  t.check('once the supplier answers, the stuck ones settle too', settleRows(after) === 8 && after.balance.held === ZERO && after.balance.spendable === minus(X, ...Array(8).fill(CHARGE)), after.balance);
+}
+
 export async function t6_uncertain_status(t) {
   const a = await uncertain(t, 'u500', { 'syn-a': { status: 500 } }, 502);
   pendingChecks(t, a.s, 'upstream_uncertain', X);
