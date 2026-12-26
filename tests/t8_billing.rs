@@ -2517,6 +2517,62 @@ fn a_second_refund_after_a_failed_early_one_removes_the_credit() {
     assert_eq!(a.cash(), (money(900), false, total(20000), -610, 0));
 }
 
+#[test]
+fn notification_for_another_account_is_refused() {
+    let mut a = Account::new();
+    a.checkout(
+        "topup",
+        Purchase::Topup {
+            amount: money(20000),
+        },
+        20000,
+        20400,
+        0,
+    );
+    let before = serde_json::to_vec(&a.book).unwrap();
+    let wrong = Notification {
+        account: AccountId::parse("acct_other").unwrap(),
+        currency: "USD".into(),
+        price_version: PRICE_VERSION.into(),
+        delivery: "evt_other_account".into(),
+        event: paid("topup", 20000, 610),
+        clock_ms: None,
+    };
+    assert_eq!(a.book.notify(&a.ctx, wrong).unwrap_err(), Error::Invalid);
+    assert_eq!(serde_json::to_vec(&a.book).unwrap(), before);
+    assert_eq!(a.pay("topup", 20000, 610).wallet, money(20400));
+}
+
+#[test]
+fn refund_of_spent_wallet_credit_does_not_take_a_later_top_up() {
+    let mut a = Account::new();
+    let first = wallet_order(&mut a, "one");
+    a.deliver(Some(&first), "p1", payment(&first, 610, true))
+        .unwrap();
+    // The first credit is spent, then a second top-up fills the wallet again.
+    a.ctx.balance.wallet = money(400);
+    a.ctx.wallet_debit = 5;
+    let second = wallet_order(&mut a, "two");
+    a.deliver(Some(&second), "p2", payment(&second, 610, true))
+        .unwrap();
+    assert_eq!(a.ctx.balance.wallet, money(20800));
+    let read = a.read(&first, money(20000), None);
+    let v = a
+        .apply(
+            Some(&first),
+            "r1",
+            returned(&first, "re_1", 20000),
+            Some(read),
+        )
+        .unwrap();
+    let state = v.invoices.iter().find(|i| i.key == "one").unwrap().state;
+    assert_eq!(
+        (state, v.wallet, v.review),
+        (State::Review, money(20800), true)
+    );
+    assert!(a.book.blocks_spend(a.ctx.now_ms));
+}
+
 impl Account {
     fn pay_as(&mut self, delivery: &str, key: &str, amount: u64, fee: u64) -> View {
         self.event(delivery, paid(key, amount, fee)).unwrap()
