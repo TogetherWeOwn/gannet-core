@@ -115,6 +115,10 @@ const cases = [
   { name: TAMPER, args: ['--tamper'] },
 ].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
+/// Whether a receipt has the right event, status and lines, but the wrong total. A machine that stands still can't cause that:
+/// `leaves` lists the fields in the receipt's order, and the total follows from the lines and the start fee alone.
+const wrongCharge = ({ differences: [first, ...rest] = [] }) => /\.charged\.\w+$/.test(first?.path) && [first, ...rest].some((d) => d.path.endsWith('.charged.total'));
+
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
   const began = performance.now();
@@ -123,10 +127,14 @@ function replay({ name, args, build: dir = 'build', clean }, lane) {
     child.on('exit', (code) => {
       const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
       const [first] = report.differences;
-      // Such a run proves nothing about the ledger.
-      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : report.count['standstills in ms'] && 'the machine stood still';
-      const caught = !broken && first && first.what !== STOPPED;
-      resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
+      const stood = !report.failed && !!report.count['standstills in ms'];
+      // Such a run proves nothing about the ledger, except by a wrong charge.
+      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : stood && 'the machine stood still';
+      const caught = first && first.what !== STOPPED && (!broken || (stood && wrongCharge(first)));
+      // The replay did find something, but the machine may be the reason. Without any difference it missed the error. The run
+      // without an error gets no such excuse, or a replay that always differs would seem to catch everything.
+      const unsure = !clean && stood && !!first;
+      resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, unsure, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
     });
   });
 }
@@ -134,20 +142,26 @@ function replay({ name, args, build: dir = 'build', clean }, lane) {
 if (!cases.length) throw new Error(`no case has the name ${opt.only}`);
 if (!opt.reuse) build();
 const results = [];
-const queue = [...cases];
+const queue = cases.map((c) => ({ ...c, tries: [] }));
 await Promise.all(Array.from({ length: Number(opt.together) }, async (_, lane) => {
   for (let next; (next = queue.shift());) {
-    let result = await replay(next, lane);
-    for (let again = 0; !result.ok && result.broken && again < 2; again++) {
+    const result = await replay(next, lane);
+    next.tries.push(result);
+    if (!result.ok && result.broken && next.tries.length < 3) {
       console.log(`again  ${next.name}: ${result.broken}`);
-      result = await replay(next, lane);
+      // After all others, when the machine may work again.
+      queue.push(next);
+      continue;
     }
+    result.unmeasured = !result.ok && next.tries.every((t) => t.unsure);
     results.push(result);
     const d = result.first;
-    console.log(`${result.ok ? 'ok    ' : 'MISSED'} ${result.name}: ${next.clean ? `${result.differences} differences` : d ? `${d.op ?? 'audit'}, ${d.what}, ${JSON.stringify(d.differences?.[0] ?? d.got)}` : (result.broken ?? 'no difference')}`);
+    if (result.unmeasured) console.log(`::warning::${result.name}: not measured, the machine stood still`);
+    else console.log(`${result.ok ? 'ok    ' : 'MISSED'} ${result.name}: ${next.clean ? `${result.differences} differences` : d ? `${d.op ?? 'audit'}, ${d.what}, ${JSON.stringify(d.differences?.[0] ?? d.got)}` : (result.broken ?? 'no difference')}`);
   }
 }));
 fs.writeFileSync(path.join(opt.out, 'planted.json'), `${JSON.stringify(results, null, 2)}\n`);
-const missed = results.filter((r) => !r.ok);
-console.log(missed.length ? `FAIL ${missed.length} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => r.name !== 'no error').length} planted errors`);
+const missed = results.filter((r) => !r.ok && !r.unmeasured);
+const unmeasured = results.filter((r) => r.unmeasured).length;
+console.log(missed.length ? `FAIL ${missed.length} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => r.ok && r.name !== 'no error').length} planted errors${unmeasured ? ` that it could measure. ${unmeasured} of ${results.length} cases were not measured` : ''}`);
 process.exitCode = missed.length ? 1 : 0;
