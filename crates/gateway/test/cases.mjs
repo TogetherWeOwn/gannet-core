@@ -599,6 +599,32 @@ export async function t6_missing_usage(t) {
   pendingChecks(t, s, 'missing_usage', X);
 }
 
+/// The ledger names the entries that end a request `pending:`, `settle:`, `release:` or `reconcile:` and a hash of its key.
+/// If another request had such a name, nothing could end the first one: its hold and its stream slot would stay for ever.
+export async function t6_ledger_names(t) {
+  const acct = t.acct('names');
+  await fund(t, acct, 'monthly', X);
+  await setPlan(t, acct, { seat_price: '100.000000000000' });
+  const from = t.provider.log.length;
+  for (const kind of ['pending', 'settle', 'release', 'reconcile']) {
+    const r = await chat(t.base(), acct, body(eventKey(kind, 'cut-1')), { scenario: std({ chunks: 1 }) });
+    t.check(`a request can't take the name of the ledger's ${kind} entry`, r.status === 400 && r.body?.error === 'invalid_request', [r.status, r.body]);
+  }
+  const { entries } = await state(t, acct);
+  t.check('such a request is not stored and no supplier hears of it', entries.length === 1 && t.provider.since(from).length === 0, entries.map((e) => e.event_key));
+
+  await chat(t.base(), acct, body('cut-1'), { scenario: { 'syn-a': { chunks: 8, pause_ms: 50, die_after: 3, usage: USAGE } } });
+  const s = await until(async () => {
+    const s = await status(t, acct, 'cut-1');
+    return s?.state === 'pending' ? s : null;
+  });
+  pendingChecks(t, s, 'stream_broken', X);
+  const recovered = await call(t.base(), '/system/leases/recover', acct, {});
+  t.check('the recovery of the account works', recovered.status === 200, recovered.text);
+  const alike = await chat(t.base(), acct, body('pending:order-7'), { scenario: std({ chunks: 1 }) });
+  t.check('a key that only starts like one still works', last(alike, 'receipt')?.receipt.charged.total === CHARGE, [alike.status, alike.body]);
+}
+
 export async function t6_duplicate_usage(t) {
   const acct = t.acct('dup');
   await fund(t, acct, 'monthly', X);
