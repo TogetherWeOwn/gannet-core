@@ -25,6 +25,7 @@ LEASE_MS = "3000"
 RENEW_MS = "1000"
 KEEPALIVE_MS = "1000"
 FIRST_BYTE_TIMEOUT_MS = "10000"
+STREAM_SILENCE_TIMEOUT_MS = "120000"
 SUPPLY_RETRY_MS = "30000"
 ROUTES = '''[
   {"id": "syn-a", "model": "deepseek-v4.1-flash-1214", "url": "http://127.0.0.1:18788/syn-a", "terms": "synthetic-v1", "tools": "openai-v1"},

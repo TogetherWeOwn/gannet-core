@@ -48,6 +48,8 @@ A client can leave while a supplier still owes its answer. If every supplier tha
 | `upstream_uncertain` | The supplier was silent for too long, broke off, or failed without saying that no work began. A cancel or a lost connection does not change this. |
 | `lease_expired` | Gannet itself stopped before the supplier answered. |
 
+A supplier has 10 seconds to start its answer (`FIRST_BYTE_TIMEOUT_MS`). After that it may be silent for 120 seconds at a time (`STREAM_SILENCE_TIMEOUT_MS`). Each piece of data starts the 120 seconds again, so a long answer that keeps moving is never cut off. At the limit Gannet ends the supplier call and asks nobody else. The stream ends with a `pending` line and the cause `upstream_uncertain`. The client keeps the pieces it already has, and reconciliation charges from the supplier's record.
+
 A cancel that gets `active` back always comes before the answer that follows. Reconciliation still charges such a request if the supplier's record shows that it completed the work.
 
 Gannet knows that a connection is lost once the runtime reports it or a write fails. It looks right before it asks each supplier. A loss that is reported later does not take that call back, and a complete answer can still be charged. Locally, the runtime soon reports a reset, but never a plain close.

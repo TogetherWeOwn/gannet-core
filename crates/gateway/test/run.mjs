@@ -50,6 +50,7 @@ const PER_ROUTE = [
   'lease_timer_renewal', 'lease_slow_first_byte', 'lease_chunk_renewal_control', 'stale_completion', 'kill_writer_recover',
   'streams_third_refused',
   't7_twenty_bands', 't7_clock_boundaries', 't7_tokens', 't7_wallet_and_disabled', 't7_plan_change',
+  't6_silent_mid_answer',
 ];
 /// Worker T5: M4 access in the account object.
 const T5_CASES = ['t5_credentials', 't5_valid_controls', 't5_same_name_teams', 't5_concurrent_caps',

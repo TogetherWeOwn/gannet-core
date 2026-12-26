@@ -585,6 +585,45 @@ export async function t6_partial_stream(t) {
   t.check('partial evidence stays pending: the partial-charge formula is reserved', mine?.result?.applied === false && mine.result.state === 'pending', mine?.result);
 }
 
+/// A supplier that stops in the middle of an answer and keeps the connection open. The shipped limit is 120 s, here it is 1.5 s.
+export async function t6_silent_mid_answer(t) {
+  const { vars } = t.rt;
+  const limit = 1500;
+  t.rt.vars = { ...vars, STREAM_SILENCE_TIMEOUT_MS: String(limit) };
+  await t.rt.restart();
+  try {
+    const from = t.provider.log.length;
+    const moving = t.acct('moving');
+    await fund(t, moving, 'monthly', X);
+    const [{ acct, r, s }, slow] = await Promise.all([
+      uncertain(t, 'midmute', { 'syn-a': { chunks: 4, gaps: { 3: 8000 }, on_close: 'finish', usage: USAGE } }),
+      chat(t.base(), moving, body('moving-1'), { scenario: std({ chunks: 6, pause_ms: 700 }) }),
+    ]);
+    const silence = r.end_ts - r.lines.findLast((l) => l.type === 'chunk').recv_ts;
+    t.check('the stream ends at the limit', silence >= limit - 100 && silence < limit + 2000, silence);
+    t.check('the client keeps both pieces and gets pending as the last line', r.chunks === 2 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'upstream_uncertain'
+      && r.lines.at(-1).status?.state === 'pending', r.lines.at(-1));
+    pendingChecks(t, s, 'upstream_uncertain', X);
+    const closed = await until(() => t.provider.since(from).find((e) => e.ev === 'close' && att(e) === 'midmute-1#1'), 2000);
+    t.check('the supplier call is aborted', closed?.after === 2, closed);
+
+    await until(() => t.provider.attempts.get(`${acct}/midmute-1#1`)?.evidence().state === 'completed', 12000);
+    for (let i = 0; i < 2; i++) await call(t.base(), '/system/reconcile', acct, {});
+    const after = await state(t, acct);
+    t.check('reconciliation leaves one debit and no hold', settleRows(after) === 1 && after.balance.held === ZERO && after.balance.spendable === minus(X, CHARGE), after.balance);
+    t.check('no second supplier is asked', starts(t, from, 'midmute-1').map((e) => e.route).join() === 'syn-a', starts(t, from, 'midmute-1'));
+
+    const pieces = slow.lines.filter((l) => l.type === 'chunk');
+    const took = pieces.at(-1)?.recv_ts - pieces[0]?.recv_ts;
+    t.check('an answer that pauses for less than the limit completes, although it takes longer in all', pieces.length === 6 && took > 2 * limit && slow.lines.at(-1)?.type === 'receipt', [pieces.length, took, slow.lines.at(-1)?.type]);
+    const paid = await state(t, moving);
+    t.check('it is charged once', settleRows(paid) === 1 && paid.balance.held === ZERO && paid.balance.spendable === minus(X, CHARGE), paid.balance);
+  } finally {
+    t.rt.vars = vars;
+    await t.rt.restart();
+  }
+}
+
 export async function t6_tool_call_failure(t) {
   const from = t.provider.log.length;
   const { r, s, acct } = await uncertain(t, 'tool', { 'syn-a': { chunks: 6, pause_ms: 50, tool_call_at: 2, die_after: 3, usage: USAGE } });
