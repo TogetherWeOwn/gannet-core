@@ -1,0 +1,46 @@
+{
+	"contract": "gannet.billing.v1",
+	"account": "acct_fixture",
+	"stock": { "revision": 2, "units": 1 },
+	"price_version": "2026-12-18",
+	"as_of_ms": 1797552000000,
+	"monthly": "5.000000000000",
+	"wallet": "15.000000000000",
+	"held": "0.000000000000",
+	"tier": "usd20",
+	"seats": 1,
+	"members": 1,
+	"renew_at_ms": 1798848000000,
+	"cancel_at_end": false,
+	"downgrade": null,
+	"burst_enabled": false,
+	"review": false,
+	"invoice_credit": "0.000000000000",
+	"liability": "20.000000000000",
+	"reload": {
+		"amount": "0.000000000000",
+		"cap": "0.000000000000",
+		"spent": "0.000000000000",
+		"declines": 0,
+		"enabled": false,
+		"pending": false
+	},
+	"quote": {
+		"bill": "100.000000000000",
+		"offset": "5.000000000000",
+		"due": "95.000000000000",
+		"grant": "105.000000000000",
+		"reclaim": "5.000000000000"
+	},
+	"invoices": [
+		{
+			"key": "inv1",
+			"kind": "subscribe",
+			"state": "paid",
+			"due": "20.000000000000",
+			"grant": "20.000000000000",
+			"refund": "0.000000000000",
+			"settled": true
+		}
+	]
+}

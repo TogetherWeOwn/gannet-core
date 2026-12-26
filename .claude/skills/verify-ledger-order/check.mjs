@@ -15,7 +15,9 @@ const REPO = path.resolve(HERE, '../../..');
 const COVERED = path.join(HERE, 'covered.json');
 const TLC = { url: 'https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar', sha256: '936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88' };
 
-const SAFETY = ['MoneyIsConserved', 'NeverOverspent', 'OneResolution', 'ChargedForWork', 'ReleasedMeansNoWork', 'RowsAgree', 'AnswerNeverChanges'];
+const SAFETY = ['MoneyIsConserved', 'NeverOverspent', 'OneResolution', 'ChargedForWork', 'ReleasedMeansNoWork', 'RowsAgree', 'AnswerNeverChanges', 'StoppedStartsNothing'];
+/// These two speak about steps. The others hold in each state.
+const STEPS = ['StoppedStartsNothing', 'NothingIsStranded'];
 /// Each mistake, and the one property that must fail with it.
 const BREAKS = {
   'the unused part is lost': 'MoneyIsConserved',
@@ -32,6 +34,10 @@ const BREAKS = {
   'a denial is forgotten': 'AnswerNeverChanges',
   'a repeat claims an older denial': 'AnswerNeverChanges',
   'there is no alarm': 'NothingIsStranded',
+  'a stop comes before the first answer': 'AnswerNeverChanges',
+  'a stop refuses nothing': 'StoppedStartsNothing',
+  'a stop lets a denial in': 'StoppedStartsNothing',
+  'a stop refuses every entry': 'NothingIsStranded',
 };
 
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
@@ -67,12 +73,12 @@ async function tlc(jar, { mistake = 'none', requests, properties }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledger-tlc-'));
   try {
     fs.copyFileSync(path.join(HERE, 'Ledger.tla'), path.join(dir, 'Ledger.tla'));
-    const line = (p) => `${p === 'NothingIsStranded' ? 'PROPERTY' : 'INVARIANT'} ${p}`;
+    const line = (p) => `${STEPS.includes(p) ? 'PROPERTY' : 'INVARIANT'} ${p}`;
     fs.writeFileSync(path.join(dir, 'Ledger.cfg'), ['SPECIFICATION Spec', 'CONSTANTS', `  Requests = {${requests}}`, '  Credit = 3', '  Prices = {1, 2}', `  Break = "${mistake}"`, 'CHECK_DEADLOCK FALSE', ...properties.map(line), ''].join('\n'));
     const { stdout, status } = await new Promise((resolve) => {
       execFile('java', ['-XX:+UseParallelGC', '-Xmx2g', `-Djava.io.tmpdir=${dir}`, '-cp', jar, 'tlc2.TLC', '-workers', 'auto', '-config', 'Ledger.cfg', 'Ledger.tla'], { cwd: dir, maxBuffer: 1 << 28 }, (error, stdout) => resolve({ stdout: error?.code === 'ENOENT' ? 'java 11 or later is not on PATH' : stdout, status: error ? error.code : 0 }));
     });
-    const violated = /Invariant (\w+) is violated/.exec(stdout)?.[1] ?? (stdout.includes('Temporal properties were violated') ? 'NothingIsStranded' : null);
+    const violated = /(?:Invariant|Action property) (\w+) is violated/.exec(stdout)?.[1] ?? (stdout.includes('Temporal properties were violated') ? 'NothingIsStranded' : null);
     const states = /([\d,]+) distinct states found, 0 states left/.exec(stdout)?.[1];
     if (!violated && (status !== 0 || !states)) throw new Error(stdout.slice(-3000));
     return { violated, states, steps: [...stdout.matchAll(/^State \d+: <(\w+)/gm)].map((m) => m[1]) };

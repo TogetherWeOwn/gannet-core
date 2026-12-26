@@ -43,6 +43,10 @@ const UNSAVED: i64 = 100;
 pub enum LedgerError {
     #[error("the key was already used with a different payload")]
     Conflict,
+    #[error("billing requires reconciliation")]
+    BillingReconciliation,
+    #[error("the entries and the balance are not what their writers left")]
+    BooksDiffer,
     #[error("unknown request")]
     UnknownRequest,
     #[error("unknown price version")]
@@ -199,7 +203,7 @@ struct ReceiptRow {
 }
 
 #[derive(Deserialize)]
-struct SumRow {
+pub struct Later {
     #[serde(deserialize_with = "exact::de")]
     monthly: i64,
     #[serde(deserialize_with = "exact::de")]
@@ -273,6 +277,42 @@ impl Ledger {
         };
         self.insert(&entry)?;
         self.balance()
+    }
+
+    /// One posting can replace an allowance or reclaim an unused grant. Holds
+    /// belong to their original requests and cannot move here. The space in
+    /// the key puts these entries outside both public key alphabets.
+    pub fn post_billing(
+        &self,
+        event: &str,
+        before: Balance,
+        monthly: Amount,
+        wallet: Amount,
+    ) -> Result<(), LedgerError> {
+        let entry = Entry {
+            event_key: event,
+            fingerprint: fingerprint(json!({
+                "op": "billing", "event": event, "before": before,
+                "monthly": monthly, "wallet": wallet,
+            })),
+            kind: Kind::Credit,
+            hold_seq: None,
+            deltas: Deltas {
+                monthly_available: signed(monthly) - signed(before.monthly),
+                wallet_available: signed(wallet) - signed(before.wallet),
+                ..Deltas::default()
+            },
+        };
+        // A replay never gets this far. A previously posted revision here
+        // means the billing state and the ledger no longer agree.
+        if matches!(self.insert(&entry)?, Inserted::Existing(_)) {
+            return Err(LedgerError::Invariant);
+        }
+        let after = self.balance()?;
+        if (after.monthly, after.wallet, after.held) != (monthly, wallet, before.held) {
+            return Err(LedgerError::Invariant);
+        }
+        Ok(())
     }
 
     pub fn hold(&self, request: &RequestKey, hold: &Hold) -> Result<Receipt, LedgerError> {
@@ -499,8 +539,43 @@ impl Ledger {
 
     /// Starts at the newest balance on record, so only the entries after it are left to add,
     /// however long the ledger is. Every receipt holds the balance after its own entry. Credits
-    /// have no receipt, so a balance after many of them is saved here.
+    /// have no receipt, so a balance after many of them is saved here. Nothing is served, spent or
+    /// saved that the writers did not leave.
     pub fn balance(&self) -> Result<Balance, LedgerError> {
+        let (balance, later) = self.recorded()?;
+        if !self.left(&balance)? {
+            return Err(LedgerError::BooksDiffer);
+        }
+        if later.entries > UNSAVED {
+            let saved = json!({ "sequence": later.seq, "balance": balance });
+            // The triggers refuse a row from outside a change, so a plain read saves nothing.
+            self.sql.exec(
+                "INSERT INTO gateway_meta (k, v) SELECT 'ledger/balance', ?1 FROM tenure WHERE open = 1
+                 ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+                vec![saved.to_string().into()],
+            )?;
+        }
+        Ok(balance)
+    }
+
+    /// Whether the writers of this account left exactly this balance.
+    fn left(&self, balance: &Balance) -> Result<bool, LedgerError> {
+        let row: SeqRow = self
+            .sql
+            .exec(
+                "SELECT CAST(COUNT(*) AS TEXT) AS seq FROM tenure
+                 WHERE monthly = CAST(?1 AS INTEGER) AND wallet = CAST(?2 AS INTEGER)
+                   AND monthly_held + wallet_held = CAST(?3 AS INTEGER)",
+                [balance.monthly, balance.wallet, balance.held]
+                    .map(|sum| int(signed(sum)))
+                    .to_vec(),
+            )?
+            .one()?;
+        Ok(row.seq == 1)
+    }
+
+    /// The balance that the rows give, whoever wrote them, and the entries after the one on record.
+    pub fn recorded(&self) -> Result<(Balance, Later), LedgerError> {
         #[derive(Default, Deserialize)]
         struct Known {
             balance: Balance,
@@ -524,7 +599,7 @@ impl Ledger {
             ),
             None => (0, Known::default()),
         };
-        let later: SumRow = self
+        let later: Later = self
             .sql
             .exec(
                 "SELECT CAST(COALESCE(SUM(monthly_available), 0) AS TEXT) AS monthly,
@@ -550,15 +625,21 @@ impl Ledger {
             held: add(balance.held, later.held)?,
             spendable: monthly.checked_add(wallet)?,
         };
-        if later.entries > UNSAVED {
-            let saved = json!({ "sequence": later.seq, "balance": balance });
-            self.sql.exec(
-                "INSERT INTO gateway_meta (k, v) VALUES ('ledger/balance', ?1)
-                 ON CONFLICT (k) DO UPDATE SET v = excluded.v",
-                vec![saved.to_string().into()],
-            )?;
-        }
-        Ok(balance)
+        Ok((balance, later))
+    }
+
+    /// A balance alone cannot prove that a wallet grant is still unused. A
+    /// later top-up may have replaced money consumed by an earlier settlement.
+    pub fn last_wallet_debit(&self) -> Result<i64, LedgerError> {
+        let row: SeqRow = self
+            .sql
+            .exec(
+                "SELECT CAST(COALESCE(MAX(seq), 0) AS TEXT) AS seq FROM entry
+                 WHERE kind = 'settle' AND wallet_held + wallet_available < 0",
+                None,
+            )?
+            .one()?;
+        Ok(row.seq)
     }
 
     pub fn receipts(&self, request: &RequestKey) -> Result<Vec<Receipt>, LedgerError> {
@@ -653,6 +734,11 @@ impl Ledger {
             && let Some(receipt) = self.resolution(hold_seq, entry.kind)?
         {
             return Ok(Inserted::Existing(Some(receipt)));
+        }
+        // Every new reservation, including runtime, respects the same renewal
+        // and refund cutoff. Existing holds must still replay or resolve.
+        if matches!(entry.kind, Kind::Hold | Kind::Deny) {
+            crate::billing::check_spend(&self.sql, self.now_ms)?;
         }
         let d = entry.deltas;
         let row: SeqRow = self

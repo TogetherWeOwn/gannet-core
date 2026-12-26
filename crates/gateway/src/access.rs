@@ -326,6 +326,14 @@ pub fn create(
     Ok(())
 }
 
+/// Check the same grant the server accepted, including on checkout replay.
+pub fn billing_owner(sql: &SqlStorage, by: &UserId, generation: &str) -> Result<(), Fail> {
+    if owner(sql, by)?.generation.to_string() != generation {
+        return Err(AccessError::Unauthenticated.into());
+    }
+    Ok(())
+}
+
 /// Owner only. On an active member it changes the role.
 pub fn add_member(
     sql: &SqlStorage,
@@ -346,7 +354,8 @@ pub fn add_member(
     match active_member(sql, target)? {
         Some(current) if current.role == role => return Ok(()),
         Some(current) if current.role == Role::Owner => keep_an_owner(sql, target)?,
-        _ => {}
+        Some(_) => {}
+        None => crate::billing::check_new_member(sql, now)?,
     }
     sql.exec(
         "INSERT INTO member (user, role, active, generation) VALUES (?1, ?2, 1, 0)

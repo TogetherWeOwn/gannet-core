@@ -3,8 +3,9 @@
 //!
 //! `/v1/*` takes an M4 API key as `Authorization: Bearer`; the account is
 //! the key's own, and the account object authenticates it before any read or hold.
-//! `/system/*` takes an HMAC signature under `SYSTEM_KEY` and a fresh nonce.
-//! Synthetic `/web/*` uses a separate `WEB_KEY` and checks each membership generation.
+//! Signed routes require a fresh nonce. System operations use `SYSTEM_KEY`,
+//! except synthetic billing owner calls which use `BILLING_OWNER_KEY`.
+//! Synthetic `/web/*` uses `WEB_KEY` and checks each membership generation.
 //!
 //! A paid burst also spends the one burst pot that every account and model shares
 //! (`capacity`), after the account holds its funds and before any supplier is asked.
@@ -12,14 +13,19 @@
 
 mod access;
 mod account;
+mod billing;
 mod capacity;
 mod exact;
+mod inventory;
 mod ledger;
 pub mod limits;
 pub mod prompt;
 mod relay;
+mod stripe;
 mod system;
+mod term;
 mod web;
+mod writer;
 
 use std::cell::Cell;
 use std::convert::Infallible;
@@ -74,6 +80,12 @@ const SYSTEM_OPS: &[&str] = &[
     // The downgrade guard, confirmed per account and per pot before a previous Worker serves.
     "downgrade/check",
     "capacity/guard",
+    // The term of this deployment, the migration from an earlier Worker store by store, and the way
+    // back to the one from before billing.
+    "term/open",
+    "term/adopt",
+    "term/inventory",
+    "term/release",
 ];
 /// Signed test operations, served only in synthetic mode.
 const SYNTHETIC_OPS: &[&str] = &[
@@ -89,6 +101,13 @@ const SYNTHETIC_OPS: &[&str] = &[
     "capacity/state",
     "capacity/proof",
     "capacity/revoke",
+    "billing/owner",
+    "billing/event",
+    "billing/stripe-link",
+    "billing/report",
+    "billing/recheck",
+    "capacity/inventory",
+    "capacity/pause",
 ];
 
 /// One supplier path for one exact model version. Routes for a model are tried in
@@ -266,6 +285,9 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Respo
     if path == "/healthz" {
         return json(200, &serde_json::json!({ "ok": true, "mode": exact::MODE }));
     }
+    if path == stripe::PATH {
+        return stripe::receive(req, env).await;
+    }
     if path.starts_with("/system/") || path.starts_with("/web/") {
         return signed(req, env, &path).await;
     }
@@ -416,6 +438,12 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
         return error(404, "no_route");
     }
     let (op, secret) = match path.strip_prefix("/system/") {
+        Some("billing/owner") if synthetic(&env) => {
+            let owner_key = signing_key(&env, "BILLING_OWNER_KEY")
+                .filter(|key| system_key.as_ref().is_some_and(|system| system != key))
+                .filter(|key| web_key.as_ref() != Some(key));
+            ("billing/owner", owner_key)
+        }
         Some(op)
             if SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op)) =>
         {
@@ -455,11 +483,18 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
     }
     // Capacity operations name the pot where the other operations name the account.
     let pot = op.starts_with("capacity/");
-    if pot && !synthetic(&env) && account.as_str() != capacity::POT {
+    let registry = op.starts_with("term/");
+    if (pot && !synthetic(&env) && account.as_str() != capacity::POT)
+        || (registry && account.as_str() != term::REGISTRY)
+    {
         return error(404, "no_route");
     }
     let stub = env
-        .durable_object(if pot { "CAPACITY" } else { "ACCOUNT" })?
+        .durable_object(if pot || registry {
+            "CAPACITY"
+        } else {
+            "ACCOUNT"
+        })?
         .get_by_name(account.as_str())?;
     let gate = Gate {
         env,
@@ -472,6 +507,20 @@ async fn signed(mut req: Request, env: Env, path: &str) -> worker::Result<Respon
         .await
     {
         return passthrough(e);
+    }
+    if matches!(op, "capacity/inventory" | "capacity/pause")
+        && gate.account.as_str() != inventory::POT
+    {
+        return error(404, "no_route");
+    }
+    if matches!(
+        op,
+        "billing/owner" | "billing/event" | "billing/stripe-link"
+    ) {
+        return inventory::dispatch(&gate, op, body).await;
+    }
+    if op == "billing/recheck" {
+        return stripe::recheck(&gate, &body).await;
     }
     if op == "reconcile" {
         return reconcile(gate).await;

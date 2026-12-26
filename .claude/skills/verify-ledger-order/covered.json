@@ -1,19 +1,19 @@
 {
   "code": {
     "crates/gateway/src/account.rs": {
-      "    async fn alarm(": "d2939074191d5ce9277f8a7724edbb254b587b24fb96bb2db02355a8f0ec7623",
+      "    async fn alarm(": "21f71f78e2e5a78855b1051963f6c5b8baa33bd5944ca27af19c30d13a5d9fd6",
       "    async fn arm(": "58d1a24bb0bdec68df74031fd1d5289d49caac5668104252ea89bf9f274ab5f1",
-      "    fn tx<": "dd1450c2200af108b9d2cafa5cfa1c1d9da110031411c7b3465bbf0eac551cac",
+      "    fn tx<": "4f0e99b7b40d6d1b0a886df8cee78d71d9bb0075ecc4f971ee1d80ea31556216",
       "            \"reserve\" => {": "75b8a3705b399ca5fec3915ae780a76e093a8e8eeca7bdcdc803dc9a549fb93a",
       "            \"reconcile/apply\" => {": "674bf6437e1fc304740565f72edc33ded3668c966a4937353f7470e3fa26a211",
-      "    fn recover_expired(": "73043b0d3319ac1a36843d1d5519eec93cd99dd8917450db8c48acce2e0fb3fc",
+      "    fn recover_expired(": "8eb7f7aab1f7c003c630588c03971fad9694d863a70c52247a71cf9799ffd4b1",
       "pub fn transaction<": "e6976a45c11b928d71a531753b22fe1aa1656badc55a06e405c7ce41c17a3613",
       "            \"attempt\" => {": "bf79d27446e167ba6146de1333b0f5ca930619fb15830f38057d7d6ec54a5bb4",
       "            \"attempt/refused\" => {": "5e652f64fc0e63c012edfc5c92a4e1b7c7e453fa1d1eba321968cd61236a6a60",
       "            \"release\" => {": "2fb520314c1ed0b6bd100c163cb6f9b71cf6c7a1ec6b1c66d89ff803fad92863",
       "            \"renew\" => {": "d46680b4df78d4d799f6bf9a29b5390b9b0ab025a2447e5c3b57bafa55a846c7",
       "            \"settle\" => {": "2bd6afe13cc13957238c4817c9187aef3f2eb6bd5cc8e7baaafcdb32421485db",
-      "            \"abandon\" => {": "75e90327228206d090c2e8f311fc617e0e859e0f34f67a3b6d8a365f2bb3fdeb",
+      "            \"abandon\" => {": "c50e04e36987d24e05ee2b4f802fa9f478ec92ed2fa5569f6b20ac04343b46a7",
       "fn reserve(": "ab8a8af087787098e4d878b7c3392c7bcd394fcc001710b6e6c25e0fecc40ca2",
       "fn denied_fingerprint(": "d8e2bfb7e3bb75321c8be8de6c0fbe5789cda37a559dfcd9cd4911cdef7025dc",
       "fn reconcile(": "6af82bd9b371325b83353200da594ddf99d81f7369a4e46f9d29ce8e96b82804",
@@ -22,12 +22,15 @@
       "fn all_refused(": "0f589feb320485ab57b0789bef42b3dc195eba89e4d488988ab92116d3abbd53",
       "fn release_unstarted(": "9f22559110b404114e353097c7266f97a8567be8967b6395d831883656009ca6"
     },
+    "crates/gateway/src/billing.rs": {
+      "pub fn check_spend(": "73c92875647a7c13fe72b9595d8c98e96ddd672c105ec223f70f65b9150d54a3"
+    },
     "crates/gateway/src/ledger.rs": {
       "    pub fn hold(": "5244b87e644146c2d5588aac5596e5056bb9e1dcddc64c1426dbc67fa7d9bcb1",
       "    pub fn settle_with_fee(": "b850a10e16dbc12c5802eb6f36699056c7f801068321930c348db0b45dd991b0",
       "    pub fn release(": "60638e2699996b5adec231d89c3b93168a0e24362785703e7bd0e8cb794cae26",
       "    pub fn mark_pending(": "29e8db4bbabf253d06374440cb1c3a88f684dbe6e60a6fefaa7222b91b9d6bd2",
-      "    fn insert(": "14d9b52783b23a9c0ad4a5e1a472a9ac8b094a6780d598c8d4ff4d812c5c3c27",
+      "    fn insert(": "bd813bdd02b9cf75a23287e3b9fd2945993d47c1ff1f27bd8183e254f8d44f55",
       "    fn resolution(": "290a0404b2ca12a8f6cb533357c60cdcc2df514be824fe7d99aae055da73c380",
       "    fn prior(": "a0c526b33631bd1223d8384a1909ee20cb27d165e74ef89393e0c612d1598585",
       "    fn find_hold(": "2cd7f3253c70cdabb73debb490697c7807b4efa968ce173c3c0d483c680087be"
@@ -44,6 +47,9 @@
       "    async fn run(mut self": "c99abc0b24eebf3a8ccf12e254b7991c92433a82c2e4c4cc7c455853996c4ef6",
       "    async fn pump(": "e4748988c7946ab4d18cc53bcf2247e8557e658559ed3b14e4409240d551eeef",
       "    async fn renew(": "b5d3196f194f5718e3ca0194b6bf1aee1b6df7139b7bab32f6adf3928807b491"
+    },
+    "crates/gateway/src/writer.rs": {
+      "pub fn change<": "d14ba5b1963640e629d6795b5360f1c55cfb948f931d98879e1c31168cf416f9"
     }
   }
 }

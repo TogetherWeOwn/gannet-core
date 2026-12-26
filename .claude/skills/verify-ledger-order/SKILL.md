@@ -1,6 +1,6 @@
 ---
 name: verify-ledger-order
-description: Check with TLA+ that no order of requests, retries, crashes, lost leases, late suppliers and reconciliation can lose or double money in the Gannet account object. Use it when you change reserve, attempt, settle, release, abandon, renew, the recovery alarm, reconciliation, the ledger's inserts, or the order in which the Worker calls them.
+description: Check with TLA+ that no order of requests, retries, crashes, lost leases, late suppliers and reconciliation can lose or double money in the Gannet account object. Use it when you change reserve, attempt, settle, release, abandon, renew, the recovery alarm, reconciliation, the ledger's inserts, the billing stop, or the order in which the Worker calls them.
 ---
 
 # Verify the order of the ledger's steps
@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of fourteen mistakes, put into the model one at a time, breaks its property.
+3. Each of eighteen mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 
@@ -36,6 +36,7 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `ReleasedMeansNoWork` | A returned hold means that no supplier worked and none still can. | Gannet pays the supplier and the customer pays nothing. |
 | `RowsAgree` | The request row and the ledger say the same. | A charged request looks open and is resolved again. |
 | `AnswerNeverChanges` | After a final answer, every repeat gets the same one. For a denial from an older Worker this holds at the same price. | A client reads a denial as a rate limit or a conflict and acts on it. |
+| `StoppedStartsNothing` | While billing stops the account, no new request gets a hold or a denial. | Gannet pays a supplier for a customer who has not paid. |
 | `NothingIsStranded` | A request whose Worker died does not stay active for ever. | A hold blocks the customer's money and stream slot. |
 
 ## What the model covers
@@ -52,7 +53,8 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
 | `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `alarm`, `arm`, `recover_expired` |
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `"reconcile/apply"`, `reconcile` |
-| One action is one step | `account.rs`: `tx`, `transaction` |
+| `Billing` | `billing.rs`: `check_spend`, which `insert` asks before a new hold or denial. `attempt` does not ask, so a request that has its hold goes on |
+| One action is one step | `account.rs`: `tx`, `transaction`. `writer.rs`: `change`, which runs the whole change of `tx` in one `transaction` and refuses it there if this object no longer holds its claim |
 
 The model starts with any of the requests already denied by an older Worker, which stored no question for the ID. Another question may then ask for the same ID.
 
@@ -64,9 +66,9 @@ Assumptions:
 
 - `transactionSync` commits everything or nothing.
 - A supplier that answers `not_started` never starts that attempt later. The simulated supplier keeps this promise. A real one must be asked.
-- An active request has an alarm, and an alarm that is due runs at some time. `"reserve"` sets the alarm after its transaction, so the model takes for granted that the object does not die between the two.
+- An active request has an alarm, and an alarm that is due runs at some time. `"reserve"` sets the alarm after its transaction, so the model takes for granted that the object does not die between the two. While this deployment may not write, or the balance differs from the rows, the alarm changes nothing and is set again. `NothingIsStranded` needs both to end at some time.
 
-Not covered: amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, who cancels and when, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
+Not covered: what makes billing stop an account and which balance an answer then shows (`crates/gateway/test/billing-stop.mjs` checks the balance), the writer rules in `writer.rs` and `term.rs` beyond the one transaction of `change`, amounts and rounding, which purse pays, rate windows and bursts, the shared pot, the stream slots, who cancels and when, computers, `/v1/ledger/*`, members and caps, two objects for one account, an older Worker that runs again after a rollback, and the native ledger in `src/ledger.rs`.
 
 ## When the check fails
 
