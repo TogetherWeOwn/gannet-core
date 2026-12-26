@@ -51,6 +51,7 @@ const PER_ROUTE = [
   't6_silent_evidence', 't6_stuck_evidence',
   'lease_timer_renewal', 'lease_slow_first_byte', 'lease_chunk_renewal_control', 'stale_completion', 'kill_writer_recover',
   'streams_third_refused',
+  't6_status_encoded_key',
   't7_twenty_bands', 't7_clock_boundaries', 't7_tokens', 't7_wallet_and_disabled', 't7_plan_change',
 ];
 /// Worker T5: M4 access in the account object.
