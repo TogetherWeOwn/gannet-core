@@ -21,6 +21,7 @@ const BREAKS = {
   'the unused part is lost': 'MoneyIsConserved',
   'a hold ignores the balance': 'NeverOverspent',
   'a late worker settles again': 'OneResolution',
+  'a live lease ignores row state': 'OneResolution',
   'a second reconciliation applies again': 'OneResolution',
   'unknown usage is charged in full': 'ChargedForWork',
   'an attempt is recorded after the call': 'ReleasedMeansNoWork',

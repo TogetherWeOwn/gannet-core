@@ -21,7 +21,7 @@ It takes about a minute and prints one line for each check. It exits 0 only if a
 
 1. The code that the model describes has not changed since someone last compared the two.
 2. Every property holds in every state of the model.
-3. Each of fourteen mistakes, put into the model one at a time, breaks its property.
+3. Each of fifteen mistakes, put into the model one at a time, breaks its property.
 
 Read each result with the pstack skill `/statechart`. It draws how a request moves between its states, and it tells a failure as its shortest path in plain words.
 
@@ -48,7 +48,7 @@ Read each result with the pstack skill `/statechart`. It draws how a request mov
 | `Attempt`, `Refused`, `Unsent` | `account.rs`: `"attempt"`, `"attempt/refused"`, `live`. `lib.rs`: `chat`, `refused` |
 | `Call`, `Hear` | `lib.rs`: `chat`. `relay.rs`: `run`, `pump` |
 | `Release` | `lib.rs`: `chat`, `spend_pot`. `account.rs`: `"release"`, `release_unstarted`, `all_refused`. `ledger.rs`: `release`, `find_hold` |
-| `Settle`, `SettleCancelled` | `account.rs`: `"settle"`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
+| `Settle`, `SettleCancelled`, `SettleTimedOut`, `LateSettle` | `account.rs`: `"settle"`, `live`. `ledger.rs`: `settle_with_fee`, `find_hold`, `resolution` |
 | `Abandon` | `lib.rs`: `uncertain`. `relay.rs`: `run`. `account.rs`: `"abandon"`, `to_pending`. `ledger.rs`: `mark_pending`, `find_hold` |
 | `Expire`, `Recover` | `lib.rs`: `keep_lease`. `relay.rs`: `renew`. `account.rs`: `"renew"`, `alarm`, `arm`, `recover_expired` |
 | `AskSupplier`, `Apply` | `lib.rs`: `reconcile`. `account.rs`: `"reconcile/apply"`, `reconcile` |
