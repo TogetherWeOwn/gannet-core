@@ -280,6 +280,7 @@ impl Ledger {
         if ["vm-pending:", "vm-settle:", "vm-release:", "vm-day:"]
             .iter()
             .any(|prefix| request.as_str().starts_with(prefix))
+            || names_resolution(request)
         {
             return Err(LedgerError::InvalidRequest);
         }
@@ -751,6 +752,15 @@ impl Ledger {
 enum Inserted {
     New(i64),
     Existing(Option<String>),
+}
+
+/// Whether `request` is a key that `account::event` makes for an entry of another request. Then
+/// that request could never go pending, settle or be released.
+fn names_resolution(request: &RequestKey) -> bool {
+    ["pending:", "settle:", "release:", "reconcile:"]
+        .iter()
+        .filter_map(|kind| request.as_str().strip_prefix(kind))
+        .any(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn head(hold: Receipt, event: &EventKey) -> Head {
