@@ -568,6 +568,75 @@ export async function t6_timeout_then_reconcile(t) {
   t.check('one stored settlement', settleRows(await state(t, acct)) === 1, null);
 }
 
+/// A supplier that takes the evidence question and never answers must not keep the money of requests at other suppliers.
+export async function t6_silent_evidence(t) {
+  const acct = t.acct('silentev');
+  await fund(t, acct, 'monthly', X);
+  await setPlan(t, acct, { seat_price: '100.000000000000' });
+  const all = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `ev-${n}`);
+  const lost = std({ chunks: 2, no_usage: true });
+  for (const request of all.slice(0, 7)) await chat(t.base(), acct, body(request), { scenario: lost });
+  await chat(t.base(), acct, body('ev-8'), { scenario: { ...lost, 'syn-a': { reject: true } } });
+  const states = async () => (await Promise.all(all.map(async (request) => (await status(t, acct, request)).state))).join();
+  const seven = Array(7).fill('pending').join();
+  t.check('eight requests wait for evidence, the last one at another supplier', await states() === `${seven},pending`, await states());
+
+  const from = t.provider.log.length;
+  const answers = Promise.withResolvers();
+  const silent = all.slice(0, 7).map((request) => `${acct}/${request}#1`);
+  for (const id of silent) t.provider.beforeResponse.set(id, () => answers.promise);
+  try {
+    const rec = await call(t.base(), '/system/reconcile', acct, {}).catch((e) => ({ error: String(e) }));
+    t.check('reconciliation ends although one supplier is silent', rec.status === 200, rec.error ?? rec.text);
+    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence').map(att);
+    t.check('after six questions without an answer, the other supplier comes first', asked.slice(6).join() === 'ev-8#2,ev-7#1', asked);
+    t.check('the request at the other supplier is settled, the others stay pending', await states() === `${seven},settled`, await states());
+    const { balance } = await state(t, acct);
+    t.check('one charge, and only the holds without evidence remain', balance.held === usd(7n * pico(HOLD)) && balance.spendable === minus(X, ...Array(7).fill(HOLD), CHARGE), balance);
+  } finally {
+    for (const id of silent) t.provider.beforeResponse.delete(id);
+    answers.resolve();
+  }
+  await call(t.base(), '/system/reconcile', acct, {});
+  const after = await state(t, acct);
+  t.check('once the supplier answers again, the others settle too', settleRows(after) === 8 && after.balance.held === ZERO && after.balance.spendable === minus(X, ...Array(8).fill(CHARGE)), after.balance);
+}
+
+/// A stuck question must not keep the money of the requests after it at the same supplier. Every run starts with the same
+/// request, so a run that gives up on the supplier there would never reach the others.
+export async function t6_stuck_evidence(t) {
+  const acct = t.acct('stuckev');
+  await fund(t, acct, 'monthly', X);
+  await setPlan(t, acct, { seat_price: '100.000000000000' });
+  const all = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `sq-${n}`);
+  for (const request of all) await chat(t.base(), acct, body(request), { scenario: std({ chunks: 2, no_usage: true }) });
+  const states = async () => (await Promise.all(all.map(async (request) => (await status(t, acct, request)).state))).join();
+  const six = Array(6).fill('pending').join();
+  t.check('eight requests wait for evidence of one supplier', await states() === `${six},pending,pending`, await states());
+
+  // As many stuck questions as a Worker can have open. The answer for the seventh comes later than a stream's first byte may.
+  const from = t.provider.log.length;
+  const answers = Promise.withResolvers();
+  const ids = all.map((request) => `${acct}/${request}#1`);
+  for (const id of ids.slice(0, 6)) t.provider.beforeResponse.set(id, () => answers.promise);
+  t.provider.beforeResponse.set(ids[6], () => sleep(2200));
+  try {
+    const rec = await call(t.base(), '/system/reconcile', acct, {}).catch((e) => ({ error: String(e) }));
+    t.check('reconciliation ends and reports each request in order', rec.status === 200 && rec.json.map((x) => x.request).join() === all.join(), rec.error ?? rec.text);
+    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence').map((e) => e.attempt).sort();
+    t.check('one run asks about every request once', asked.join() === ids.join(), asked);
+    t.check('the requests behind the stuck ones settle in that run', await states() === `${six},settled,settled`, await states());
+    const { balance } = await state(t, acct);
+    t.check('two charges, and only the stuck holds remain', balance.held === usd(6n * pico(HOLD)) && balance.spendable === minus(X, ...Array(6).fill(HOLD), CHARGE, CHARGE), balance);
+  } finally {
+    for (const id of ids) t.provider.beforeResponse.delete(id);
+    answers.resolve();
+  }
+  await call(t.base(), '/system/reconcile', acct, {});
+  const after = await state(t, acct);
+  t.check('once the supplier answers, the stuck ones settle too', settleRows(after) === 8 && after.balance.held === ZERO && after.balance.spendable === minus(X, ...Array(8).fill(CHARGE)), after.balance);
+}
+
 export async function t6_uncertain_status(t) {
   const a = await uncertain(t, 'u500', { 'syn-a': { status: 500 } }, 502);
   pendingChecks(t, a.s, 'upstream_uncertain', X);
@@ -585,6 +654,45 @@ export async function t6_partial_stream(t) {
   t.check('partial evidence stays pending: the partial-charge formula is reserved', mine?.result?.applied === false && mine.result.state === 'pending', mine?.result);
 }
 
+/// A supplier that stops in the middle of an answer and keeps the connection open. The shipped limit is 120 s, here it is 1.5 s.
+export async function t6_silent_mid_answer(t) {
+  const { vars } = t.rt;
+  const limit = 1500;
+  t.rt.vars = { ...vars, STREAM_SILENCE_TIMEOUT_MS: String(limit) };
+  await t.rt.restart();
+  try {
+    const from = t.provider.log.length;
+    const moving = t.acct('moving');
+    await fund(t, moving, 'monthly', X);
+    const [{ acct, r, s }, slow] = await Promise.all([
+      uncertain(t, 'midmute', { 'syn-a': { chunks: 4, gaps: { 3: 8000 }, on_close: 'finish', usage: USAGE } }),
+      chat(t.base(), moving, body('moving-1'), { scenario: std({ chunks: 6, pause_ms: 700 }) }),
+    ]);
+    const silence = r.end_ts - r.lines.findLast((l) => l.type === 'chunk').recv_ts;
+    t.check('the stream ends at the limit', silence >= limit - 100 && silence < limit + 2000, silence);
+    t.check('the client keeps both pieces and gets pending as the last line', r.chunks === 2 && r.lines.at(-1)?.type === 'pending' && r.lines.at(-1).cause === 'upstream_uncertain'
+      && r.lines.at(-1).status?.state === 'pending', r.lines.at(-1));
+    pendingChecks(t, s, 'upstream_uncertain', X);
+    const closed = await until(() => t.provider.since(from).find((e) => e.ev === 'close' && att(e) === 'midmute-1#1'), 2000);
+    t.check('the supplier call is aborted', closed?.after === 2, closed);
+
+    await until(() => t.provider.attempts.get(`${acct}/midmute-1#1`)?.evidence().state === 'completed', 12000);
+    for (let i = 0; i < 2; i++) await call(t.base(), '/system/reconcile', acct, {});
+    const after = await state(t, acct);
+    t.check('reconciliation leaves one debit and no hold', settleRows(after) === 1 && after.balance.held === ZERO && after.balance.spendable === minus(X, CHARGE), after.balance);
+    t.check('no second supplier is asked', starts(t, from, 'midmute-1').map((e) => e.route).join() === 'syn-a', starts(t, from, 'midmute-1'));
+
+    const pieces = slow.lines.filter((l) => l.type === 'chunk');
+    const took = pieces.at(-1)?.recv_ts - pieces[0]?.recv_ts;
+    t.check('an answer that pauses for less than the limit completes, although it takes longer in all', pieces.length === 6 && took > 2 * limit && slow.lines.at(-1)?.type === 'receipt', [pieces.length, took, slow.lines.at(-1)?.type]);
+    const paid = await state(t, moving);
+    t.check('it is charged once', settleRows(paid) === 1 && paid.balance.held === ZERO && paid.balance.spendable === minus(X, CHARGE), paid.balance);
+  } finally {
+    t.rt.vars = vars;
+    await t.rt.restart();
+  }
+}
+
 export async function t6_tool_call_failure(t) {
   const from = t.provider.log.length;
   const { r, s, acct } = await uncertain(t, 'tool', { 'syn-a': { chunks: 6, pause_ms: 50, tool_call_at: 2, die_after: 3, usage: USAGE } });
@@ -597,6 +705,32 @@ export async function t6_tool_call_failure(t) {
 export async function t6_missing_usage(t) {
   const { s } = await uncertain(t, 'nousage', { 'syn-a': { chunks: 3, no_usage: true } });
   pendingChecks(t, s, 'missing_usage', X);
+}
+
+/// The ledger names the entries that end a request `pending:`, `settle:`, `release:` or `reconcile:` and a hash of its key.
+/// If another request had such a name, nothing could end the first one: its hold and its stream slot would stay for ever.
+export async function t6_ledger_names(t) {
+  const acct = t.acct('names');
+  await fund(t, acct, 'monthly', X);
+  await setPlan(t, acct, { seat_price: '100.000000000000' });
+  const from = t.provider.log.length;
+  for (const kind of ['pending', 'settle', 'release', 'reconcile']) {
+    const r = await chat(t.base(), acct, body(eventKey(kind, 'cut-1')), { scenario: std({ chunks: 1 }) });
+    t.check(`a request can't take the name of the ledger's ${kind} entry`, r.status === 400 && r.body?.error === 'invalid_request', [r.status, r.body]);
+  }
+  const { entries } = await state(t, acct);
+  t.check('such a request is not stored and no supplier hears of it', entries.length === 1 && t.provider.since(from).length === 0, entries.map((e) => e.event_key));
+
+  await chat(t.base(), acct, body('cut-1'), { scenario: { 'syn-a': { chunks: 8, pause_ms: 50, die_after: 3, usage: USAGE } } });
+  const s = await until(async () => {
+    const s = await status(t, acct, 'cut-1');
+    return s?.state === 'pending' ? s : null;
+  });
+  pendingChecks(t, s, 'stream_broken', X);
+  const recovered = await call(t.base(), '/system/leases/recover', acct, {});
+  t.check('the recovery of the account works', recovered.status === 200, recovered.text);
+  const alike = await chat(t.base(), acct, body('pending:order-7'), { scenario: std({ chunks: 1 }) });
+  t.check('a key that only starts like one still works', last(alike, 'receipt')?.receipt.charged.total === CHARGE, [alike.status, alike.body]);
 }
 
 export async function t6_duplicate_usage(t) {
@@ -627,6 +761,29 @@ export async function t6_client_retry(t) {
   t.check('retry starts no supplier attempt', starts(t, from, 'retry-1').length === 0, null);
   const conflict = await chat(t.base(), acct, body('retry-1', { max_output_tokens: 1999 }), { scenario: std() });
   t.check('changed payload conflicts', conflict.status === 409, conflict.status);
+}
+
+/// A client puts the key into the path with `encodeURIComponent`, as for `/v1/receipts/`. After a broken stream this is how it
+/// learns that its money is held. "Unknown request" would tell it to ask, and pay, again under a new key.
+export async function t6_status_encoded_key(t) {
+  const acct = t.acct('enckey');
+  await fund(t, acct, 'monthly', X);
+  const read = async (path) => {
+    const { status, json } = await call(t.base(), `/v1/requests/${path}`, acct, null, 'GET');
+    return { status, json };
+  };
+  const cut = { 'syn-a': { chunks: 8, pause_ms: 50, die_after: 3, usage: USAGE } };
+  const keys = ['chat:2026-12-25/7', '50%25+#1?'];
+  for (const key of keys) {
+    const r = await chat(t.base(), acct, body(key), { scenario: cut });
+    t.check(`${key} broke off and is pending`, last(r, 'pending')?.status?.request === key, last(r, 'pending'));
+    const s = await read(encodeURIComponent(key));
+    t.check(`its status is found under the encoded key`, s.status === 200 && s.json.request === key && s.json.state === 'pending' && s.json.disputed === HOLD, [s.status, s.json?.error]);
+  }
+  const raw = await read(keys[0]);
+  t.check('a key with a bare slash and colon is still found', raw.status === 200 && raw.json.request === keys[0], raw.status);
+  const bad = await read('50%');
+  t.check('a path that is not encoded correctly is refused', bad.status === 400 && bad.json.error === 'invalid_request_key', bad);
 }
 
 // ---------- leases ----------

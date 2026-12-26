@@ -142,7 +142,9 @@ fn seats_and_results_stay_in_range() {
     assert!(Seats::new(0).is_err());
     assert!(Seats::new(MAX_SAFE + 1).is_err());
     assert_eq!(seats(MAX_SAFE).get(), MAX_SAFE);
-    assert!(serde_json::from_str::<Seats>("0").is_err());
+    let zero = serde_json::from_str::<Seats>("0").unwrap_err();
+    assert_eq!(zero.classify(), serde_json::error::Category::Data);
+    assert_eq!(serde_json::from_str::<Seats>("1").unwrap().get(), 1);
 
     assert!(quote(TierId::Usd2000, seats(4_099)).is_ok());
     assert_eq!(quote(TierId::Usd2000, seats(4_100)), Err(QuoteOutOfRange));

@@ -15,6 +15,7 @@
 | Status | `error` | When |
 | --- | --- | --- |
 | 400 | `invalid_json`, `invalid_prompt` | The body breaks a rule above. The detail gives a position and never repeats the body. |
+| 400 | `invalid_request` | The request ID is a name that the ledger gives its own entries: `pending:`, `settle:`, `release:` or `reconcile:` and 32 hex digits. |
 | 400 | `unknown_model` | The catalog has no such model. |
 | 401 | `unauthenticated` | The key is missing or wrong. |
 | 402 | (a denied receipt) | The balance does not cover the bound. |
@@ -47,6 +48,8 @@ A client can leave while a supplier still owes its answer. If every supplier tha
 | `client_gone` | The connection was lost without a cancel, and the supplier answered. |
 | `upstream_uncertain` | The supplier was silent for too long, broke off, or failed without saying that no work began. A cancel or a lost connection does not change this. |
 | `lease_expired` | Gannet itself stopped before the supplier answered. |
+
+A supplier has 10 seconds to start its answer (`FIRST_BYTE_TIMEOUT_MS`). After that it may be silent for 120 seconds at a time (`STREAM_SILENCE_TIMEOUT_MS`). Each piece of data starts the 120 seconds again, so a long answer that keeps moving is never cut off. At the limit Gannet ends the supplier call and asks nobody else. The stream ends with a `pending` line and the cause `upstream_uncertain`. The client keeps the pieces it already has, and reconciliation charges from the supplier's record.
 
 A cancel that gets `active` back always comes before the answer that follows. Reconciliation still charges such a request if the supplier's record shows that it completed the work.
 
