@@ -84,9 +84,9 @@ test('the replay without an error must end without a difference, also on a machi
 });
 
 test('a try after a standstill waits for the other cases', (t) => {
-  const { status, stdout, order } = planted(t, { [FEE]: [{ stood: true, first: receipt }, { first: receipt }], [OTHER]: [{ first: receipt }] });
+  // The cases run in the order of the list in planted.mjs, so the one to repeat is the first of the two.
+  const { status, stdout, order } = planted(t, { [OTHER]: [{ stood: true, first: receipt }, { first: receipt }], [FEE]: [{ first: charge }] });
   assert.equal(status, 0, stdout);
-  // The cases run in the order of the list in planted.mjs.
   const [fee, other] = [FEE, OTHER].map((name) => name.replaceAll(/\W+/g, '-'));
-  assert.deepEqual(order, order[1] === fee ? ['no-error', fee, other, fee] : ['no-error', other, fee, fee]);
+  assert.deepEqual(order, ['no-error', other, fee, other]);
 });
