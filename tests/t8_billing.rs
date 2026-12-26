@@ -2685,6 +2685,235 @@ fn repeated_refund_delivery_after_failure_is_acknowledged_and_mismatched_content
     assert_eq!(b.cash(), cash);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum RollbackEvent {
+    Pending {
+        key: String,
+    },
+    Failed {
+        key: String,
+    },
+    Paid {
+        key: String,
+        payment: String,
+        amount: Amount,
+        fee: Amount,
+        settled: bool,
+    },
+    Settled {
+        key: String,
+        payment: String,
+        net: Amount,
+    },
+    Refund {
+        key: String,
+        payment: String,
+        refund: String,
+        amount: Amount,
+    },
+    Trigger {
+        key: String,
+    },
+    Boundary {
+        key: String,
+        end_ms: i64,
+    },
+}
+
+// Strict mirror of the documented rollback builds (9cac851 and 5e3aa46).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct RollbackBilling {
+    revision: u64,
+    generation: u64,
+    subscription: Option<Value>,
+    invoice_credit: Amount,
+    reload: Value,
+    month: String,
+    orders: BTreeMap<String, Value>,
+    commands: Value,
+    deliveries: BTreeMap<String, RollbackEvent>,
+    refunds: BTreeMap<String, (String, String, Amount)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    failures: BTreeMap<String, Value>,
+    boundaries: BTreeMap<String, i64>,
+}
+
+#[test]
+fn failed_and_canceled_refund_books_open_in_rollback_readers_and_keep_replay_and_conflict_guards() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    a.deliver(Some(&link), "evt_paid", payment(&link, 610, true))
+        .unwrap();
+    let refund_failed = |refund: &str, cents: u64| Event::RefundFailed {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: refund.into(),
+        amount: money(cents),
+    };
+    // First refund accepted as Refund, then fails under a separate RefundFailed delivery.
+    a.observe(
+        Some(&link),
+        "evt_re_1",
+        returned(&link, "re_1", 20000),
+        money(20000),
+    )
+    .unwrap();
+    let read_1 = a.read(&link, Amount::ZERO, Some(&[failed("re_1", 20000)]));
+    a.apply(
+        Some(&link),
+        "evt_fail_1",
+        refund_failed("re_1", 20000),
+        Some(read_1),
+    )
+    .unwrap();
+    // Second refund exercises the canceled path (same has_failed / RefundFailed code path).
+    a.observe(
+        Some(&link),
+        "evt_cancel_created",
+        returned(&link, "re_cancel", 20000),
+        money(20000),
+    )
+    .unwrap();
+    let read_cancel = a.read(
+        &link,
+        Amount::ZERO,
+        Some(&[ended("re_cancel", 20000, Some("txn_re_cancel"))]),
+    );
+    a.apply(
+        Some(&link),
+        "evt_cancel_1",
+        refund_failed("re_cancel", 20000),
+        Some(read_cancel),
+    )
+    .unwrap();
+    // Third failed refund gives a distinct failed refund ID for mismatch checks.
+    a.observe(
+        Some(&link),
+        "evt_re_2",
+        returned(&link, "re_2", 20000),
+        money(20000),
+    )
+    .unwrap();
+    let read_2 = a.read(&link, Amount::ZERO, Some(&[failed("re_2", 20000)]));
+    a.apply(
+        Some(&link),
+        "evt_fail_2",
+        refund_failed("re_2", 20000),
+        Some(read_2),
+    )
+    .unwrap();
+
+    // Uninvolved account with no refund must also decode cleanly.
+    let mut plain = Account::new();
+    let plain_link = wallet_order(&mut plain, "wallet");
+    plain
+        .deliver(
+            Some(&plain_link),
+            "evt_plain_paid",
+            payment(&plain_link, 610, true),
+        )
+        .unwrap();
+
+    let a_json = serde_json::to_string(&a.book).unwrap();
+    let plain_json = serde_json::to_string(&plain.book).unwrap();
+    assert!(!a_json.contains("refund_failed"), "{a_json}");
+    assert!(!plain_json.contains("refund_failed"), "{plain_json}");
+
+    let a_old: RollbackBilling = serde_json::from_str(&a_json).unwrap();
+    let plain_old: RollbackBilling = serde_json::from_str(&plain_json).unwrap();
+    assert_eq!(a_old.revision, a.book.revision());
+    assert_eq!(a_old.failures.len(), 3);
+    assert_eq!(a_old.deliveries.len(), 7);
+    assert_eq!(plain_old.revision, plain.book.revision());
+    assert!(plain_old.failures.is_empty());
+    assert_eq!(a.cash(), (money(20400), false, total(0), 19390, 0));
+    assert_eq!(plain.cash(), (money(20400), false, total(0), 19390, 0));
+
+    // Roll-forward from the rollback reader preserves revision and report totals.
+    let roundtrip: Billing = serde_json::from_str(&serde_json::to_string(&a_old).unwrap()).unwrap();
+    assert_eq!(roundtrip.revision(), a.book.revision());
+    assert_eq!(roundtrip.report().unwrap(), a.book.report().unwrap());
+
+    // Exact replays of original, failed, and canceled deliveries stay acknowledged unchanged.
+    let rev = serde_json::to_value(&a.book).unwrap()["revision"].clone();
+    let books = a.books();
+    let cash = a.cash();
+    for (delivery, refund) in [
+        ("evt_re_1", "re_1"),
+        ("evt_fail_1", "re_1"),
+        ("evt_cancel_1", "re_cancel"),
+    ] {
+        a.observe(
+            Some(&link),
+            delivery,
+            refund_failed(refund, 20000),
+            Amount::ZERO,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&a.book).unwrap()["revision"], rev);
+        assert_eq!(a.books(), books);
+        assert_eq!(a.cash(), cash);
+    }
+
+    // Mismatched content under either the original or failed delivery ID is refused.
+    for delivery in ["evt_re_1", "evt_fail_1"] {
+        for bad in [
+            refund_failed("re_2", 20000),
+            refund_failed("re_1", 19900),
+            Event::Pending {
+                key: link.key.clone(),
+            },
+            payment(&link, 610, true),
+        ] {
+            assert_eq!(
+                a.observe(Some(&link), delivery, bad, Amount::ZERO)
+                    .unwrap_err(),
+                Error::Conflict
+            );
+        }
+        let wrong_account = Notification {
+            account: AccountId::parse("acct_other").unwrap(),
+            currency: "USD".into(),
+            price_version: PRICE_VERSION.into(),
+            delivery: delivery.into(),
+            event: refund_failed("re_1", 20000),
+            clock_ms: None,
+        };
+        let before = serde_json::to_vec(&a.book).unwrap();
+        let read = a.read(&link, Amount::ZERO, None);
+        assert_eq!(
+            a.book
+                .notify_stripe(&a.ctx, &link, Some(wrong_account), &read)
+                .unwrap_err(),
+            Error::Invalid
+        );
+        assert_eq!(serde_json::to_vec(&a.book).unwrap(), before);
+        assert_eq!(
+            a.observe(
+                Some(&link),
+                delivery,
+                returned(&link, "re_1", 20000),
+                Amount::ZERO,
+            )
+            .unwrap_err(),
+            Error::Stale
+        );
+    }
+
+    // A new delivery ID with a wrong amount must still be refused by the RefundFailed arm.
+    assert_eq!(
+        a.observe(
+            Some(&link),
+            "evt_new_wrong_amount",
+            refund_failed("re_1", 19900),
+            Amount::ZERO,
+        )
+        .unwrap_err(),
+        Error::Conflict
+    );
+}
+
 impl Account {
     fn pay_as(&mut self, delivery: &str, key: &str, amount: u64, fee: u64) -> View {
         self.event(delivery, paid(key, amount, fee)).unwrap()

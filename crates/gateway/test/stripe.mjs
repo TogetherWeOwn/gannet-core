@@ -802,6 +802,7 @@ async function failedRefund(rt, makeOwner) {
   const afterRestore = await snapshot();
   await rt.send(repeatCreated);
   assert.deepEqual(await snapshot(), afterRestore);
+  assertRollbackCompatible(await rt.stored());
   console.log('M7 failed refund unproven records=' + (Object.keys({ ...unproven, ...silence }).length + 2) + ' changing answers=' + contradictions + ' stayed paused. Failure before, after and between notices restored each credit once, postings=11');
 }
 
@@ -1819,6 +1820,101 @@ export async function restoredAlone(makeOwner = wireOwner, only = Object.keys(pu
   console.log('M7 put back as a pair, or alone from the pending checkout: one posting and one seat. Alone from before the seat checkout: a pool sold the seat twice, and an account never got the payment. An unlinked account went back alone');
 }
 
+const ROLLBACK_EVENT_FIELDS = {
+  pending: ['key', 'op'],
+  failed: ['key', 'op'],
+  paid: ['amount', 'fee', 'key', 'op', 'payment', 'settled'],
+  settled: ['key', 'net', 'op', 'payment'],
+  refund: ['amount', 'key', 'op', 'payment', 'refund'],
+  trigger: ['key', 'op'],
+  boundary: ['end_ms', 'key', 'op'],
+};
+
+function assertRollbackCompatible(stored) {
+  for (const obj of stored.filter(o => o.kind === 'account')) {
+    const raw = (new Map(obj.rows).get('gateway_meta') ?? []).find(r => r.k === 'billing')?.v;
+    if (!raw) continue;
+    const book = JSON.parse(raw);
+    for (const [id, event] of Object.entries(book.deliveries ?? {})) {
+      const expected = Object.hasOwn(ROLLBACK_EVENT_FIELDS, event?.op) ? ROLLBACK_EVENT_FIELDS[event.op] : null;
+      assert.ok(expected, `${obj.name} delivery ${id} uses incompatible op ${JSON.stringify(event?.op)}`);
+      assert.deepEqual(Object.keys(event).sort(), expected, `${obj.name} delivery ${id} has incompatible fields`);
+    }
+  }
+}
+
+async function rollbackAfterFailedRefund(makeOwner) {
+  const failedRow = { ...wallet, tag: 'rb_failed' }, plainRow = { ...wallet, tag: 'rb_plain' };
+  const rt = runtime(plans.map(p => p.tier), [failedRow, plainRow].map(accountFor));
+  try {
+    await rt.deploy(1);
+    await rt.migrate();
+    const paidA = await begin(rt, failedRow, makeOwner), paidB = await begin(rt, plainRow, makeOwner);
+    await pay(rt, paidA);
+    await pay(rt, paidB);
+    const refunds = refundsOf(paidA.sale, rt.records);
+    const r1 = refunds.add(wallet.cents), r1Created = refunds.notice(r1, 'refund.created');
+    await rt.send(r1Created);
+    refunds.fail(r1);
+    const r1Failed = refunds.notice(r1, 'refund.failed');
+    await rt.send(r1Failed);
+    const r2 = refunds.add(wallet.cents), r2Created = refunds.notice(r2, 'refund.created');
+    await rt.send(r2Created);
+    refunds.fail(r2, 'canceled');
+    const r2Canceled = refunds.notice(r2, 'refund.failed');
+    await rt.send(r2Canceled);
+    const r3 = refunds.add(wallet.cents);
+    await rt.send(refunds.notice(r3, 'refund.created'));
+    refunds.fail(r3);
+    await rt.send(refunds.notice(r3, 'refund.failed'));
+    assertRollbackCompatible(await rt.stored());
+
+    await rt.deploy(2);
+    await rt.migrate();
+    const snapshot = async c => {
+      const { database_size, ...ledger } = await rt.system(c.account, 'ledger/state');
+      return {
+        revision: (await c.call({ op: 'view' })).revision,
+        report: await rt.system(c.account, 'billing/report'),
+        ledger,
+      };
+    };
+    for (const c of [paidA, paidB]) {
+      const s = await snapshot(c);
+      assert.equal(s.ledger.balance.wallet, usd(wallet.grant));
+      assert.equal(s.report.refunds, usd(0));
+      assert.equal(s.report.suspense_pico, '0');
+    }
+    const before = await snapshot(paidA);
+    for (const event of [r1Created, r1Failed, r2Created, r2Canceled]) {
+      await rt.send(event);
+      assert.deepEqual(await snapshot(paidA), before);
+    }
+    for (const [baseEvent, type] of [[r1Created, 'refund.created'], [r1Failed, 'refund.failed']]) {
+      const eventPath = 'events/' + baseEvent.id, savedEvent = rt.records.get(eventPath);
+      const alteredAmount = structuredClone(baseEvent);
+      alteredAmount.data.object.amount = wallet.cents - 1;
+      const differentType = { ...notice(paidA.sale, 'invoice.paid', 'rb_swap'), id: baseEvent.id };
+      const otherFailed = { ...refunds.notice(r3, type, 'rb_swap'), id: baseEvent.id };
+      for (const [body, swap] of [
+        [alteredAmount, false],
+        [alteredAmount, true],
+        [differentType, false],
+        [differentType, true],
+        [otherFailed, true],
+      ]) {
+        rt.records.set(eventPath, swap ? structuredClone(body) : savedEvent);
+        await rt.send(body, 409);
+        assert.deepEqual(await snapshot(paidA), before);
+      }
+      rt.records.set(eventPath, savedEvent);
+      await rt.send(baseEvent);
+      assert.deepEqual(await snapshot(paidA), before);
+    }
+    console.log('M7 rollback after failed and canceled refund: both accounts compatible, balances=204, replays=200, mismatches=409');
+  } finally { await rt.close(); }
+}
+
 export async function runPaired(makeOwner) {
   const rt = runtime(plans.map(p => p.tier), [...cases, extraSeat, expired, successor, lapsed, returned, bystander, undone, hidden, unmoved, rival, sooner].map(accountFor));
   try {
@@ -1882,6 +1978,7 @@ export async function runPaired(makeOwner) {
   await mistyped(makeOwner);
   await labelled(makeOwner);
   await restoredAlone(makeOwner);
+  await rollbackAfterFailedRefund(makeOwner);
 }
 
 if (import.meta.main) await runPaired(wireOwner);
