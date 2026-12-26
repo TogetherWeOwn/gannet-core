@@ -276,7 +276,23 @@ impl Billing {
                 }
             }
         }
-        next.deliveries.insert(input.delivery, input.event);
+        // Store failed-refund deliveries under the existing Refund variant so both
+        // documented rollback builds can decode the books while keeping 4-field identity.
+        let stored = match input.event {
+            Event::RefundFailed {
+                key,
+                payment,
+                refund,
+                amount,
+            } => Event::Refund {
+                key,
+                payment,
+                refund,
+                amount,
+            },
+            event => event,
+        };
+        next.deliveries.insert(input.delivery, stored);
         self.commit(next, &ctx)
     }
 
