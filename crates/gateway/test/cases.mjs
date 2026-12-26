@@ -573,34 +573,33 @@ export async function t6_silent_evidence(t) {
   const acct = t.acct('silentev');
   await fund(t, acct, 'monthly', X);
   await setPlan(t, acct, { seat_price: '100.000000000000' });
-  const all = [1, 2, 3, 4, 5, 6, 7].map((n) => `ev-${n}`);
+  const all = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `ev-${n}`);
   const lost = std({ chunks: 2, no_usage: true });
-  for (const request of all.slice(0, 6)) await chat(t.base(), acct, body(request), { scenario: lost });
-  await chat(t.base(), acct, body('ev-7'), { scenario: { ...lost, 'syn-a': { reject: true } } });
+  for (const request of all.slice(0, 7)) await chat(t.base(), acct, body(request), { scenario: lost });
+  await chat(t.base(), acct, body('ev-8'), { scenario: { ...lost, 'syn-a': { reject: true } } });
   const states = async () => (await Promise.all(all.map(async (request) => (await status(t, acct, request)).state))).join();
-  const six = Array(6).fill('pending').join();
-  t.check('seven requests wait for evidence, the last one at another supplier', await states() === `${six},pending`, await states());
+  const seven = Array(7).fill('pending').join();
+  t.check('eight requests wait for evidence, the last one at another supplier', await states() === `${seven},pending`, await states());
 
   const from = t.provider.log.length;
   const answers = Promise.withResolvers();
-  const silent = all.slice(0, 6).map((request) => `${acct}/${request}#1`);
+  const silent = all.slice(0, 7).map((request) => `${acct}/${request}#1`);
   for (const id of silent) t.provider.beforeResponse.set(id, () => answers.promise);
   try {
     const rec = await call(t.base(), '/system/reconcile', acct, {}).catch((e) => ({ error: String(e) }));
     t.check('reconciliation ends although one supplier is silent', rec.status === 200, rec.error ?? rec.text);
-    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence');
-    const other = asked.find((e) => att(e) === 'ev-7#2');
-    t.check('the other supplier is asked before the silent one runs out of time', other?.t - asked[0]?.t < 1500, asked.map((e) => [att(e), Math.round(e.t - asked[0].t)]));
-    t.check('the request at the other supplier is settled, the others stay pending', await states() === `${six},settled`, await states());
+    const asked = t.provider.since(from).filter((e) => e.ev === 'evidence').map(att);
+    t.check('after six questions without an answer, the other supplier comes first', asked.slice(6).join() === 'ev-8#2,ev-7#1', asked);
+    t.check('the request at the other supplier is settled, the others stay pending', await states() === `${seven},settled`, await states());
     const { balance } = await state(t, acct);
-    t.check('one charge, and only the holds without evidence remain', balance.held === usd(6n * pico(HOLD)) && balance.spendable === minus(X, ...Array(6).fill(HOLD), CHARGE), balance);
+    t.check('one charge, and only the holds without evidence remain', balance.held === usd(7n * pico(HOLD)) && balance.spendable === minus(X, ...Array(7).fill(HOLD), CHARGE), balance);
   } finally {
     for (const id of silent) t.provider.beforeResponse.delete(id);
     answers.resolve();
   }
   await call(t.base(), '/system/reconcile', acct, {});
   const after = await state(t, acct);
-  t.check('once the supplier answers again, the others settle too', settleRows(after) === 7 && after.balance.held === ZERO && after.balance.spendable === minus(X, ...Array(7).fill(CHARGE)), after.balance);
+  t.check('once the supplier answers again, the others settle too', settleRows(after) === 8 && after.balance.held === ZERO && after.balance.spendable === minus(X, ...Array(8).fill(CHARGE)), after.balance);
 }
 
 /// A stuck question must not keep the money of the requests after it at the same supplier. Every run starts with the same

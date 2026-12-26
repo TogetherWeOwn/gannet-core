@@ -22,13 +22,13 @@ mod system;
 mod web;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::time::Duration;
 
 use futures_channel::oneshot;
-use futures_util::future::{Either, select};
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
+use futures_util::future::{Either, join_all, select};
 use gannet_core::access::policy::Refusal;
 use gannet_core::access::{AccessError, ApiKey};
 use gannet_core::catalog::{Catalog, Usage};
@@ -45,7 +45,7 @@ use worker::{
 
 pub use account::Account;
 use account::{
-    AbandonIn, AttemptIn, AttemptRef, Evidence, Fail, Lease,
+    AbandonIn, AttemptIn, AttemptRef, AttemptView, Evidence, Fail, Lease,
     PendingCause::{self, ClientGone, UpstreamUncertain},
     PendingItem, ReconcileIn, Reconciled, Renewed, RequestRef, RequestStatus, ReserveIn, Reserved,
     json, var_i64,
@@ -938,8 +938,8 @@ fn supplier_request(
     Request::new_with_init(&format!("{}/v1/stream", route.url), &init)
 }
 
-/// How many evidence questions one reconciliation has open. Cloudflare lets a Worker wait for the
-/// response headers of six connections at once.
+/// How many pending requests one reconciliation asks about at once. Cloudflare lets a Worker wait
+/// for the response headers of six connections.
 const EVIDENCE_AT_ONCE: usize = 6;
 
 /// Asks each supplier for its own record of every attempt on a pending request and
@@ -956,7 +956,8 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
         (var_i64(&gate.env, "FIRST_BYTE_TIMEOUT_MS", 10_000).max(1) as u64).saturating_mul(2),
     );
     let (gate, routes) = (&gate, &routes);
-    let resolve = |(place, item): (usize, PendingItem)| async move {
+    let ask = |item: PendingItem| async move {
+        let mut unanswered = Vec::new();
         let mut completed = Vec::new();
         let mut no_work = 0;
         let mut stopped = 0;
@@ -996,6 +997,7 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
                 Either::Left((None, _)) => continue,
                 Either::Right(_) => {
                     controller.abort();
+                    unanswered.push(route.id.clone());
                     continue;
                 }
             };
@@ -1031,40 +1033,42 @@ async fn reconcile(gate: Gate) -> worker::Result<Response> {
             (0, n, s) if s > 0 && n + s == uncertain.len() => Evidence::Ended,
             _ => Evidence::Inconclusive,
         };
-        let applied: Result<Reconciled, _> = gate
-            .call(
-                "reconcile/apply",
-                &ReconcileIn {
-                    request: item.request.clone(),
-                    evidence,
-                },
-            )
-            .await;
-        let result = match applied {
-            Ok(r) => serde_json::json!({ "request": item.request, "result": r }),
-            Err(e) => {
-                serde_json::json!({ "request": item.request, "error": e.status, "detail": e.body })
-            }
-        };
-        Ok::<_, worker::Error>((place, result))
+        Ok::<_, worker::Error>((item.request, evidence, unanswered))
     };
-    // Each supplier has its own queue and hears several questions at once. So a question without
-    // an answer keeps no other request waiting, and a silent supplier no other supplier.
-    let mut queues = BTreeMap::<_, Vec<_>>::new();
-    for (place, item) in pending.into_iter().enumerate() {
-        let route = item.attempts.last().map(|a| a.route.clone());
-        queues.entry(route).or_default().push((place, item));
+    let mut results = Vec::new();
+    let mut queue = VecDeque::from(pending);
+    // After a question without an answer, the other requests of that supplier go behind those of
+    // the others. They are still asked about in this run, because the next one starts like this one.
+    let mut silent = Vec::new();
+    let mut behind = VecDeque::new();
+    while !queue.is_empty() {
+        let mut round = Vec::new();
+        while round.len() < EVIDENCE_AT_ONCE
+            && let Some(item) = queue.pop_front()
+        {
+            let waits = |a: &AttemptView| a.outcome != "refused" && silent.contains(&a.route);
+            if item.attempts.iter().any(waits) {
+                behind.push_back(item);
+            } else {
+                round.push(ask(item));
+            }
+        }
+        for asked in join_all(round).await {
+            let (request, evidence, unanswered) = asked?;
+            silent.extend(unanswered);
+            let input = ReconcileIn { request, evidence };
+            let applied: Result<Reconciled, _> = gate.call("reconcile/apply", &input).await;
+            results.push(match applied {
+                Ok(r) => serde_json::json!({ "request": input.request, "result": r }),
+                Err(e) => {
+                    serde_json::json!({ "request": input.request, "error": e.status, "detail": e.body })
+                }
+            });
+        }
+        if queue.is_empty() {
+            silent.clear();
+            std::mem::swap(&mut queue, &mut behind);
+        }
     }
-    let share = (EVIDENCE_AT_ONCE / queues.len().max(1)).max(1);
-    let queues = queues
-        .into_values()
-        .map(|queue| stream::iter(queue).map(resolve).buffer_unordered(share));
-    let mut results = stream::select_all(queues)
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .collect::<worker::Result<Vec<_>>>()?;
-    results.sort_unstable_by_key(|(place, _)| *place);
-    let results: Vec<_> = results.into_iter().map(|(_, result)| result).collect();
     json(200, &results)
 }
