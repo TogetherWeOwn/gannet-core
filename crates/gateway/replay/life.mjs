@@ -302,8 +302,9 @@ export class Life {
       if (lost) return this.check(ask);
       this.same('receipt', receipt, ended(answer));
       if (step.ending.startsWith('twice')) {
-        const { type, result } = answer.lines.at(-1);
-        this.same('second usage', ['duplicate_usage', step.ending === 'twice_same' ? 'original_receipt' : 'rejected'], [type, result]);
+        const { type, result, status } = answer.lines.at(-1);
+        // Core also says `rejected`, with status 504, if the account object gave no answer in time. Only 409 is its refusal.
+        this.same('second usage', ['duplicate_usage', ...(step.ending === 'twice_same' ? ['original_receipt', undefined] : ['rejected', 409])], [type, result, status]);
       }
       return this.tally('answers', 'settled');
     }
