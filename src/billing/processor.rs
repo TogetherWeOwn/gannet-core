@@ -415,13 +415,22 @@ impl Billing {
         let mut next = self.clone();
         let news = next.learn(&link.key, read)?;
         let applied = next.settle(ctx, link, input, read);
+        let rival_on_failure = read.refunds.keys().any(|id| {
+            next.failures.contains_key(id)
+                && next
+                    .orders
+                    .get(&link.key)
+                    .is_some_and(|order| order.refunds_seen.contains_key(id))
+        });
+        let applied = match applied {
+            Err(Error::Stale) if rival_on_failure => Err(Error::Conflict),
+            other => other,
+        };
         if news && next.revision == self.revision {
-            let error = match applied {
-                Ok((_, error)) => error,
-                Err(Error::Stale) if next.has_open_refund(&link.key) => Some(Error::Conflict),
-                Err(error) => Some(error),
-            };
-            return Ok((self.commit(next, ctx)?, error));
+            return Ok((
+                self.commit(next, ctx)?,
+                applied.map_or_else(Some, |(_, e)| e),
+            ));
         }
         let applied = applied?;
         *self = next;

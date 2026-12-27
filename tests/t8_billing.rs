@@ -3053,6 +3053,15 @@ fn stale_refund_failed_read_is_retryable_and_preserves_conflicts() {
     assert!(b.book.has_open_refunds());
     assert!(b.book.blocks_spend(b.ctx.now_ms));
     assert_eq!(b.cash().4, 0);
+    // Repeating the same stale read once the rival name is already stored (news == false,
+    // as after Api::keep()) still returns Conflict without raising processor_returned.
+    assert_eq!(
+        b.book
+            .notify_stripe(&b.ctx, &link, None, &rival_read)
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(b.cash().4, 0);
     let mut heal = b.read(&link, Amount::ZERO, Some(&[failed("re_1", 20000)]));
     heal.proven
         .get_mut("re_1")
