@@ -449,7 +449,22 @@ impl Driver {
         let mut first: Option<SettleIn> = None;
         let mut repeated = None;
         let mut conflict = None;
-        while let Some(next) = body.next().await {
+        let limit = var_i64(&self.gate.env, "STREAM_SILENCE_TIMEOUT_MS", 120_000);
+        let limit = Duration::from_millis(limit as u64);
+        loop {
+            // The limit counts only while the relay waits for the supplier, never for a slow client.
+            let next = match select(body.next(), pin!(Delay::from(limit))).await {
+                Either::Left((Some(next), _)) => next,
+                Either::Left((None, _)) => break,
+                // A cancel, a lost client or a lost lease aborted the call first, and is the cause.
+                Either::Right(_) if self.shared.controller.signal().aborted() => {
+                    return self.broken();
+                }
+                Either::Right(_) => {
+                    self.shared.controller.abort();
+                    return End::Pending(PendingCause::UpstreamUncertain);
+                }
+            };
             let Ok(bytes) = next else {
                 return self.broken();
             };
