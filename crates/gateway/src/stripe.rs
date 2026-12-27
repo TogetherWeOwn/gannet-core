@@ -325,6 +325,39 @@ impl<'a> Api<'a> {
         refunds
     }
 
+    /// Refunds that an API answer (not the notice alone) still reported as standing,
+    /// mapped to their amount when every source agreed on one amount for that ID.
+    fn standing(&self, link: &StripeLink) -> BTreeMap<String, Amount> {
+        let mut amounts: BTreeMap<String, Option<Amount>> = BTreeMap::new();
+        let mut standing = BTreeSet::new();
+        for (from_api, refund) in self
+            .told
+            .iter()
+            .map(|refund| (false, refund))
+            .chain(self.answers.borrow().iter().map(|refund| (true, refund)))
+        {
+            let Ok(id) = name(&refund["id"], "re_") else {
+                continue;
+            };
+            let amt = refund_of(refund, link).and_then(amount).ok();
+            amounts
+                .entry(id.to_owned())
+                .and_modify(|prev| {
+                    if *prev != amt {
+                        *prev = None;
+                    }
+                })
+                .or_insert(amt);
+            if from_api && is_standing(refund) {
+                standing.insert(id.to_owned());
+            }
+        }
+        standing
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), (*amounts.get(&id)?)?)))
+            .collect()
+    }
+
     /// Looks for the owner of every name that was not proven for its refund. Only a name with
     /// another owner is taken out. False means that a record could not be read now.
     async fn attribute(&self, refunds: &mut BTreeMap<String, RefundSeen>) -> bool {
@@ -540,8 +573,8 @@ async fn deliver(
     notice: (Option<&str>, &str),
     snapshot: &Value,
 ) -> Check<()> {
-    let mut api = Api::new(&gate.env, refunds_in(snapshot))?;
     for _ in 0..READS {
+        let mut api = Api::new(&gate.env, refunds_in(snapshot))?;
         if settle(&mut api, config, gate, key, notice, snapshot).await? {
             return Ok(());
         }
@@ -557,6 +590,7 @@ type Purchase = (
     Returns,
     BTreeMap<String, RefundSeen>,
     bool,
+    BTreeMap<String, Amount>,
 );
 
 async fn purchase(gate: &Gate, key: &str) -> Check<Purchase> {
@@ -579,7 +613,7 @@ async fn settle<'a>(
     (event_id, kind): (Option<&str>, &str),
     snapshot: &Value,
 ) -> Check<bool> {
-    let (link, paid_seats, unpaid, since, known, reread) = purchase(gate, key).await?;
+    let (link, paid_seats, unpaid, since, known, reread, failures) = purchase(gate, key).await?;
     require(config.accepts(&link) && link.account == gate.account && link.key == key)?;
     api.known = known;
     if api.purchase.is_none() {
@@ -607,6 +641,13 @@ async fn settle<'a>(
     };
     let mut refunds = api.seen(&link);
     let attributed = api.attribute(&mut refunds).await;
+    for (id, amt) in api.standing(&link) {
+        if failures.get(&id) == Some(&amt)
+            && let Some(seen) = refunds.get_mut(&id)
+        {
+            seen.failed = false;
+        }
+    }
     // The account must learn of a return, and of everything that was said about a refund, even
     // when the event cannot be used.
     let (event, rejected) = match change {
@@ -815,6 +856,13 @@ fn has_failed(refund: &Value) -> bool {
     matches!(refund["status"].as_str(), Some("failed" | "canceled"))
 }
 
+fn is_standing(refund: &Value) -> bool {
+    matches!(
+        refund["status"].as_str(),
+        Some("succeeded" | "pending" | "requires_action")
+    )
+}
+
 /// The transaction that took a refund's money, and the one that brought it back.
 const OUT: &str = "balance_transaction";
 const BACK: &str = "failure_balance_transaction";
@@ -920,10 +968,7 @@ async fn refund_list(api: &Api<'_>, link: &StripeLink) -> Check<()> {
         if has_failed(&refund) {
             reversal(api, &refund, cents).await?;
         } else {
-            require(matches!(
-                refund["status"].as_str(),
-                Some("succeeded" | "pending" | "requires_action")
-            ))?;
+            require(is_standing(&refund))?;
         }
         require(listed.insert(refund_id.to_owned()))?;
     }

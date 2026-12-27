@@ -338,6 +338,15 @@ impl Billing {
         Some(seen)
     }
 
+    /// Refunds of this order whose failure is already recorded, mapped to their amount.
+    pub fn stripe_failures(&self, key: &str) -> BTreeMap<String, Amount> {
+        self.failures
+            .iter()
+            .filter(|(_, failure)| failure.key == key)
+            .map(|(id, failure)| (id.clone(), failure.amount))
+            .collect()
+    }
+
     /// Whether something that was said about a refund is not explained yet. New spend waits for
     /// that. An earlier Worker would take less for an explanation.
     pub fn has_open_refunds(&self) -> bool {
@@ -407,10 +416,12 @@ impl Billing {
         let news = next.learn(&link.key, read)?;
         let applied = next.settle(ctx, link, input, read);
         if news && next.revision == self.revision {
-            return Ok((
-                self.commit(next, ctx)?,
-                applied.map_or_else(Some, |(_, e)| e),
-            ));
+            let error = match applied {
+                Ok((_, error)) => error,
+                Err(Error::Stale) if next.has_open_refund(&link.key) => Some(Error::Conflict),
+                Err(error) => Some(error),
+            };
+            return Ok((self.commit(next, ctx)?, error));
         }
         let applied = applied?;
         *self = next;
@@ -511,6 +522,20 @@ impl Billing {
         read: &ChargeRead,
         known: Amount,
     ) -> Result<Vec<(String, Failure)>, Error> {
+        let mut stale = false;
+        for (id, refund) in &read.refunds {
+            if let Some(prior) = self.failures.get(id) {
+                if (&prior.key, prior.amount) != (&link.key, refund.amount) {
+                    return Err(Error::Conflict);
+                }
+                if !refund.failed {
+                    stale = true;
+                }
+            }
+        }
+        if stale {
+            return Err(Error::Stale);
+        }
         if !read.complete {
             return if read.returned < known {
                 Err(Error::Conflict)
@@ -526,9 +551,6 @@ impl Billing {
         for (id, refund) in &read.refunds {
             let recorded = self.refunds.get(id);
             let prior = self.failures.get(id);
-            if prior.is_some() && !refund.failed {
-                return Err(Error::Stale);
-            }
             // The list has to repeat all that was ever said about this refund.
             let seen = known_refunds.get(id).ok_or(Error::NotFound)?;
             if cents(refund.amount)? == 0

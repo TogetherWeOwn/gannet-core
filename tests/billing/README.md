@@ -169,6 +169,8 @@ Without a state from before that call, the accounts stay closed. No call of the 
 
 Keep every account and pool together, and never go back to a number. Both builds show the same amounts during a review.
 
+Same-build exact replays of failed-refund notices (including after rollback and return) return 200 unchanged, and `refund.created` notices accepted before failure on either rollback build (`5e3aa46` or `9cac851`) replay as 200 on this build after roll-forward. Exact replays of post-failure `refund.failed`, `refund.updated` or `refund.created` notices across builds (this build to a rollback build, or a rollback build to this build) return 409 `reconcile_purchase` and change no books, balances or spend state, because rollback builds record `Event::Pending` while this build preserves `(key, payment, refund, amount)` in `Event::Refund`. The failure is already recorded and spending remains open; confirm state with `billing/recheck` (200) rather than altering storage or relaxing conflict checks.
+
 ### Roll back to the Worker from before billing
 
 The Worker from before billing may serve while no account has billing records. It compares nothing and serves at once. So each store is compared here first, and nothing is served in between.

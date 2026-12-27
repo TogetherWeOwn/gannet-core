@@ -890,9 +890,12 @@ impl Account {
                         .and_then(|b| {
                             let (link, paid) = b.stripe_purchase(&key)?;
                             let (unpaid, since) = (b.stripe_unpaid(&key), b.stripe_returns(&key)?);
-                            let (refunds, reread) =
-                                (b.stripe_refunds(&key)?, b.has_open_refund(&key));
-                            Some((link, paid, unpaid, since, refunds, reread))
+                            let (refunds, reread, failures) = (
+                                b.stripe_refunds(&key)?,
+                                b.has_open_refund(&key),
+                                b.stripe_failures(&key),
+                            );
+                            Some((link, paid, unpaid, since, refunds, reread, failures))
                         })
                         .ok_or(Fail::Http(409, "unlinked_purchase"))
                 })?;
