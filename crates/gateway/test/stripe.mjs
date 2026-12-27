@@ -713,7 +713,8 @@ async function failedRefund(rt, makeOwner) {
   const shown = ['charges/' + sale.charge.id, list, 'refunds/' + taken.id];
   const old = shown.map(path => structuredClone(rt.records.get(path))), created = refunds.notice(taken, 'refund.created', 'old');
   refunds.fail(taken);
-  await rt.send(refunds.notice(taken, 'refund.failed'), 200, { drop: true });
+  const takenFailed = refunds.notice(taken, 'refund.failed');
+  await rt.send(takenFailed, 200, { drop: true });
   await rt.reopen();
   await Promise.all(['refund.failed', 'refund.updated', 'refund.created'].map(type => rt.send(refunds.notice(taken, type, 'again'))));
   for (const event of [failed, late, sale.event]) await rt.send(event);
@@ -761,9 +762,59 @@ async function failedRefund(rt, makeOwner) {
   // An answer from before that failure changes nothing, and the processor has to try again.
   const now = shown.map(path => rt.records.get(path));
   shown.forEach((path, n) => rt.records.set(path, old[n]));
-  for (const event of [created, late]) await rt.send(event, 503);
+  const failedOld = refunds.notice(taken, 'refund.failed', 'old_fail');
+  const updatedOld = refunds.notice(taken, 'refund.updated', 'old_upd');
+  const beforeStale = await snapshot();
+  for (const event of [created, late, failedOld, takenFailed, updatedOld]) {
+    await rt.send(event, 503);
+    assert.deepEqual(await snapshot(), beforeStale);
+  }
+  await rt.system(c.account, 'billing/recheck', { key: sale.link.key }, 503);
+  assert.deepEqual(await snapshot(), beforeStale);
+  await rt.reopen();
+  assert.deepEqual(await snapshot(), beforeStale);
+  assert.equal((await c.call({ op: 'view' })).review, false);
+  await rt.user(c.account, '/v1/ledger/hold', { request: 'stale-open', item: { kind: 'machine', size: 'default' }, max: usd(100) }, 200);
+  await rt.system(c.account, 'ledger/release', { request: 'stale-open', event: 'no-work-stale-open' });
+  const afterHold = await snapshot();
+  // Mixed stale-standing answers stay retryable 503 without changing books or spending.
+  const oldChargeEmbedded = { ...old[0], refunds: { object: 'list', has_more: false, data: [old[2]] } };
+  rt.records.set(shown[0], oldChargeEmbedded);
+  rt.records.set(shown[1], now[1]);
+  rt.records.set(shown[2], now[2]);
+  for (const event of [late, failedOld]) {
+    await rt.send(event, 503);
+    assert.deepEqual(await snapshot(), afterHold);
+  }
+  rt.records.set(shown[0], now[0]);
+  rt.records.set(shown[1], old[1]);
+  rt.records.set(shown[2], now[2]);
+  await rt.send(failedOld, 503);
+  assert.deepEqual(await snapshot(), afterHold);
+  // Mid-delivery recovery: charge and refund flip from stale to fresh on retry within one delivery.
+  rt.records.set(shown[0], [old[0], now[0]]);
+  rt.records.set(shown[1], now[1]);
+  rt.records.set(shown[2], [old[2], now[2]]);
+  await rt.send(failedOld, 200);
+  // A rival transaction name on a stale read stays a conflict (409) and pauses spending until proven foreign.
+  shown.forEach((path, n) => rt.records.set(path, old[n]));
+  const rivalTxn = 'txn_stale_rival';
+  rt.records.set('balance_transactions/' + rivalTxn, { ...rt.records.get('balance_transactions/' + taken[out]), id: rivalTxn });
+  const rivalNotice = refunds.notice(taken, 'refund.failed', 'old_rival');
+  rivalNotice.data.object[out] = rivalTxn;
+  rt.records.set('events/' + rivalNotice.id, structuredClone(rivalNotice));
+  await rt.send(rivalNotice, 409);
+  const paused = await rt.user(c.account, '/v1/ledger/hold', { request: 'stale-rival', item: { kind: 'machine', size: 'default' }, max: usd(100) }, 409);
+  assert.equal(paused.error, 'billing_reconciliation');
   shown.forEach((path, n) => rt.records.set(path, now[n]));
-  for (const event of [created, late]) await rt.send(event);
+  await rt.reopen();
+  await rt.system(c.account, 'billing/recheck', { key: sale.link.key }, 409);
+  reassign(rt.records, rivalTxn);
+  await rt.system(c.account, 'billing/recheck', { key: sale.link.key }, 200);
+  await rt.user(c.account, '/v1/ledger/hold', { request: 'stale-healed', item: { kind: 'machine', size: 'default' }, max: usd(100) }, 200);
+  await rt.system(c.account, 'ledger/release', { request: 'stale-healed', event: 'no-work-stale-healed' });
+  for (const event of [created, late, takenFailed, updatedOld]) await rt.send(event);
+  await rt.system(c.account, 'billing/recheck', { key: sale.link.key }, 200);
   assert.equal(await check({}), 4);
 
   // One of two refunds fails. The other one stands, so the order waits until the rest is returned.
@@ -1911,6 +1962,24 @@ async function rollbackAfterFailedRefund(makeOwner) {
       await rt.send(baseEvent);
       assert.deepEqual(await snapshot(paidA), before);
     }
+    const chargePath = 'charges/' + paidA.sale.charge.id;
+    const listPath = chargePath + '/refunds';
+    const r1Path = 'refunds/' + r1.id;
+    const curCharge = rt.records.get(chargePath), curList = rt.records.get(listPath), curR1 = rt.records.get(r1Path);
+    rt.records.set(chargePath, { ...curCharge, amount_refunded: wallet.cents, refunded: true });
+    rt.records.set(listPath, {
+      ...curList,
+      data: curList.data.map(r => r.id === r1.id ? { ...r, status: 'succeeded', failure_balance_transaction: null } : r),
+    });
+    rt.records.set(r1Path, { ...curR1, status: 'succeeded', failure_balance_transaction: null });
+    const wrongAmtStale = structuredClone(r1Failed);
+    wrongAmtStale.id = 'evt_rb_stale_wrong_amt';
+    wrongAmtStale.data.object.amount = wallet.cents - 1;
+    rt.records.set('events/' + wrongAmtStale.id, structuredClone(wrongAmtStale));
+    await rt.send(wrongAmtStale, 409);
+    rt.records.set(chargePath, curCharge);
+    rt.records.set(listPath, curList);
+    rt.records.set(r1Path, curR1);
     console.log('M7 rollback after failed and canceled refund: both accounts compatible, balances=204, replays=200, mismatches=409');
   } finally { await rt.close(); }
 }

@@ -2914,6 +2914,203 @@ fn failed_and_canceled_refund_books_open_in_rollback_readers_and_keep_replay_and
     );
 }
 
+#[test]
+fn stale_refund_failed_read_is_retryable_and_preserves_conflicts() {
+    let mut a = Account::new();
+    let link = wallet_order(&mut a, "wallet");
+    a.deliver(Some(&link), "evt_paid", payment(&link, 610, true))
+        .unwrap();
+    let refund_failed = |refund: &str, cents: u64| Event::RefundFailed {
+        key: link.key.clone(),
+        payment: link.intent.clone(),
+        refund: refund.into(),
+        amount: money(cents),
+    };
+    a.observe(
+        Some(&link),
+        "evt_re_1",
+        returned(&link, "re_1", 20000),
+        money(20000),
+    )
+    .unwrap();
+    let read_1 = a.read(&link, Amount::ZERO, Some(&[failed("re_1", 20000)]));
+    a.apply(
+        Some(&link),
+        "evt_fail_1",
+        refund_failed("re_1", 20000),
+        Some(read_1),
+    )
+    .unwrap();
+    let rev = a.book.revision();
+    let books = a.books();
+    let cash = a.cash();
+    assert_eq!(cash, (money(20400), false, total(0), 19390, 0));
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+
+    let stale_seen = RefundSeen {
+        amount: money(20000),
+        failed: false,
+        out: one("txn_out_re_1"),
+        back: one("txn_re_1"),
+    };
+    let stale_read = ChargeRead {
+        since: a.book.stripe_returns(&link.key).unwrap(),
+        returned: money(20000),
+        refunds: [("re_1".to_owned(), stale_seen.clone())].into(),
+        complete: false,
+        proven: BTreeMap::new(),
+    };
+
+    // An incomplete stale read (without or with a refund.failed event) is retryable 503.
+    assert_eq!(
+        a.book
+            .notify_stripe(&a.ctx, &link, None, &stale_read)
+            .unwrap_err(),
+        Error::Stale
+    );
+    assert_eq!(
+        a.apply(
+            Some(&link),
+            "evt_stale_fail",
+            refund_failed("re_1", 20000),
+            Some(stale_read.clone()),
+        )
+        .unwrap_err(),
+        Error::Stale
+    );
+    assert_eq!(a.book.revision(), rev);
+    assert_eq!(a.books(), books);
+    assert_eq!(a.cash(), cash);
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+
+    // Once a fresh read arrives, recovery/replay succeeds with unchanged cash.
+    let fresh = a.read(&link, Amount::ZERO, Some(&[failed("re_1", 20000)]));
+    a.apply(
+        Some(&link),
+        "evt_fail_1",
+        refund_failed("re_1", 20000),
+        Some(fresh),
+    )
+    .unwrap();
+    assert_eq!(a.book.revision(), rev);
+    assert_eq!(a.books(), books);
+    assert_eq!(a.cash(), cash);
+    assert!(!a.book.blocks_spend(a.ctx.now_ms));
+
+    // Wrong amount on the same incomplete stale read stays a genuine conflict and pauses spend.
+    let mut c = a.clone();
+    let wrong_amt = ChargeRead {
+        refunds: [(
+            "re_1".to_owned(),
+            RefundSeen {
+                amount: money(19900),
+                ..stale_seen.clone()
+            },
+        )]
+        .into(),
+        ..stale_read.clone()
+    };
+    let (view, err) = c
+        .book
+        .notify_stripe(&c.ctx, &link, None, &wrong_amt)
+        .unwrap();
+    assert_eq!(err, Some(Error::Conflict));
+    c.save(&view);
+    assert!(c.book.blocks_spend(c.ctx.now_ms));
+
+    // Rival transaction name on the same incomplete stale read stays a conflict, leaves suspense
+    // at 0, pauses spending until proven foreign, and recovers once proven foreign.
+    let mut b = a.clone();
+    let rival_read = ChargeRead {
+        refunds: [(
+            "re_1".to_owned(),
+            RefundSeen {
+                out: one("txn_evil_stale"),
+                ..stale_seen
+            },
+        )]
+        .into(),
+        ..stale_read.clone()
+    };
+    let (view, err) = b
+        .book
+        .notify_stripe(
+            &b.ctx,
+            &link,
+            Some(Notification {
+                delivery: "evt_stale_rival".into(),
+                event: refund_failed("re_1", 20000),
+                clock_ms: None,
+                account: b.ctx.account.clone(),
+                currency: "USD".into(),
+                price_version: PRICE_VERSION.into(),
+            }),
+            &rival_read,
+        )
+        .unwrap();
+    assert_eq!(err, Some(Error::Conflict));
+    b.save(&view);
+    assert!(b.book.has_open_refunds());
+    assert!(b.book.blocks_spend(b.ctx.now_ms));
+    assert_eq!(b.cash().4, 0);
+    let mut heal = b.read(&link, Amount::ZERO, Some(&[failed("re_1", 20000)]));
+    heal.proven
+        .get_mut("re_1")
+        .unwrap()
+        .not_out
+        .insert("txn_evil_stale".into());
+    b.apply(
+        Some(&link),
+        "evt_stale_rival_healed",
+        refund_failed("re_1", 20000),
+        Some(heal),
+    )
+    .unwrap();
+    assert!(!b.book.has_open_refunds());
+    assert!(!b.book.blocks_spend(b.ctx.now_ms));
+    assert_eq!(b.cash(), cash);
+
+    // An unrecorded refund on an incomplete read pauses spending and conflicts (not stale).
+    let mut d = a.clone();
+    let (unrec_id, unrec_seen) = standing("re_unrecorded", 20000);
+    let unrec_read = ChargeRead {
+        refunds: [(unrec_id.to_owned(), unrec_seen)].into(),
+        ..stale_read
+    };
+    let (view, err) = d
+        .book
+        .notify_stripe(&d.ctx, &link, None, &unrec_read)
+        .unwrap();
+    assert_eq!(err, Some(Error::Conflict));
+    d.save(&view);
+    assert!(d.book.blocks_spend(d.ctx.now_ms));
+    assert_eq!(d.cash().4, -20000);
+
+    // Cross-build replay: a delivery stored as Pending by a rollback build conflicts against
+    // RefundFailed without modifying books, balances, or spend state.
+    let mut e = a.clone();
+    let mut book = serde_json::to_value(&e.book).unwrap();
+    book["deliveries"]["evt_rb_failed"] = json!({ "op": "pending", "key": link.key });
+    e.book = serde_json::from_value(book).unwrap();
+    let e_rev = e.book.revision();
+    let e_books = e.books();
+    let e_cash = e.cash();
+    assert_eq!(
+        e.observe(
+            Some(&link),
+            "evt_rb_failed",
+            refund_failed("re_1", 20000),
+            Amount::ZERO,
+        )
+        .unwrap_err(),
+        Error::Conflict
+    );
+    assert_eq!(e.book.revision(), e_rev);
+    assert_eq!(e.books(), e_books);
+    assert_eq!(e.cash(), e_cash);
+    assert!(!e.book.blocks_spend(e.ctx.now_ms));
+}
+
 impl Account {
     fn pay_as(&mut self, delivery: &str, key: &str, amount: u64, fee: u64) -> View {
         self.event(delivery, paid(key, amount, fee)).unwrap()
