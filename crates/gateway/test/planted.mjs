@@ -52,16 +52,28 @@ test('a wrong charge is a catch on a machine that stood still', (t) => {
   assert.equal(order.length, 2, 'it needs no other try');
 });
 
-test('a case that only had standstills is not measured, and is no miss', (t) => {
+test('unrelated differences or stopped drivers cannot verify the planted fee error', (t) => {
   // A lease that ended can explain each of these: no receipt, another status, another split between credit and wallet, or a driver that gave up.
   for (const first of [receipt, at('computer', '$.1.1.status', '$.1.1.charged.wallet', '$.1.1.charged.total'), at('computer', '$.1.1.charged.monthly', '$.1.1.charged.wallet'), { op: 'chat', what: STOPPED, got: 'Error' }]) {
     const { status, stdout, order } = planted(t, { [FEE]: [{ stood: true, first }] });
-    assert.equal(status, 0, stdout);
+    assert.equal(status, 1, stdout);
     assert.match(stdout, new RegExp(`^::warning::${FEE}: not measured, the machine stood still$`, 'm'));
-    assert.match(stdout, /^PASS .* 0 planted errors that it could measure\. 1 of 2 cases were not measured$/m);
-    assert.doesNotMatch(stdout, /MISSED/);
+    assert.match(stdout, /^FAIL 1 of 2 cases$/m);
+    assert.doesNotMatch(stdout, /MISSED|PASS/);
     assert.equal(order.length, 4);
   }
+});
+
+test('a wrong charge on the last try verifies the planted fee error', (t) => {
+  const { status, stdout, order } = planted(t, { [FEE]: [
+    { stood: true, first: receipt },
+    { stood: true, first: { op: 'chat', what: STOPPED, got: 'Error' } },
+    { stood: true, first: charge },
+  ] });
+  assert.equal(order.length, 4);
+  assert.equal(status, 0, stdout);
+  assert.match(stdout, /^PASS the replay catches all 1 planted errors$/m);
+  assert.doesNotMatch(stdout, /not measured/);
 });
 
 test('an error that the replay does not notice still fails', (t) => {

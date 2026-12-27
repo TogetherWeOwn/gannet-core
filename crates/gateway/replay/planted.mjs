@@ -164,7 +164,6 @@ await Promise.all(Array.from({ length: Number(opt.together) }, async (_, lane) =
   }
 }));
 fs.writeFileSync(path.join(opt.out, 'planted.json'), `${JSON.stringify(results, null, 2)}\n`);
-const missed = results.filter((r) => !r.ok && !r.unmeasured);
-const unmeasured = results.filter((r) => r.unmeasured).length;
-console.log(missed.length ? `FAIL ${missed.length} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => r.ok && r.name !== 'no error').length} planted errors${unmeasured ? ` that it could measure. ${unmeasured} of ${results.length} cases were not measured` : ''}`);
-process.exitCode = missed.length ? 1 : 0;
+const failed = results.filter((r) => !r.ok).length;
+console.log(failed ? `FAIL ${failed} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => r.name !== 'no error').length} planted errors`);
+process.exitCode = failed ? 1 : 0;
