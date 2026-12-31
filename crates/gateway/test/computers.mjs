@@ -590,17 +590,26 @@ async function boundedWork(t) {
   t.check('a history that is too long is counted, not loaded', more.loaded <= least.loaded + 8, { least, more });
 
   // More jobs end while the Worker is down than one alarm brings up to date. A pending job was saved by an older
-  // Core, which stores no report time.
+  // Core, which stores no report time. Give the late jobs their four-second deadlines only while the Worker is
+  // down. Otherwise an expiry during setup can take the one lost Stop meant for stay1.
   const late = Array.from({ length: 105 }, (_, i) => 'late' + String(i).padStart(3, '0'));
-  await Promise.all(late.map(id => call(t.base(), path + '?max_bytes=1', account, { request: id, action: create(4) }).then(r => assert.equal(r.status, 200, r.text))));
+  await Promise.all(late.map(id => owner('?max_bytes=1', id, create()).then(r => assert.equal(r.status, 200, r.text))));
   assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 7 } } })).status, 200);
   assert.equal((await ask('?max_bytes=1', 'lose-stay1', use('stop', 'stay1'))).runs[0].state, 'pending');
   t.rt.kill();
   await sleep(4500);
-  t.rt.edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1));
-  await t.rt.start();
+  t.rt.edit(db => {
+    for (const [kind, end] of [['run', 'expires'], ['attempt', 'stop']]) {
+      const changed = db.prepare(`UPDATE gateway_meta SET v = json_set(v, '$.${end}', json_extract(v, '$.start') + 4)
+        WHERE k LIKE 'vm1/${kind}/late%'`).run().changes;
+      assert.equal(changed, late.length);
+    }
+    assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1);
+  });
   // The alarm alone closes them, in more than one batch.
   const open = () => t.rt.persisted("SELECT k FROM gateway_meta WHERE k > 'vm1/run/' AND k < 'vm1/run0' AND (k LIKE '%/late%' OR k = 'vm1/run/stay1') AND json_extract(v, '$.state') IN ('running', 'pending')").length;
+  assert.equal(open(), late.length + 1);
+  await t.rt.start();
   for (let i = 0; i < 80 && open() > 0; i++) await sleep(100);
   assert.equal(open(), 0);
   const view = await submit();
