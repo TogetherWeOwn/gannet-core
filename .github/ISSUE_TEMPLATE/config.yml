@@ -3,6 +3,9 @@ contact_links:
   - name: Report a vulnerability privately
     url: https://github.com/TogetherWeOwn/gannet-core/security/advisories/new
     about: Report a vulnerability to this repository’s maintainers. Never open an issue for a vulnerability.
+  - name: Get help with a real account
+    url: https://github.com/TogetherWeOwn/gannet-core/blob/main/SUPPORT.md
+    about: Find private support before sharing any account or incident details.
   - name: Security policy
     url: https://github.com/TogetherWeOwn/gannet-core/blob/main/SECURITY.md
     about: Report vulnerabilities privately, never as an issue
