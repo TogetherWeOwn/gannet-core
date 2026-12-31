@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Suspected vulnerability? Do not file it as an issue. Use [Report a vulnerability privately](https://github.com/TogetherWeOwn/.github/security/advisories/new), the private advisory form on TogetherWeOwn/.github.
-
-        Share only synthetic data. Leave out customer records, request or response payloads, keys, tokens and raw logs. A customer incident stays in protected support. Describe it here only with a made-up example.
+        Suspected vulnerability? [Report it privately](https://github.com/TogetherWeOwn/gannet-core/security/advisories/new). Never describe it in an issue.
+        For a real account or customer incident, [find private support](https://github.com/TogetherWeOwn/gannet-core/blob/main/SUPPORT.md).
+        Use only synthetic examples here. Omit customer records, payloads, keys, tokens and raw logs.
   - type: textarea
     id: observed
     attributes:
