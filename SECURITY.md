@@ -15,9 +15,12 @@ private information.
 2. Remove public copies, including the post's edit history, wherever you can.
    Follow GitHub's [removal guidance](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/removing-sensitive-data-from-a-repository)
    for repository history.
-3. Notify the affected data owner privately. Use the private reporting link
-   above to tell the maintainers where the exposure occurred, what you
-   removed and what still needs attention. Leave the data itself out.
+3. Notify the affected data owner privately. For a real account or customer
+   incident, follow the [private support instructions](SUPPORT.md). Use the
+   vulnerability reporting link above only to report a software vulnerability.
+
+In the appropriate private channel, describe where the exposure occurred,
+what you removed and what still needs attention. Leave the data itself out.
 
 ## Supported versions
 
