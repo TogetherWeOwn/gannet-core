@@ -6,5 +6,12 @@ Be kind and direct. Assume good faith and focus disagreements on the work.
 Harassment, discrimination, threats, sexualized language or imagery, doxxing
 and conduct that would drive a reasonable contributor away are unacceptable.
 
-Report concerns privately to the maintainers. They keep reports confidential
-and can issue a warning, a temporary ban or a permanent ban.
+To [report misconduct privately](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam),
+open the menu on the offending post and choose **Report content**.
+Select **Report to repository admins** when available. If that option is
+missing or a maintainer is involved, report the content to GitHub Support
+instead. For account-level abuse, use **Report abuse** on the user's profile.
+Do not post the complaint in a public issue or a security advisory.
+
+Maintainers keep reports they receive confidential. They can issue a warning,
+a temporary ban or a permanent ban.
