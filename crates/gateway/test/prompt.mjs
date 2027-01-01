@@ -25,6 +25,9 @@ export const streamed = (r) => r.lines.filter((l) => l.type === 'chunk').map((l)
 export function assertPendingReconciliation({ status, json }, requests) {
   assert.equal(status, 200, 'rollback reconciliation must succeed');
   assert.ok(Array.isArray(json), 'rollback reconciliation must return a list of results');
+  for (const row of json) {
+    assert.equal(row?.error, undefined, 'rollback reconciliation row must not include an error');
+  }
   assert.deepEqual(
     json.map((row) => [row?.request, row?.result?.applied, row?.result?.state]).sort(),
     [...requests].sort().map((request) => [request, false, 'pending']),

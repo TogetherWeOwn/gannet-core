@@ -20,6 +20,7 @@ for (const [label, response] of [
   ['a settlement', reply([row('claim'), row('cut', { applied: true, state: 'settled' })])],
   ['a result in another state', reply([row('claim'), row('cut', { state: 'released' })])],
   ['a per-request failure', reply([row('claim'), { request: 'cut', error: 422 }])],
+  ['a per-request error alongside a pending result', reply([row('claim'), { ...row('cut'), error: 422 }])],
   ['a failed HTTP response', reply(complete, 503)],
 ]) {
   test(`rollback reconciliation rejects ${label}`, () => {
