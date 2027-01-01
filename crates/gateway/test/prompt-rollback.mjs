@@ -8,7 +8,7 @@ import { body, last, std, usd, pico } from './cases.mjs';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
 import { adoptAll, migrate } from './migration.mjs';
-import { ask, streamed } from './prompt.mjs';
+import { ask, assertPendingReconciliation, streamed } from './prompt.mjs';
 import { reply, startProvider } from './provider.mjs';
 import { CANARY, PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system, user } from './runtime.mjs';
 
@@ -53,7 +53,7 @@ const get = async (target) => {
 const receipts = async (request) => (await get(`/v1/requests/${request}`)).receipts;
 const balance = () => get('/v1/balance');
 const send = (request, scenario, opts) => chat(base(), account, ask(request, question), { token, scenario: { '*': scenario }, ...opts });
-const reconcile = async () => (await system(base(), 'reconcile', account, {})).json;
+const reconcile = () => system(base(), 'reconcile', account, {});
 const starts = (request) => provider.log.filter((e) => e.ev === 'start' && e.attempt.startsWith(`${account}/${request}#`)).length;
 const step = (text) => console.log(`ok  ${text}`);
 
@@ -97,7 +97,7 @@ try {
   assert.equal(refused.status, 400);
   assert.equal(starts('new-question'), 0);
   provider.auth.keys = SUPPLIER_KEYS;
-  assert.ok((await reconcile()).every((r) => r.result?.applied === false && r.result.state === 'pending'));
+  assertPendingReconciliation(await reconcile(), ['claim', 'cut']);
   assert.deepEqual(await balance(), held);
   provider.auth.keys = null;
   assert.ok(last(await chat(base(), account, body('counted-again'), { token, scenario: std() }), 'receipt'));
@@ -108,9 +108,9 @@ try {
   step('previous Worker again: same receipts, a prompt is refused with no hold, pending money stays held, count-only still works');
 
   await adopt();
-  const first = await reconcile();
+  const first = (await reconcile()).json;
   assert.deepEqual(first.map((r) => [r.request, r.result?.applied ?? r.error]).sort(), [['claim', 422], ['cut', true]]);
-  assert.deepEqual((await reconcile()).map((r) => r.request), ['claim']);
+  assert.deepEqual((await reconcile()).json.map((r) => r.request), ['claim']);
   assert.deepEqual(await receipts('counted-again'), again);
   assert.deepEqual(await receipts('claim'), history.claim);
   const cut = await receipts('cut');

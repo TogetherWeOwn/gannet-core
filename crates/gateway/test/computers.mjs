@@ -532,10 +532,14 @@ async function boundedWork(t) {
   // What requests used. Each command sets an alarm for a second later, which can run during any request after it.
   const used = async work => { const [{ request, ...all }, view] = await t.used(work); return [{ ...all, ...request }, view]; };
   const ids = view => view.runs.map(r => r.id);
+  let stay1Start;
   const round = async n => {
     const spent = {};
     const measure = async (name, work) => { const [cost, view] = await (name === 'alarm' ? t.used : used)(work); spent[name] = cost; return view; };
-    for (const id of ['stay', 'end']) await ask('?max_bytes=1', id + n, create());
+    for (const id of ['stay', 'end']) {
+      const created = await ask('?max_bytes=1', id + n, create());
+      if (id + n === 'stay1') stay1Start = created.runs[0].start;
+    }
     const mine = Array.from({ length: n }, (_, i) => 'stay' + (i + 1));
     assert.deepEqual(ids(await measure('page', () => ask('?max_bytes=1'))), ['end' + n, ...mine]);
     assert.deepEqual(ids(await measure('next page', () => ask('?max_bytes=1&after=end' + n))), mine);
@@ -590,25 +594,71 @@ async function boundedWork(t) {
   t.check('a history that is too long is counted, not loaded', more.loaded <= least.loaded + 8, { least, more });
 
   // More jobs end while the Worker is down than one alarm brings up to date. A pending job was saved by an older
-  // Core, which stores no report time.
+  // Core, which stores no report time. Give the late jobs short deadlines only while the Worker is down (late000
+  // at 1 s distinguishes floor from round-to-nearest; the rest at 4 s). Otherwise an expiry during setup can take
+  // the one lost Stop meant for stay1.
   const late = Array.from({ length: 105 }, (_, i) => 'late' + String(i).padStart(3, '0'));
-  await Promise.all(late.map(id => call(t.base(), path + '?max_bytes=1', account, { request: id, action: create(4) }).then(r => assert.equal(r.status, 200, r.text))));
+  await Promise.all(late.map(id => owner('?max_bytes=1', id, create()).then(r => assert.equal(r.status, 200, r.text))));
   assert.equal((await system(t.base(), 'computers/control', account, { fault: { lost_stop: { delay: 0, report_after: 7 } } })).status, 200);
-  assert.equal((await ask('?max_bytes=1', 'lose-stay1', use('stop', 'stay1'))).runs[0].state, 'pending');
+  const lost = await ask('?max_bytes=1', 'lose-stay1', use('stop', 'stay1'));
+  assert.equal(lost.runs[0].state, 'pending');
   t.rt.kill();
   await sleep(4500);
-  t.rt.edit(db => assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1));
-  await t.rt.start();
+  // Compare supplier timestamps against the create and Stop responses; setup time varies on the real clock.
+  const [attempt] = t.rt.persisted("SELECT v FROM gateway_meta WHERE k = 'vm1/attempt/stay1'");
+  const stay = JSON.parse(attempt.v);
+  assert.deepEqual([stay.start, stay.stop, stay.stop_requested], [stay1Start, lost.as_of, lost.as_of]);
+  const duration = stay.stop - stay.start;
+  assert.ok(duration > 0 && duration < 3600);
+  t.rt.edit(db => {
+    for (const [kind, end] of [['run', 'expires'], ['attempt', 'stop']]) {
+      const changed = db.prepare(`UPDATE gateway_meta SET v = json_set(v, '$.${end}', json_extract(v, '$.start') + CASE WHEN k = 'vm1/${kind}/${late[0]}' THEN 1 ELSE 4 END)
+        WHERE k LIKE 'vm1/${kind}/late%'`).run().changes;
+      assert.equal(changed, late.length);
+    }
+    assert.equal(db.prepare("UPDATE gateway_meta SET v = json_remove(v, '$.report_at') WHERE k = 'vm1/run/stay1' AND v LIKE '%report_at%'").run().changes, 1);
+  });
   // The alarm alone closes them, in more than one batch.
   const open = () => t.rt.persisted("SELECT k FROM gateway_meta WHERE k > 'vm1/run/' AND k < 'vm1/run0' AND (k LIKE '%/late%' OR k = 'vm1/run/stay1') AND json_extract(v, '$.state') IN ('running', 'pending')").length;
+  assert.equal(open(), late.length + 1);
+  await t.rt.start();
   for (let i = 0; i < 80 && open() > 0; i++) await sleep(100);
   assert.equal(open(), 0);
+  const settlements = () => {
+    const rows = t.rt.persisted(`SELECT h.event_key AS id, e.seq, e.kind, e.monthly_available, e.monthly_held, e.wallet_available, e.wallet_held
+      FROM entry e JOIN entry h ON h.seq = e.hold_seq
+      WHERE e.kind IN ('settle', 'release') AND (h.event_key LIKE 'late%' OR h.event_key = 'stay1')`);
+    assert.equal(rows.length, late.length + 1);
+    return new Map(rows.map(({ id, ...row }) => [id, row]));
+  };
+  const beforeRows = settlements();
   const view = await submit();
-  for (const id of late) {
-    const { state, receipts } = run(view, id);
-    assert.deepEqual([state, receipts.map(r => r.status), receipts.at(-1).lines[0].quantity], ['kept', ['held', 'settled'], 4], id);
+  assert.equal(view.blocked, false);
+  const again = await submit();
+  assert.deepEqual(again.balance, view.balance);
+  const afterRows = settlements();
+  // Default machines hold $0.10 for an hour. Floor the charge once, in picodollars.
+  const hour = 100_000_000_000n;
+  const usd = pico => '0.' + String(pico).padStart(12, '0');
+  const funds = pico => ({ monthly: usd(pico), wallet: ZERO, total: usd(pico) });
+  for (const id of [...late, 'stay1']) {
+    const { state, start, stop, receipts } = run(view, id);
+    const pending = id === 'stay1';
+    const seconds = pending ? duration : id === late[0] ? 1 : 4;
+    const charge = hour * BigInt(seconds) / 3600n;
+    const { seq, ...deltas } = beforeRows.get(id);
+    assert.deepEqual(deltas, { kind: 'settle', monthly_available: hour - charge, monthly_held: -hour, wallet_available: 0n, wallet_held: 0n }, id);
+    assert.deepEqual(afterRows.get(id), { seq, ...deltas }, id);
+    assert.deepEqual([state, stop - start], ['kept', seconds], id);
+    assert.deepEqual(receipts.map(r => r.status), pending ? ['held', 'pending', 'settled'] : ['held', 'settled'], id);
+    assert.deepEqual(receipts[0].held, funds(hour), id);
+    if (pending) assert.deepEqual(receipts[1].disputed, funds(hour), id);
+    const { lines, charged, released } = receipts.at(-1);
+    assert.deepEqual(lines, [{ meter: 'machine_seconds', quantity: seconds, unit_price: usd(hour), per: 'hour', amount: usd(charge) }], id);
+    assert.deepEqual(charged, funds(charge), id);
+    assert.deepEqual(released, funds(hour - charge), id);
+    assert.deepEqual(run(again, id).receipts, receipts, id);
   }
-  assert.deepEqual([run(view, 'stay1').state, run(view, 'stay1').receipts.map(r => r.status), view.blocked], ['kept', ['held', 'pending', 'settled'], false]);
   t.check('alarms close every overdue job once after an outage', true);
 
   const change = async (rows, ...sql) => {

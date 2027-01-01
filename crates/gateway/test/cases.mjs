@@ -353,27 +353,43 @@ export async function abort_signals(t) {
   t.note({ events });
 }
 
+/// The client leaves after chunk 1 and the supplier is silent for 6 s. The keepalive alone decides which comes first: that
+/// the gateway notices, or that the supplier completes.
 export async function t3_silence_keepalive(t) {
   const acct = t.acct('kal');
   await fund(t, acct, 'monthly', X);
-  // The supplier is silent for 6 s after chunk 1 and the client leaves after chunk 1.
-  const sc = std({ chunks: 4, gaps: { 2: 6000 } });
-  const on = await disconnect(t, acct, 'kal-on', sc, 1);
-  const from = t.provider.log.length;
-  const offReq = chat(t.base(), acct, body('kal-off'), { scenario: sc, dropAfter: 1, fault: 'no-keepalive' });
-  const off = { r: await offReq };
-  off.end = await until(() => t.provider.since(from).find((e) => (e.ev === 'close' || e.ev === 'finish') && att(e) === 'kal-off#1'), 12000);
-  off.s = await until(async () => {
-    const s = await status(t, acct, 'kal-off');
-    return s?.state !== 'active' ? s : null;
-  }, 8000);
+  const on = await disconnect(t, acct, 'kal-on', std({ chunks: 4, gaps: { 2: 6000 }, on_close: 'finish' }), 1);
   const onMs = on.close ? on.close.t - on.r.dropped_ts : null;
-  const offMs = off.end ? off.end.t - off.r.dropped_ts : null;
   t.check('with timer keepalive the supplier stops within 3.5 s of the drop', onMs != null && onMs < 3500 && on.produced === 1, { supplier_stop_after_drop_ms: onMs, produced: on.produced });
   pendingChecks(t, on.s, 'client_gone', X);
-  t.check('without writes nothing notices for 6 s and the supplier finishes', off.end?.ev === 'finish' && offMs >= 5500, { supplier: off.end?.ev, after_drop_ms: offMs });
-  t.check('without writes the undelivered output is charged in full', off.s?.state === 'settled' && off.s.debited === CHARGE, { state: off.s?.state, debited: off.s?.debited });
-  t.note({ supplier_end_after_drop_ms: { keepalive: onMs, no_writes: offMs }, no_writes_state: off.s?.state });
+
+  // Only the usage follows the silence. The gateway writes nothing to the client for it, so it settles before any write can
+  // fail. Another chunk here would race its own failed write against the settlement.
+  const off = await chat(t.base(), acct, body('kal-off'), { scenario: std({ chunks: 1, usage_ms: 6000 }), dropAfter: 1, fault: 'no-keepalive' });
+  const left = await status(t, acct, 'kal-off');
+  t.check('without writes the request stays active and keeps its hold', left?.state === 'active' && left.debited === ZERO
+    && left.balance.held === usd(2n * pico(HOLD)) && left.balance.spendable === minus(X, HOLD, HOLD), { state: left?.state, balance: left?.balance });
+  const s = await until(async () => {
+    const s = await status(t, acct, 'kal-off');
+    return s && s.state !== 'active' ? s : null;
+  }, 14000);
+  const offMs = s ? now() - off.dropped_ts : null;
+  t.check('without writes nothing notices for 6 s', offMs != null && offMs >= 5500, { ended_after_drop_ms: offMs });
+  t.check('without writes the undelivered output is charged in full', s?.state === 'settled' && s.debited === CHARGE, { state: s?.state, cause: s?.cause, debited: s?.debited });
+  const one = await state(t, acct);
+  t.check('that is one charge, and the other request keeps its hold', settleRows(one) === 1 && one.balance.held === HOLD
+    && one.balance.spendable === minus(X, HOLD, CHARGE), { settled: settleRows(one), balance: one.balance });
+
+  // The supplier completed the first request although nobody listened.
+  await until(() => t.provider.attempts.get(`${acct}/kal-on#1`)?.evidence().state === 'completed');
+  const runs = [];
+  for (let i = 0; i < 2; i++) runs.push((await call(t.base(), '/system/reconcile', acct, {})).json);
+  t.check('reconciliation charges the first request once and leaves the settled one alone', runs[0]?.length === 1 && runs[0][0].request === 'kal-on'
+    && runs[0][0].result?.applied === true && runs[0][0].result.receipt.charged.total === CHARGE && runs[1]?.length === 0, runs);
+  const both = await state(t, acct);
+  t.check('each request is charged once and no hold remains', settleRows(both) === 2 && both.balance.held === ZERO
+    && both.balance.spendable === minus(X, CHARGE, CHARGE), { settled: settleRows(both), balance: both.balance });
+  t.note({ supplier_stop_after_drop_ms: onMs, settled_after_drop_ms: offMs });
 }
 
 export async function t3_cancel(t) {

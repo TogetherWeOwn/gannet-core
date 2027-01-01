@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Checks the replay itself. Builds one copy of the Worker that holds every accounting error below, each behind a
-// number, and replays the same customers against each error. The replay must fail each time. Errors in the billing stop
-// go to its own drill, because the replay has no customer that billing stops. See ../REPLAY.md.
+// number, and replays the same customers against each error. The replay must fail each time. See ../REPLAY.md.
 //
 //   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/5] [--out DIR] [--reuse]
 import { execFile, execFileSync, spawn } from 'node:child_process';
@@ -131,18 +130,29 @@ const cases = [
   ...Object.keys(STOP_ERRORS).map((name, i) => ({ name, drill: Object.keys(ERRORS).length + i + 1 })),
 ].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
+/// Whether a receipt has the right event, status and lines, but the wrong total. A machine that stands still can't cause that:
+/// `leaves` lists the fields in the receipt's order, and the total follows from the lines and the start fee alone.
+const wrongCharge = ({ differences: [first, ...rest] = [] }) => /\.charged\.\w+$/.test(first?.path) && [first, ...rest].some((d) => d.path.endsWith('.charged.total'));
+
 function replay({ name, args, build: dir = 'build', clean }, lane) {
   const out = path.join(opt.out, 'reports', name.replaceAll(/\W+/g, '-'));
+  const file = path.join(out, 'report.json');
+  // Each try needs a report of its own.
+  fs.rmSync(file, { force: true });
   const began = performance.now();
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(import.meta.dirname, 'replay.mjs'), '--requests', opt.requests, '--each', '100', '--shards', '4', '--port', String(25000 + lane * 20), '--build', built(dir), '--out', out, ...args], { stdio: 'ignore' });
     child.on('exit', (code) => {
-      const report = JSON.parse(fs.readFileSync(path.join(out, 'report.json'), 'utf8'));
+      const report = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { failed: 1, count: {}, differences: [] };
       const [first] = report.differences;
-      // Such a run proves nothing about the ledger.
-      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : report.count['standstills in ms'] && 'the machine stood still';
-      const caught = !broken && first && first.what !== STOPPED;
-      resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
+      const stood = !report.failed && !!report.count['standstills in ms'];
+      // Such a run proves nothing about the ledger, except by a wrong charge.
+      const broken = report.failed ? 'a runtime did not finish, or a failed reply was never read' : stood && 'the machine stood still';
+      const caught = first && first.what !== STOPPED && (!broken || (stood && wrongCharge(first)));
+      // The replay did find something, but the machine may be the reason. Without any difference it missed the error. The run
+      // without an error gets no such excuse, or a replay that always differs would seem to catch everything.
+      const unsure = !clean && stood && !!first;
+      resolve({ name, ok: clean ? code === 0 : code === 1 && !!caught, broken, unsure, differences: report.count.differences, seconds: Math.round((performance.now() - began) / 1000), first });
     });
   });
 }
@@ -163,21 +173,26 @@ function drill({ name, drill: error, clean }, lane) {
 if (!cases.length) throw new Error(`no case has the name ${opt.only}`);
 if (!opt.reuse) build();
 const results = [];
-const queue = [...cases];
+const queue = cases.map((c) => ({ ...c, tries: [] }));
 await Promise.all(Array.from({ length: Number(opt.together) }, async (_, lane) => {
   for (let next; (next = queue.shift());) {
     const run = 'drill' in next ? drill : replay;
-    let result = await run(next, lane);
-    for (let again = 0; !result.ok && result.broken && again < 2; again++) {
+    const result = await run(next, lane);
+    next.tries.push(result);
+    if (!result.ok && result.broken && next.tries.length < 3) {
       console.log(`again  ${next.name}: ${result.broken}`);
-      result = await run(next, lane);
+      // After all others, when the machine may work again.
+      queue.push(next);
+      continue;
     }
+    result.unmeasured = !result.ok && next.tries.every((t) => t.unsure);
     results.push(result);
     const d = result.first;
-    console.log(`${result.ok ? 'ok    ' : 'MISSED'} ${result.name}: ${next.clean ? `${result.differences} differences` : d ? `${d.op ?? 'audit'}, ${d.what}, ${JSON.stringify(d.differences?.[0] ?? d.got)}` : (result.broken ?? 'no difference')}`);
+    if (result.unmeasured) console.log(`::warning::${result.name}: not measured, the machine stood still`);
+    else console.log(`${result.ok ? 'ok    ' : 'MISSED'} ${result.name}: ${next.clean ? `${result.differences} differences` : d ? `${d.op ?? 'audit'}, ${d.what}, ${JSON.stringify(d.differences?.[0] ?? d.got)}` : (result.broken ?? 'no difference')}`);
   }
 }));
 fs.writeFileSync(path.join(opt.out, 'planted.json'), `${JSON.stringify(results, null, 2)}\n`);
-const missed = results.filter((r) => !r.ok);
-console.log(missed.length ? `FAIL ${missed.length} of ${results.length} cases` : `PASS all ${results.length - cases.filter((c) => c.clean).length} planted errors are caught`);
-process.exitCode = missed.length ? 1 : 0;
+const failed = results.filter((r) => !r.ok).length;
+console.log(failed ? `FAIL ${failed} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => !cases.find((c) => c.name === r.name).clean).length} planted errors`);
+process.exitCode = failed ? 1 : 0;

@@ -309,6 +309,7 @@ export async function t6_silent_renewal(t) {
 }
 
 export async function t6_late_settle(t) {
+  const maxLiveAttempts = 3;
   const settled = { ...PENDING, state: 'settled', ledger: 'credit,hold,pending,settle', outcomes: 'completed', debited: CHARGE, held: ZERO, wallet: minus(CREDIT, CHARGE) };
   await wrapped(t, 'late-settle', 'late-settle.js', async (t) => {
     const probe = async () => JSON.parse((await get(`${t.base()}/late-settle`)).text);
@@ -316,11 +317,16 @@ export async function t6_late_settle(t) {
       const r = await request('POST', `${t.base()}/late-settle/release`, { 'content-type': 'application/json' }, JSON.stringify({ id }));
       if (r.status !== 200) throw new Error(`release ${id}: ${r.status} ${r.text}`);
     };
-    const run = async (name, afterReconcile, waitExpired) => {
+    const attempt = async (name, afterReconcile, waitExpired) => {
       const req = `${name}!late-settle`;
       const acct = t.acct(name);
       const id = `${acct}/${req}`;
       const from = t.provider.log.length;
+      let failed = false;
+      const check = (label, ok, observed) => {
+        failed ||= !ok;
+        t.check(`${name}: ${label}`, ok, observed);
+      };
       await fund(t, acct, 'wallet', CREDIT);
       const read = async () => {
         const s = (await call(t.base(), `/v1/requests/${req}`, acct, null, 'GET')).json;
@@ -340,7 +346,7 @@ export async function t6_late_settle(t) {
       const reply = await chat(t.base(), acct, body(req), { scenario: std({ chunks: 2 }) });
       const heldNow = (await probe()).held.includes(id);
       const abandoned = await read();
-      t.check(`${name}: timed-out settle falls back to pending while settle stays held`,
+      check('timed-out settle falls back to pending while settle stays held',
         reply.status === 200 && reply.chunks === 2 && reply.lines.at(-1)?.type === 'pending'
         && reply.lines.at(-1).cause === 'stream_broken' && reply.lines.at(-1).status?.state === 'pending'
         && heldNow && isDeepStrictEqual(abandoned.view, { ...PENDING, cause: 'stream_broken' }),
@@ -348,22 +354,22 @@ export async function t6_late_settle(t) {
 
       const ends = leaseEnd(t, acct, req);
       if (waitExpired) await sleep(Math.max(0, ends - Date.now() + 200));
-
-      if (!afterReconcile) {
+      const releaseAndRead = async () => {
         await release(id);
-        const res = await until(async () => (await probe()).results[id], 5_000, 10);
-        t.check(`${name}: stored lease ${waitExpired ? 'had expired' : 'still had time left'} when late settle ran`,
-          res?.before_state === 'pending' && res.before_lease_expires_ms === ends
-          && (waitExpired ? res.ran_at > ends : res.finished_at < ends),
-          res && { before_state: res.before_state, ran_at: res.ran_at, finished_at: res.finished_at, ends });
-        t.check(`${name}: late settle after abandon returns 409 stale_lease`,
+        return until(async () => (await probe()).results[id], 5_000, 10);
+      };
+
+      let res;
+      if (!afterReconcile) {
+        res = await releaseAndRead();
+        check('late settle after abandon returns 409 stale_lease',
           res?.status === 409 && res.json?.error === 'stale_lease', res && [res.status, res.json]);
         const stillPending = await read();
-        t.check(`${name}: rejected late settle leaves pending state and no debit`,
+        check('rejected late settle leaves pending state and no debit',
           isDeepStrictEqual(stillPending.view, { ...PENDING, cause: 'stream_broken' }) && stillPending.settles === 0, stillPending.view);
         const rec = await call(t.base(), '/system/reconcile', acct, {});
         const mine = rec.json?.find((x) => x.request === req);
-        t.check(`${name}: reconciliation settles once after rejected late settle`,
+        check('reconciliation settles once after rejected late settle',
           rec.status === 200 && mine?.result?.applied === true && mine.result.state === 'settled'
           && mine.result.receipt?.charged?.total === CHARGE, mine);
       } else {
@@ -371,37 +377,58 @@ export async function t6_late_settle(t) {
         const mine = rec.json?.find((x) => x.request === req);
         const recReceipt = mine?.result?.receipt;
         const before = await read();
-        t.check(`${name}: reconciliation settles while late settle is still held`,
+        check('reconciliation settles while late settle is still held',
           rec.status === 200 && mine?.result?.applied === true && mine.result.state === 'settled'
           && recReceipt?.charged?.total === CHARGE && before.settles === 1, mine);
-        await release(id);
-        const res = await until(async () => (await probe()).results[id], 5_000, 10);
-        t.check(`${name}: stored lease ${waitExpired ? 'had expired' : 'still had time left'} when late settle ran after reconciliation`,
-          res?.before_state === 'settled' && res.before_lease_expires_ms === ends
-          && (waitExpired ? res.ran_at > ends : res.finished_at < ends),
-          res && { before_state: res.before_state, ran_at: res.ran_at, finished_at: res.finished_at, ends });
-        t.check(`${name}: late settle after reconciliation returns the existing receipt`,
+        res = await releaseAndRead();
+        check('late settle after reconciliation returns the existing receipt',
           res?.status === 200 && res.json?.event === eventKey('reconcile', req) && isDeepStrictEqual(res.json, recReceipt),
           res && [res.status, res.json?.event, res.json?.sequence, recReceipt?.sequence]);
         const after = await read();
-        t.check(`${name}: late settle after reconciliation writes nothing`,
+        check('late settle after reconciliation writes nothing',
           isDeepStrictEqual(after.entries, before.entries) && after.settles === 1, [before.entries.length, after.entries.length]);
       }
 
       const final = await read();
-      t.check(`${name}: ends settled with one debit and no hold`,
+      check('ends settled with one debit and no hold',
         isDeepStrictEqual(final.view, { ...settled, cause: 'stream_broken' }) && final.settles === 1, final.view);
       const recAgain = await call(t.base(), '/system/reconcile', acct, {});
       const retry = await chat(t.base(), acct, body(req), { scenario: std({ chunks: 2 }) });
       const afterRetry = await read();
       const starts = t.provider.since(from).filter((e) => e.ev === 'start' && e.attempt.startsWith(`${acct}/`));
-      t.check(`${name}: repeat reconciliation and retry change nothing`,
+      check('repeat reconciliation and retry change nothing',
         recAgain.status === 200 && recAgain.json.length === 0
         && retry.status === 200 && retry.body?.type === 'known' && retry.body.state === 'settled'
         && isDeepStrictEqual(retry.body.receipts, final.status.receipts)
         && isDeepStrictEqual(afterRetry.entries, final.entries)
         && starts.length === 1 && starts[0].attempt === `${acct}/${req}#1`,
         [recAgain.json, retry.status, retry.body?.state, starts.length]);
+
+      const matchingLease = res?.before_state === (afterReconcile ? 'settled' : 'pending')
+        && res.before_lease_expires_ms === ends;
+      const timing = res && {
+        before_state: res.before_state, before_lease_expires_ms: res.before_lease_expires_ms,
+        ran_at: res.ran_at, finished_at: res.finished_at, ends,
+      };
+      // Only a missed live window can be retried. Complete the other checks first.
+      if (!failed && !waitExpired && matchingLease && Number.isSafeInteger(ends)
+        && Number.isSafeInteger(res.ran_at) && Number.isSafeInteger(res.finished_at)
+        && res.ran_at <= res.finished_at && res.finished_at >= ends) {
+        t.note({ attempt: name, id, ...timing });
+        return timing;
+      }
+      check(`stored lease ${waitExpired ? 'had expired' : 'still had time left'} when late settle ran${afterReconcile ? ' after reconciliation' : ''}`,
+        matchingLease && (waitExpired ? res.ran_at > ends : res.finished_at < ends), timing);
+    };
+    const run = async (name, afterReconcile, waitExpired) => {
+      const limit = waitExpired ? 1 : maxLiveAttempts;
+      const missed = [];
+      for (let n = 1; n <= limit; n++) {
+        const timing = await attempt(n === 1 ? name : `${name}-${n}`, afterReconcile, waitExpired);
+        if (!timing) return;
+        missed.push(timing);
+      }
+      t.check(`${name}: late settle did not finish before the stored lease expired in any of ${limit} attempts`, false, missed);
     };
     await Promise.all([
       run('abandon-live', false, false),
