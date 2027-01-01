@@ -3,6 +3,7 @@
 //
 // Never pass a prompt, a reply or a key to `t.check`: every observed value is written to
 // disk. Prompts carry CANARY, so the runner's scan fails if one reaches a file.
+import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { fund, last, MODEL, pico, setPlan, settleRows, state, std, until, usd, X, ZERO } from './cases.mjs';
@@ -20,6 +21,19 @@ const says = (content, role = 'user') => ({ role, content });
 export const ask = (request, content, extra = {}) =>
   ({ request, model: MODEL, messages: [says(content)], max_output_tokens: MAX_OUTPUT, ...extra });
 export const streamed = (r) => r.lines.filter((l) => l.type === 'chunk').map((l) => l.data).join('');
+
+export function assertPendingReconciliation({ status, json }, requests) {
+  assert.equal(status, 200, 'rollback reconciliation must succeed');
+  assert.ok(Array.isArray(json), 'rollback reconciliation must return a list of results');
+  for (const row of json) {
+    assert.equal(row?.error, undefined, 'rollback reconciliation row must not include an error');
+  }
+  assert.deepEqual(
+    json.map((row) => [row?.request, row?.result?.applied, row?.result?.state]).sort(),
+    [...requests].sort().map((request) => [request, false, 'pending']),
+    'each expected request must remain pending exactly once',
+  );
+}
 
 /// Written from the published rule, not from the Worker: 64 tokens for the request, 16 for
 /// each message and one for each byte of text. Prices are picodollars per token.
