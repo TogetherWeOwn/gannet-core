@@ -7,12 +7,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MODEL, std, ZERO } from './cases.mjs';
 import { ENTRIES, published, SYNTHETIC } from './entries.mjs';
-import { CANARY, chat, request, Runtime, SYSTEM_KEY, system, web, WEB_KEY } from './runtime.mjs';
+import { BILLING_OWNER_KEY, CANARY, chat, request, Runtime, SYSTEM_KEY, system, web, WEB_KEY } from './runtime.mjs';
 
 const hex = (n) => crypto.randomBytes(n).toString('hex');
 const text = (body) => (body == null ? '' : JSON.stringify(body));
 const U = Object.fromEntries(['alice', 'bob', 'carol', 'olive', 'opal', 'mallory', 'ned', 'nobody'].map((n) => [n, 'usr_' + n]));
 const LATE = 310_000;
+/// The key of each signed door.
+const SIGNERS = { system: SYSTEM_KEY, web: WEB_KEY, owner: BILLING_OWNER_KEY };
 const PLAN = { seat_price: '250.000000000000', members: 1, purchased: 1, burst_enabled: false, burst_cap: ZERO };
 /// Long enough for a try to use its own rate window on the controlled clock.
 let minute = 200_000_000;
@@ -41,6 +43,8 @@ class Store {
       const rows = new Set();
       for (const table of tables.filter((n) => !/^(_cf_|__miniflare|sqlite_)/.test(n))) {
         for (const row of f.db.prepare(`SELECT * FROM "${table}"`).all()) {
+          // An object takes a new claim on its own store each time it wakes up.
+          if (table === 'tenure') delete row.claim;
           rows.add(table + ' ' + JSON.stringify(row, (_, v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v)));
         }
       }
@@ -56,7 +60,7 @@ class Store {
 
 /// Customer A has two people with items, a third member, two who left and a reset sign-in. Customer B is a stranger.
 export async function world(t, base, n) {
-  const w = { base, a: `iso_${n}_a`, b: `iso_${n}_b`, none: `iso_${n}_x`, empty: `iso_${n}_e`, pot: 'burst', name: `Quiet Harbor ${n}`, plan: PLAN, keys: {}, spoken: new Set(), jobs: 0 };
+  const w = { base, a: `iso_${n}_a`, b: `iso_${n}_b`, none: `iso_${n}_x`, empty: `iso_${n}_e`, paid: `iso_${n}_p`, opened: Date.now(), used: hex(16), name: `Quiet Harbor ${n}`, plan: PLAN, keys: {}, spoken: new Set(), jobs: 0 };
   w.prompt = `When does the harbor open? ${CANARY}`;
   w.fresh = (kind) => `${kind}-${n}-${String((w.jobs += 1)).padStart(6, '0')}`;
   const on = (account) => (op, body) => sure(system(base, op, account, body), op);
@@ -84,10 +88,24 @@ export async function world(t, base, n) {
     w.keys[user] = await issue(A, user);
     w.keys[user + '_models'] = await issue(A, user, 'models');
   }
-  await A('ledger/credit', { event: 'grant-a', credit: { source: 'monthly', amount: '4321.987654321012' } });
+  await A('ledger/credit', { event: 'grant-a', credit: { source: 'wallet', amount: '4321.987654321012' } });
   await A('ledger/credit', { event: 'grant-b', credit: { source: 'wallet', amount: '87.654321098765' } });
-  await A('plan', w.plan);
-  await on(w.empty)('create', { kind: 'team', owner: U.alice, name: w.name });
+  for (const account of [w.empty, w.paid]) await on(account)('create', { kind: 'team', owner: U.alice, name: w.name });
+  await on(w.paid)('recover', { user: U.alice });
+  // Billing gives a plan only to an account without holds or monthly credit, and seats only while the pool isn't paused.
+  await sure(system(base, 'capacity/pause', 'billing', { paused: false }, { nonce: w.used }), 'capacity/pause');
+  await sure(system(base, 'capacity/inventory', 'billing', { seats: 1_000_000 }), 'capacity/inventory');
+  const buy = async (account, key, purchase) => {
+    const ask = (action) => sure(system(base, 'billing/owner', account, { by: U.alice, generation: '1', clock_ms: w.opened, action }, { key: BILLING_OWNER_KEY }), action.op);
+    const { due, offset, grant, reclaim } = (await ask({ op: 'quote', purchase })).quote;
+    await ask({ op: 'checkout', key, purchase, expected_due: due, expected_offset: offset, expected_grant: grant, expected_reclaim: reclaim });
+    return due;
+  };
+  for (const account of [w.a, w.paid]) {
+    const amount = await buy(account, 'ord-plan', { kind: 'subscribe', tier: 'usd250', seats: 6 });
+    await on(account)('billing/event', { delivery: 'evt-plan', account, currency: 'USD', price_version: '2026-12-18', clock_ms: w.opened, event: { op: 'paid', key: 'ord-plan', payment: 'pi-plan', settled: true, amount, fee: '7.000000000000' } });
+  }
+  await buy(w.a, 'ord-open', { kind: 'topup', amount: '200.000000000000' });
 
   await B('create', { kind: 'team', owner: U.mallory, name: `Far Shore ${n}` });
   w.keys.mallory = await issue(B, 'mallory');
@@ -101,6 +119,7 @@ export async function world(t, base, n) {
     hold: { bob: 'bob-hold', alice: 'ali-hold', missing: 'nob-hold' }, live: { bob: 'bob-live', alice: 'ali-live', missing: 'nob-live' },
     kept: { bob: 'bob-bin', alice: 'ali-bin', missing: 'nob-bin' }, box: { bob: 'bob-box', alice: 'ali-box', missing: 'nob-box' },
     snap: { bob: 'bob-snap', alice: 'ali-snap', missing: 'nob-snap' }, paid: { bob: 'bob-paid', alice: 'ali-paid', missing: 'nob-paid' },
+    order: { bob: 'ord-open', alice: 'ord-open', missing: 'ord-none' }, store: { bob: w.a, alice: w.a, missing: `iso_${n}_n` },
     dot: { bob: '.', alice: '.', missing: '..' }, event: { bob: 'grant-a', alice: 'grant-a', missing: 'grant-x' },
     user: { bob: U.bob, alice: U.alice, missing: U.nobody },
     key: { bob: id('bob'), alice: id('alice'), missing: hex(12) }, model: { bob: id('bob_models'), alice: id('alice_models'), missing: hex(12) },
@@ -126,6 +145,8 @@ export async function world(t, base, n) {
     await sure(call(who, '/v1/chat', { request: mine.count, model: MODEL, input_tokens: 40, max_output_tokens: 40 }), 'chat');
     await hold(who, mine.hold);
   }
+  // A saved copy costs something once the plan's twelve included ones are taken.
+  for (let i = 3; i <= 12; i += 1) await act('alice', `ali-snap-${i}`, { op: 'snapshot', source: w.items.kept.alice, name: `alice-harbor-map-${i}`, max_fee: ZERO });
   for (const who of ['bob', 'alice']) await act(who, w.items.paid[who], { op: 'snapshot', source: w.items.kept[who], name: `${who}-harbor-log`, max_fee: '0.080000000000' });
   await A('computers/control', { at: 200 });
   await B('computers/control', { at: 200 });
@@ -139,11 +160,10 @@ export async function world(t, base, n) {
   // The first dashboard of an account adds a table.
   await sure(web(base, 'dashboard', w.a, { by: U.bob, generation: '0' }), 'dashboard');
   await sure(web(base, 'dashboard', w.b, { by: U.mallory, generation: '0' }), 'dashboard');
-  w.used = hex(16);
-  for (const [account, op] of [[w.a, 'leases/recover'], [w.pot, 'capacity/guard']]) await sure(system(base, op, account, {}, { nonce: w.used }), op);
+  for (const [account, op] of [[w.a, 'leases/recover'], ['burst', 'capacity/guard'], ['term', 'term/open']]) await sure(system(base, op, account, {}, { nonce: w.used }), op);
   w.balance = (await A('ledger/state', {})).balance;
 
-  const owned = (who) => [...Object.entries(w.items).filter(([kind]) => !['dot', 'event'].includes(kind)).map(([, ids]) => ids[who]), `${who}-stop`, `${who}-harbor-map`, `${who}-harbor-log`];
+  const owned = (who) => [...Object.entries(w.items).filter(([kind]) => !['dot', 'event', 'store'].includes(kind)).map(([, ids]) => ids[who]), `${who}-stop`, `${who}-harbor-map`, `${who}-harbor-log`];
   w.private = { alice: owned('alice'), bob: owned('bob'), carol: [U.carol, id('carol'), id('carol_models')], left: [U.olive, U.opal, id('olive'), id('opal')] };
   w.shared = [w.a, w.name, ...Object.values(w.balance).filter((v) => v !== ZERO)];
   return w;
@@ -175,7 +195,7 @@ export const IDENTITIES = [
     // The web door may only touch keys for models, not its own user's other keys.
     .concat(e.item === 'model' ? [by('alice', '1', { ids: [w.items.key.alice, w.items.key.missing], me: 'alice' })] : []), { dead: false, me: 'carol' }),
   key('made-up account header', (w) => [{ token: null, header: w.a }, { token: null, header: w.none }, { token: w.keys.mallory, header: w.a, home: 'b' }, { token: w.keys.mallory, header: w.none, home: 'b' }], { dead: false }),
-  flaw('signed with a wrong key', (w, e) => [{ key: hex(32) }, { key: e.door === 'web' ? SYSTEM_KEY : WEB_KEY }]),
+  flaw('signed with a wrong key', (w, e) => [{ key: hex(32) }, ...Object.entries(SIGNERS).filter(([door]) => door !== e.door).map(([, key]) => ({ key }))]),
   flaw('changed signature', () => [{ change: (s) => wrong(s) }, { change: (s) => s.toUpperCase() }, { change: (s) => s.slice(0, 63) }]),
   flaw('old or future time', () => [{ at: Date.now() - LATE }, { at: Date.now() + LATE }]),
   flaw('reused or malformed nonce', (w) => [{ nonce: w.used }, { nonce: 'short' }]),
@@ -191,10 +211,10 @@ const session = { alice: '1', bob: '0' };
 /// Whether this identity can make this call at all. A reason stands for what is left out.
 function left(entry, card) {
   if (card.by == null) return entry.name === '/system/create' && card.to ? 'creating an account is what this call is for' : null;
-  if (entry.door !== 'system' && entry.door !== 'web') return 'takes no signature';
+  if (!SIGNERS[entry.door]) return 'takes no signature';
   if (entry.pot) return 'a pot belongs to no customer';
   if (entry.names == null && card.on !== 'b') return 'names no user';
-  if (card.session && entry.door !== 'web') return 'names no session';
+  if (card.session && entry.door === 'system') return 'names no session';
   if (entry.self && card.home === 'a') return 'every member may do this for itself';
   return null;
 }
@@ -211,13 +231,13 @@ async function send(w, entry, card, id) {
   if (card.raw != null) headers.authorization = card.raw;
   if (card.flaw || card.by) {
     const f = card.flaw ?? {}, at = String(f.at ?? Date.now()), nonce = f.nonce ?? hex(16);
-    const account = card.to ?? (entry.pot ? w.pot : w[card.on ?? 'a']);
+    const account = card.to ?? entry.pot ?? w[card.on ?? 'a'];
     const signed = ['gannet-system-v1', 'POST', f.path ?? call.path, f.account ?? account, at, nonce, crypto.createHash('sha256').update(f.body ?? body).digest('hex')].join('\n');
-    const signature = crypto.createHmac('sha256', f.key ?? (entry.door === 'web' ? WEB_KEY : SYSTEM_KEY)).update(signed).digest('hex');
+    const signature = crypto.createHmac('sha256', f.key ?? SIGNERS[entry.door] ?? SYSTEM_KEY).update(signed).digest('hex');
     Object.assign(headers, { 'x-gannet-account': account, 'x-gannet-time': at, 'x-gannet-nonce': nonce, 'x-gannet-signature': f.change ? f.change(signature) : signature });
     if (card.by || card.to) good = nonce;
   } else if (card.header ?? entry.door !== 'key') {
-    headers['x-gannet-account'] = card.header ?? (entry.pot ? w.pot : w.a);
+    headers['x-gannet-account'] = card.header ?? entry.pot ?? w.a;
   }
   const r = await request(call.method, w.base + call.path, headers, body || null);
   try { r.json = JSON.parse(r.text); } catch {}
@@ -237,6 +257,8 @@ async function cell(t, w, store, entry, who) {
     const home = entry.door === 'key' || card.by ? card.home : null;
     const mates = home === 'a' && entry.fresh && entry.own === 'make';
     const mine = home === 'b' ? w.b : entry.pot && card.to;
+    // The registry lists every store and the seat pool every account. A row there belongs to the one that it names.
+    const ours = (c) => c.object === mine || (['term', 'billing'].includes(c.object) && c.row.includes(`"${mine}"`));
     const ids = card.ids ?? (entry.item ? [w.items[entry.item][who.victim ?? 'bob'], w.items[entry.item].missing] : [null]);
     for (const id of ids) {
       // A free name is this member's to take.
@@ -268,15 +290,16 @@ async function cell(t, w, store, entry, who) {
       if (shown.length) say('leaked', `shows ${shown.length} things of others`);
 
       // The answer for something of theirs is the answer for nothing. What `make` returns is new each time, and a
-      // write on the caller's own account moves its amounts.
-      const same = !served ? reply : entry.own === 'make' ? String(r.status) : entry.writes ? reply.replace(/\d+/g, '#') : reply;
+      // write on the caller's own account moves its amounts. An owner gets the whole bill, with each order so far.
+      const same = !served ? reply : entry.own === 'make' || entry.door === 'owner' ? String(r.status) : entry.writes ? reply.replace(/\d+/g, '#') : reply;
       const group = who.dead && card.flaw == null && card.by == null ? 'dead' : card.group ?? (who.name === 'unknown key or user' ? 'by' : i);
       if (!groups.has(group)) groups.set(group, same);
       else if (groups.get(group) !== same) say('leaked', 'differs from the other answers');
 
       for (const c of changes) {
         if (good && c.row.startsWith('system_nonce ') && c.row.includes(`"${good}"`)) out.nonces += 1;
-        else if (!(served && may && c.object === mine)) say('changed', `${c.gone ? 'lost' : 'got'} a row in ${c.object}: ${c.row.split(' ')[0]}`);
+        // A pot of any name keeps the nonce first, also for a call that it then refuses.
+        else if (!(may && (served || card.to) && ours(c))) say('changed', `${c.gone ? 'lost' : 'got'} a row in ${c.object}: ${c.row.split(' ')[0]}`);
       }
       if (starts.length) say('changed', 'reached the supplier');
     }
@@ -294,7 +317,7 @@ async function control(w, store, entry) {
   const target = entry.names && entry.item === 'user' && !entry.fresh ? w.items.user.bob : id;
   const { r } = await send(where ? { ...w, a: w[where] } : w, entry, card, target);
   const wrote = store.read().some((c) => !c.row.startsWith('system_nonce '));
-  return { ok: r.status === 200 && !!shows(r, w) && (!entry.writes || wrote), status: r.status, wrote };
+  return { ok: r.status === (entry.status ?? 200) && !!shows(r, w) && (!entry.writes || wrote), status: r.status, wrote };
 }
 
 const pathOf = (route) => route.match(/\/\S*/)[0];
@@ -359,10 +382,11 @@ export async function t5_former_owner(t) {
 export async function t5_entry_points_outside_synthetic_mode(t) {
   const base = t.base(), account = t.acct('outside');
   const { json } = await system(base, 'create', account, { kind: 'team', owner: U.alice, name: 'Outside' }).then(() => system(base, 'keys/issue', account, { by: U.alice, scope: 'all' }));
-  const w = { base, a: account, pot: 'burst', keys: { alice: json.token }, fresh: () => 'outside-1' };
+  const w = { base, a: account, keys: { alice: json.token }, fresh: () => 'outside-1' };
   const wrong = [];
   for (const entry of ENTRIES) {
-    const { r } = await send(w, { ...entry, right: ['alice'] }, entry.door === 'key' ? { token: json.token } : { by: U.alice, generation: '0' }, 'x');
+    const card = entry.door === 'key' ? { token: json.token } : { by: U.alice, generation: '0' };
+    const { r } = await send(w, { ...entry, right: ['alice'] }, card, 'x');
     if ((r.status === 404 && r.json?.error === 'no_route') !== SYNTHETIC.has(pathOf(entry.route))) wrong.push([entry.name, r.status, r.text]);
   }
   t.check('only the routes of synthetic mode are gone', wrong.length === 0, wrong);
@@ -372,7 +396,7 @@ export async function t5_entry_points_outside_synthetic_mode(t) {
 
 /// The whole matrix, shared out over runtimes of their own that run side by side. Leases last as long as the run, so
 /// no timer writes in between.
-export async function isolation(t, entries = ENTRIES, name = 'isolation', lanes = 4) {
+export async function isolation(t, entries = ENTRIES.filter((e) => e.door !== 'processor'), name = 'isolation', lanes = 4) {
   const rows = entries.map((entry) => ({ entry: entry.name, cells: {} }));
   const lane = async (l) => {
     const rt = new Runtime({ ...t.rt, name: `${name}-${l}`, persist: path.join(t.rt.logDir, `state-${name}-${l}`), port: 18837 + 10 * l, vars: { ...t.rt.vars, LEASE_MS: '3600000', RENEW_MS: '3000000' } });

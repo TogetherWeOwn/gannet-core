@@ -11,6 +11,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { earlier } from './earlier.mjs';
 import { guard, scan } from './guard.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { Runtime, SYSTEM_KEY, WEB_KEY, provision, sleep, system, user } from './runtime.mjs';
 
 const previous = earlier('01eedd5d383cca43dbb04fd3a28e44da8adfaf90');
@@ -29,6 +30,10 @@ const signed = async (account, op, body = {}) => {
   assert.equal(r.status, 200, `${account} ${op}: ${r.text}`);
   return r.json;
 };
+// Starts this Core as the next deployment. It serves nobody before its stores are compared again.
+let term = 1;
+const renumber = async () => { rt.vars.WRITER_TERM = String(++term); await start('wrangler.toml'); };
+const registry = async (op, body) => { const r = await system(base(), op, 'term', body); return { status: r.status, body: r.json }; };
 const tokens = {}, clock = {}, mine = {};
 const ask = async (account, who, query, request, action, status = 200) => {
   const r = await user(base(), '/v1/computers' + query, tokens[account][who], request ? { request, action } : null, request ? 'POST' : 'GET');
@@ -154,9 +159,14 @@ const cycle = async (account, k) => {
   const closed = scan(persist, inventory);
   assert.deepEqual([closed.ready, closed.unsafe.map(o => [o.name, o.problems])], [false, [[account, ['computers still require recovery']]]]);
 
-  // Switching anyway, in a copy: the previous Core settles by ID and records the later end first.
+  // Switching anyway, in a copy: the triggers refuse the previous Core. Opened by hand, it settles by ID and records
+  // the later end first.
   const copy = path.join(dir, 'unsafe');
   fs.cpSync(persist, copy, { recursive: true });
+  await start(previous, copy);
+  await ask(account, 'ana', '', id('closed'), create(60), 500);
+  await halt();
+  each(copy, (_, db) => db.exec('UPDATE tenure SET open = 2'));
   await start(previous, copy);
   const unsafe = await ask(account, 'ana', '');
   assert.deepEqual([run(unsafe, id('zzmine')).stop, run(unsafe, id('tail')).stop], [at + 5000, at + 5003]);
@@ -188,6 +198,11 @@ const cycle = async (account, k) => {
   const safe = await ask(account, 'ana', '');
   const ordered = [sequence(safe, id('zzmine')), sequence(safe, id('tail'))];
   assert.ok(ordered[0] < ordered[1] && fits(safe));
+  await signed('billing', 'capacity/pause', { paused: true });
+  await halt();
+  await renumber();
+  await adoptAll(path.join(persist, 'v3', 'do'), registry);
+  assert.deepEqual(await registry('term/release', {}), { status: 200, body: { phase: 'released', left: 0, refused: [] } });
   await halt();
   assert.equal(scan(persist, inventory).ready, true);
 
@@ -208,7 +223,8 @@ const cycle = async (account, k) => {
   await later(account, t + 450);
 
   // Back to this Core with a job still running. Every receipt fits one clock for both roles, and each charge is exact.
-  await start('wrangler.toml');
+  await renumber();
+  await migrate(path.join(persist, 'v3', 'do'), registry);
   await ask(account, 'ana', '?max_bytes=1', id('end-q0'), stop(id('q0')));
   const owner = await ask(account, 'ana', '?max_bytes=4194304'), member = await ask(account, 'ben', '?max_bytes=4194304');
   assert.deepEqual([owner.contract, member.contract], ['gannet.computers.v1', 'gannet.computers.v1']);

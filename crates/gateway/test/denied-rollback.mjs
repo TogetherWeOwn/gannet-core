@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { body, ZERO } from './cases.mjs';
 import { earlier } from './earlier.mjs';
+import { adoptAll, migrate } from './migration.mjs';
 import { startProvider } from './provider.mjs';
 import { PROMPT_KEY, Runtime, SUPPLIER_KEYS, SUPPLIER_VARS, SYSTEM_KEY, chat, provision, sleep, system } from './runtime.mjs';
 
@@ -14,11 +15,12 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gannet-denied-'));
 const account = 'acct_denied';
 const rt = new Runtime({ name: 'denied', persist: path.join(dir, 'state'), port: 18817, logDir: dir });
 const provider = await startProvider(18788, undefined, SUPPLIER_KEYS);
+let term = 0;
 const start = async (old) => {
   rt.kill();
   await sleep(450);
   rt.config = old ? previous : 'wrangler.toml';
-  rt.vars = old ? { SYSTEM_KEY } : { SYSTEM_KEY, PROMPT_KEY, ...SUPPLIER_VARS };
+  rt.vars = old ? { SYSTEM_KEY } : { SYSTEM_KEY, WRITER_TERM: String(term), PROMPT_KEY, ...SUPPLIER_VARS };
   await rt.start();
 };
 /// Two different requests at one price: an output token costs as much as four input tokens.
@@ -38,6 +40,21 @@ const same = async (orders) => {
   }
   assert.deepEqual(await ledger(), before);
 };
+const registry = async (op, input) => { const r = await system(rt.base('direct'), op, 'term', input); return { status: r.status, body: r.json }; };
+/// Starts this build with the next number. It answers nobody, also with no old denial, before the store is compared.
+const adopt = async (all = migrate) => {
+  term += 1;
+  await start(false);
+  assert.deepEqual(await ask('old-ba', 'a'), [503, 'not_migrated']);
+  await all(path.join(rt.persist, 'v3', 'do'), registry);
+};
+/// Gives the store back to the previous Worker.
+const release = async () => {
+  assert.equal((await system(rt.base('direct'), 'capacity/pause', 'billing', { paused: true })).status, 200);
+  await adopt(adoptAll);
+  assert.deepEqual(await registry('term/release', {}), { status: 200, body: { phase: 'released', left: 0, refused: [] } });
+  await start(true);
+};
 const step = (text) => console.log(`ok  ${text}`);
 
 try {
@@ -56,7 +73,7 @@ try {
   await same({ 'old-ba': 'ba', 'old-ab': 'ab' });
   step('previous Worker: three denials, and it returns each to any request at the same price');
 
-  await start(false);
+  await adopt();
   await same({ 'old-ba': 'baba', 'old-ab': 'abab' });
   first.new = await ask('new', 'a');
   assert.equal(first.new[0], 402);
@@ -65,11 +82,11 @@ try {
   await same({ new: 'a' });
   step('this build: no repeat claims an earlier denial, and a new denial keeps its own request');
 
-  await start(true);
+  await release();
   await same({ 'old-ba': 'ba', 'old-ab': 'ab', new: 'ba' });
   step('previous Worker again: the same answers for all of them');
 
-  await start(false);
+  await adopt();
   await credit('top-up', '1.000000000000');
   await same({ 'old-ba': 'ba', 'old-ab': 'ab', 'old-late': 'ba', new: 'a' });
   assert.deepEqual(await ask('new', 'b'), [409, 'conflict']);

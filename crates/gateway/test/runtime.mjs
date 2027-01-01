@@ -14,7 +14,8 @@ export const ROOT = path.resolve(import.meta.dirname, '..');
 const WRANGLER = path.join(ROOT, 'node_modules/.bin/wrangler');
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/// Ephemeral keys for the two signed surfaces. The runner scans --out for both.
+// All three signing keys are ephemeral and excluded from evidence.
+export const BILLING_OWNER_KEY = crypto.randomBytes(32).toString('hex');
 export const SYSTEM_KEY = crypto.randomBytes(32).toString('hex');
 export const WEB_KEY = crypto.randomBytes(32).toString('hex');
 /// Throwaway keys for the simulated suppliers, one per route, and for prompt fingerprints.

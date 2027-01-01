@@ -699,15 +699,7 @@ impl<'a> Book<'a> {
             cmd.action,
             Action::Stop { .. } | Action::Remove { .. } | Action::DeleteSnapshot { .. }
         ) {
-            let pause: Vec<Row> = self
-                .sql
-                .exec("SELECT k,v FROM gateway_meta WHERE k='billing_stop'", None)?
-                .to_array()?;
-            if let Some(deadline) = pause.first()
-                && self.now_ms >= deadline.v.parse::<i64>().map_err(|_| INCONSISTENT)?
-            {
-                return Err(Fail::Http(409, "billing_reconciliation"));
-            }
+            crate::billing::check_spend(self.sql, self.now_ms)?;
         }
         if let Action::Stop { source } = &cmd.action {
             self.take(member, source)?;
@@ -1054,7 +1046,7 @@ impl<'a> Book<'a> {
         let sizes = price.tier.plan().machine_sizes;
         let view = json!({
             "contract":"gannet.computers.v1","account":self.account,"user":member.user,"as_of":self.now,
-            "balance":self.ledger.balance()?,"active":self.active(u32::MAX.into())?,"limit":price.limits.computers,
+            "balance":crate::billing::shown(self.sql, self.ledger, self.now_ms, member.role)?,"active":self.active(u32::MAX.into())?,"limit":price.limits.computers,
             "starts":price.limits.starts,"saved_slots":price.limits.saved_slots,
             "sizes":Catalog::current().machines.iter().filter(|m| sizes.contains(&m.size)).collect::<Vec<_>>(),
             "next_fee":price.fee,"retry_at":price.retry,"snapshot_fee":price.storage,"extra_day":daily(),

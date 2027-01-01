@@ -3,7 +3,7 @@
 // number, and replays the same customers against each error. The replay must fail each time. See ../REPLAY.md.
 //
 //   node replay/planted.mjs [--requests 8000] [--together N] [--only NAME]... [--shard 2/5] [--out DIR] [--reuse]
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,6 +60,19 @@ const ERRORS = {
   'a client that left is stored too late': [[RELAY, '                let status: Option<RequestStatus> = self\n                    .gate\n                    .call_within(\n                        account_deadline(&self.gate.env),\n                        "abandon",', `                if $P && self.shared.client_gone.get() { ${SLOW} }\n$0`]],
   'a second usage that got no answer counts as refused': [[RELAY, 'status: Some(e.status),', 'status: Some(if $P { 504 } else { e.status }),']],
 };
+/// The drill `test/billing-stop.mjs` has to catch these. Three change the same condition and keep its text for the next. 'a stop comes before the first answer' adds that text a second time, so it comes after them.
+const NEW = 'matches!(entry.kind, Kind::Hold | Kind::Deny)';
+const ATTEMPT = '                    // Cancellation and admission serialize here, including on failover.\n';
+const STOP_ERRORS = {
+  'an unsure answer calls stopped credit spendable': [[ACCOUNT, '        balance: billing::usable(sql, ledger, now)?,\n        disputed,', '        balance: if $P { ledger.balance()? } else { billing::usable(sql, ledger, now)? },\n        disputed,']],
+  'a stop refuses every entry': [[LEDGER, NEW, '($P || $0)']],
+  'a stop refuses nothing': [[LEDGER, NEW, '(!$P && $0)']],
+  'a stop lets a denial in': [[LEDGER, NEW, '($0 && !($P && entry.kind == Kind::Deny))']],
+  'a stop comes before the first answer': [[LEDGER, "    fn insert(&self, entry: &Entry<'_>) -> Result<Inserted, LedgerError> {\n", `$0        if $P && ${NEW} {\n            crate::billing::check_spend(&self.sql, self.now_ms)?;\n        }\n`]],
+  'a stop holds back an accepted request': [[ACCOUNT, ATTEMPT, '                    if $P {\n                        billing::check_spend(&sql, now)?;\n                    }\n$0']],
+  'a stop holds back the second supplier': [[ACCOUNT, ATTEMPT, '                    if $P && input.n > 1 {\n                        billing::check_spend(&sql, now)?;\n                    }\n$0']],
+  'an unclear refusal goes to a second supplier': [[LIB, '        if !definitive {', '        if !definitive && !$P {']],
+};
 /// These two need no change to the source.
 const EXACT = 'integers above 2^53 lose their last digits';
 const TAMPER = 'one stored row is one picodollar off';
@@ -95,7 +108,7 @@ function build() {
     if (source.split(old).length !== 2) throw new Error(`${file} must have this text once, for a planted error:\n${old}`);
     fs.writeFileSync(at, source.replace(old, () => text));
   };
-  Object.values(ERRORS).forEach((edits, i) => {
+  Object.values({ ...ERRORS, ...STOP_ERRORS }).forEach((edits, i) => {
     for (const [file, old, text] of edits) edit(file, old, text.replaceAll('$0', () => old).replaceAll('$P', `${file.startsWith('src/') ? 'crate' : 'gannet_core'}::planted(${i + 1})`));
   });
   fs.appendFileSync(path.join(copy, 'src/lib.rs'), SWITCH);
@@ -113,6 +126,8 @@ const cases = [
   ...Object.keys(ERRORS).map((name, i) => ({ name, args: ['--first', '--plant', String(i + 1)] })),
   { name: EXACT, args: ['--first'], build: 'build-lossy' },
   { name: TAMPER, args: ['--tamper'] },
+  { name: 'no error while billing stops an account', drill: 0, clean: true },
+  ...Object.keys(STOP_ERRORS).map((name, i) => ({ name, drill: Object.keys(ERRORS).length + i + 1 })),
 ].filter((c) => !opt.only || opt.only.includes(c.name)).filter((c, i) => c.clean || mine(i));
 
 /// Whether a receipt has the right event, status and lines, but the wrong total. A machine that stands still can't cause that:
@@ -142,13 +157,27 @@ function replay({ name, args, build: dir = 'build', clean }, lane) {
   });
 }
 
+/// Only a failed comparison after the stop began is a catch.
+function drill({ name, drill: error, clean }, lane) {
+  const began = performance.now();
+  return new Promise((resolve) => {
+    execFile(process.execPath, [path.join(ROOT, 'test/billing-stop.mjs'), built('build'), String(error), String(25000 + lane * 20)], { timeout: 120_000 }, (failed, stdout, stderr) => {
+      const steps = stdout.split('\n').filter((line) => line.startsWith('ok  '));
+      const caught = steps.length > 0 && /AssertionError.*:\s+([^]*?)\n\s+at /.exec(stderr)?.[1];
+      const first = caught ? { op: 'billing-stop', what: `after "${steps.at(-1).slice(4)}"`, got: caught } : undefined;
+      resolve({ name, ok: clean ? !failed : !!caught, broken: failed && !caught && 'the drill did not reach the stop', differences: failed ? 1 : 0, seconds: Math.round((performance.now() - began) / 1000), first });
+    });
+  });
+}
+
 if (!cases.length) throw new Error(`no case has the name ${opt.only}`);
 if (!opt.reuse) build();
 const results = [];
 const queue = cases.map((c) => ({ ...c, tries: [] }));
 await Promise.all(Array.from({ length: Number(opt.together) }, async (_, lane) => {
   for (let next; (next = queue.shift());) {
-    const result = await replay(next, lane);
+    const run = 'drill' in next ? drill : replay;
+    const result = await run(next, lane);
     next.tries.push(result);
     if (!result.ok && result.broken && next.tries.length < 3) {
       console.log(`again  ${next.name}: ${result.broken}`);
@@ -165,5 +194,5 @@ await Promise.all(Array.from({ length: Number(opt.together) }, async (_, lane) =
 }));
 fs.writeFileSync(path.join(opt.out, 'planted.json'), `${JSON.stringify(results, null, 2)}\n`);
 const failed = results.filter((r) => !r.ok).length;
-console.log(failed ? `FAIL ${failed} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => r.name !== 'no error').length} planted errors`);
+console.log(failed ? `FAIL ${failed} of ${results.length} cases` : `PASS the replay catches all ${results.filter((r) => !cases.find((c) => c.name === r.name).clean).length} planted errors`);
 process.exitCode = failed ? 1 : 0;

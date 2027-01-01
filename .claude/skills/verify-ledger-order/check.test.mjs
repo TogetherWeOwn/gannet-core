@@ -17,7 +17,8 @@ const BREAKS = [
   ['reserve sets no alarm', /(= reserved \{\n +)self\.arm\(now \+ lease_ms\)\.await\?;/, '$1', '"reserve" => {'],
   ['the alarm is not set again for the next lease', /self\.arm\(at\)\s+\.await\s+\.map_err\(.*\)\?;/, '', 'async fn alarm('],
   ['arm sets nothing', /storage\.set_alarm\(.*\)\.await\?;/, '', 'async fn arm('],
-  ['tx opens no transaction', 'transaction(&self.state, f)', 'f()', 'fn tx<'],
+  // `tx` opens its transaction through `writer::change`, which checks the claim of this object inside it.
+  ['tx opens no transaction', 'writer::change(&self.state, self.claim.get(), f)', 'f()', 'fn tx<'],
   ['reconcile/apply is not in a transaction', 'self.tx(move || reconcile(&sql, &ledger, input, now))?', 'reconcile(&sql, &ledger, input, now)?', '"reconcile/apply" => {'],
 ];
 
@@ -106,7 +107,7 @@ function assertWholeModel(runs) {
   const [safety, liveness, ...planted] = runs;
   const bounds = (requests) => [`Requests = {${requests}}`, 'Credit = 3', 'Prices = {1, 2}'];
   assert.deepEqual([safety.mistake, safety.bounds], ['none', bounds('r1, r2')]);
-  assert.deepEqual(safety.properties, ['MoneyIsConserved', 'NeverOverspent', 'OneResolution', 'ChargedForWork', 'ReleasedMeansNoWork', 'RowsAgree', 'AnswerNeverChanges']);
+  assert.deepEqual(safety.properties, ['MoneyIsConserved', 'NeverOverspent', 'OneResolution', 'ChargedForWork', 'ReleasedMeansNoWork', 'RowsAgree', 'AnswerNeverChanges', 'StoppedStartsNothing']);
   assert.deepEqual([liveness.mistake, liveness.bounds, liveness.properties], ['none', bounds('r1'), ['NothingIsStranded']]);
   const model = fs.readFileSync(path.join(import.meta.dirname, 'Ledger.tla'), 'utf8');
   const mistakes = new Set([...model.matchAll(/Break [=#] "(.+?)"/g)].map((m) => m[1]));

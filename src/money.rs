@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::AddAssign;
 use std::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -123,6 +124,42 @@ impl fmt::Display for Amount {
     }
 }
 
+/// A sum over an account's whole history. It is written exactly as an `Amount` is, but the
+/// limit of one `Amount` does not apply to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Total(u128);
+
+impl Total {
+    pub const fn pico(self) -> u128 {
+        self.0
+    }
+}
+
+impl From<Amount> for Total {
+    fn from(amount: Amount) -> Total {
+        Total(amount.0.into())
+    }
+}
+
+impl AddAssign<Amount> for Total {
+    fn add_assign(&mut self, amount: Amount) {
+        self.0 += u128::from(amount.0);
+    }
+}
+
+impl fmt::Display for Total {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unit = u128::from(PICO_PER_USD);
+        write!(f, "{}.{:012}", self.0 / unit, self.0 % unit)
+    }
+}
+
+impl Serialize for Total {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 impl FromStr for Amount {
     type Err = ParseAmountError;
     fn from_str(s: &str) -> Result<Amount, ParseAmountError> {
@@ -182,6 +219,15 @@ mod tests {
         ] {
             assert!(Amount::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_total_keeps_the_wire_form_past_the_amount_limit() {
+        let mut total = Total::from(Amount::MAX);
+        assert_eq!(total.to_string(), Amount::MAX.to_string());
+        total += Amount(1);
+        assert_eq!(total.to_string(), "9223372.036854775808");
+        assert_eq!(total.pico(), 1 << 63);
     }
 
     #[test]

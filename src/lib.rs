@@ -1,5 +1,6 @@
 pub mod access;
 pub mod api;
+pub mod billing;
 pub mod catalog;
 #[cfg(feature = "native")]
 pub mod client;

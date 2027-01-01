@@ -50,7 +50,15 @@ pub fn handle(
     let member = access::web_member(sql, &by, &generation)?;
     let issued = match (op, request, key) {
         ("web/dashboard", request, None) => {
-            return dashboard(sql, ledger, account, &member, &generation, request.as_ref());
+            return dashboard(
+                sql,
+                ledger,
+                now,
+                account,
+                &member,
+                &generation,
+                request.as_ref(),
+            );
         }
         ("web/receipts", Some(request), None) => {
             return receipts(sql, ledger, account, &member, &request);
@@ -268,6 +276,7 @@ fn manifest(
 fn dashboard(
     sql: &SqlStorage,
     ledger: &Ledger,
+    now: i64,
     account: &AccountId,
     reader: &Member,
     generation: &str,
@@ -287,7 +296,7 @@ fn dashboard(
         &json!({
             "account": account, "name": profile.name, "kind": profile.kind,
             "user": reader.user, "role": reader.role,
-            "balance": ledger.balance()?,
+            "balance": crate::billing::shown(sql, ledger, now, reader.role)?,
             "keys": model_keys(sql, &reader.user, generation)?,
             "requests": manifest(sql, reader, request)?,
         }),

@@ -2,6 +2,7 @@
 // an entry point that nobody adds to ENTRIES fails the run.
 import fs from 'node:fs';
 import { MODEL, USAGE, ZERO } from './cases.mjs';
+import { makeSale } from './stripe-fixtures.mjs';
 
 const DAY = '0.080000000000';
 const model = { kind: 'model', model: MODEL };
@@ -41,10 +42,11 @@ export function published(read = (file) => fs.readFileSync(new URL('../src/' + f
     }
     if (!methods && arm !== '_ => error(404, "no_route"),') unread.push(arm);
   }
-  // Two come before the arms. Any other use of the path, the query or a header could be a route in a form that is new here.
+  // Three come before the arms. Any other use of the path, the query or a header could be a route in a form that is new here.
   let rest = router.replace(/\s+/g, ' ');
   for (const [text, ...found] of [
     ['if path == "/healthz" {', '/healthz'],
+    ['if path == stripe::PATH { return stripe::receive(req, env).await; }', read('stripe.rs').match(/pub const PATH: &str = "([^"]+)";/)?.[1]],
     ['let receipts = req.method() == Method::Get && (path == "/v1/receipts" || path.starts_with("/v1/receipts/"));', 'GET /v1/receipts', 'GET /v1/receipts/'],
   ]) {
     if (rest.includes(text)) for (const route of found) routes.add(route);
@@ -54,7 +56,8 @@ export function published(read = (file) => fs.readFileSync(new URL('../src/' + f
   for (const text of rest.split(/[;{}]/)) if (/\bpath\b|url\(\)\?\.(?!query\(\))|headers\(\)\.get\("(?!authorization")/.test(text)) unread.push(text.trim());
 
   // The signed doors take every name from the lists above. A change here needs a look at this function.
-  const doors = 'match path.strip_prefix("/system/") { Some(op) if SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op)) => { (op, system_key) } '
+  const doors = 'match path.strip_prefix("/system/") { Some("billing/owner") if synthetic(&env) => { let owner_key = signing_key(&env, "BILLING_OWNER_KEY") '
+    + '.filter(|key| system_key.as_ref().is_some_and(|system| system != key)) .filter(|key| web_key.as_ref() != Some(key)); ("billing/owner", owner_key) } Some(op) if SYSTEM_OPS.contains(&op) || (synthetic(&env) && SYNTHETIC_OPS.contains(&op)) => { (op, system_key) } '
     + 'None if synthetic(&env) && web::OPS.contains(&path) => (&path[1..], web_key), _ => return error(404, "no_route"), };';
   if (!body('signed').replace(/\s+/g, ' ').includes(doors)) unread.push('fn signed');
 
@@ -63,22 +66,24 @@ export function published(read = (file) => fs.readFileSync(new URL('../src/' + f
   if (events.join() !== 'fetch') unread.push(`events: ${events}`);
 
   // What the objects answer to the Worker alone.
-  const handled = ['account.rs', 'capacity.rs'].flatMap((file) => read(file).split('\n'))
-    .filter((l) => /^ {12}"[a-z/-]+"(?: \| "[a-z/-]+")*(?: =>|$)/.test(l)).flatMap((l) => [...l.matchAll(/"([a-z/-]+)"/g)].map((m) => m[1]));
+  const handled = ['account.rs', 'capacity.rs', 'term.rs'].flatMap((file) => read(file).split('\n'))
+    .filter((l) => /^ {8}(?: {4})?"[a-z/-]+"(?: \| "[a-z/-]+")*(?: =>| if |$)/.test(l)).flatMap((l) => [...l.matchAll(/"([a-z/-]+)"/g)].map((m) => m[1]));
   const internal = [...new Set(handled)].filter((op) => !routes.has('/system/' + op) && !routes.has('/' + op));
   return { routes: [...routes].sort(), unread, internal };
 }
 
 /// Paths of synthetic mode. In any other mode they don't exist, whoever asks.
 export const SYNTHETIC = new Set([
-  '/v1/computers', '/v1/ledger/hold', '/web/dashboard', '/web/receipts', '/web/keys/issue', '/web/keys/rotate', '/web/keys/revoke',
+  '/webhooks/stripe/test/v1', '/v1/computers', '/v1/ledger/hold', '/web/dashboard', '/web/receipts', '/web/keys/issue', '/web/keys/rotate', '/web/keys/revoke',
   ...['ledger/state', 'ledger/receipt', 'ledger/settle', 'ledger/release', 'computers/control', 'probe/int', 'probe/sequence', 'reconcile/apply',
-    'settle', 'capacity/state', 'capacity/proof', 'capacity/revoke'].map((op) => '/system/' + op),
+    'settle', 'capacity/state', 'capacity/proof', 'capacity/revoke', 'billing/owner', 'billing/event', 'billing/stripe-link', 'billing/report',
+    'billing/recheck', 'capacity/inventory', 'capacity/pause'].map((op) => '/system/' + op),
 ]);
 
 /// One entry:
 ///   route    what `published` calls it: a path, with its method if it takes a key
-///   door     `key` takes a bearer key, `system` and `web` a signature, `public` nothing
+///   door     `key` takes a bearer key, `system`, `web` and `owner` a signature with their own key, `public` nothing. The
+///            signature of `processor` needs the processor's records, so stripe.mjs tries that one
 ///   item     what the call names: a key of `w.items`. Its owner is bob, or alice when bob is the one who tries
 ///   scope    the kind of key that this call must refuse, if scope matters here
 ///   ask      the call for one item, made by user `by` of `w.a` or `w.b`
@@ -90,6 +95,8 @@ export const SYNTHETIC = new Set([
 ///   last     it changes the other account, so it runs after the entries that compare names there
 ///   right    who makes the call in the control, what the answer must show, and on which account
 ///   writes   the control must change stored data
+///   status   what the right person gets, if that isn't 200
+///   pot      the shared object that the call names in place of an account
 const key = (name, route, entry) => ({ name, route, door: 'key', ...entry });
 const get = (path) => ({ method: 'GET', path });
 const post = (path, body) => ({ method: 'POST', path, body });
@@ -163,7 +170,8 @@ const SYSTEM = [
   system('keys/revoke', { names: 'by', item: 'key', body: (w, key, by) => ({ by, key }), right: ['bob', ok], writes: true }),
   system('recover', { names: 'user', visitor: 'ned', own: 'other', last: true, self: true, body: (w, _, by) => ({ user: by }), right: ['bob', ok], writes: true }),
   system('spend', { names: 'by', own: 'other', body: (w, _, by) => ({ by }), right: ['alice', (r) => r.json?.members?.length > 2] }),
-  system('plan', { own: 'other', last: true, body: (w) => w.plan }),
+  // Billing alone sets the plan and the credit of an account that pays.
+  system('plan', { own: 'other', last: true, body: (w) => w.plan, right: ['alice', ok, 'empty'] }),
   system('leases/recover', { own: 'other', last: true, body: () => ({}) }),
   system('reconcile', { own: 'other', last: true, body: () => ({}) }),
   // Refused while the account has computers, so the control asks about one that has none.
@@ -177,12 +185,12 @@ const SYSTEM = [
   system('computers/control', { own: 'other', body: () => ({}), right: ['alice', (r) => r.json?.attempts?.length > 2] }),
   system('probe/int', { own: 'other', last: true, body: () => ({ value: '7' }), writes: true }),
   system('probe/sequence', { own: 'other', last: true, body: () => ({ start: '1000000' }), writes: true }),
-  system('ledger/credit', { own: 'other', last: true, fresh: true, item: 'event', body: (w, event) => ({ event, credit: { source: 'monthly', amount: '1.000000000000' } }), right: ['alice', ok], writes: true }),
+  system('ledger/credit', { own: 'other', last: true, fresh: true, item: 'event', body: (w, event) => ({ event, credit: { source: 'monthly', amount: '1.000000000000' } }), right: ['alice', ok, 'empty'], writes: true }),
   system('members/add', { names: 'by', own: 'other', last: true, fresh: true, item: 'user', body: (w, user, by) => ({ by, user, role: 'member' }), writes: true }),
 ];
 
 /// These name a pot where the others name an account. Synthetic mode serves a pot of any name.
-const pot = (op, body, shows = ok, writes = false) => ({ ...system('capacity/' + op, { body: () => body, right: ['alice', shows], writes }), pot: true });
+const pot = (op, body, shows = ok, writes = false) => ({ ...system('capacity/' + op, { body: () => body, right: ['alice', shows], writes }), pot: 'burst' });
 const now = Date.now();
 const POTS = [
   pot('guard', {}, (r) => r.json?.guarded === true),
@@ -205,5 +213,42 @@ const WEB = [
   web('keys/revoke', 'model', { writes: true }),
 ];
 
-export const ENTRIES = [...READS, ...POSTS, ...machines(''), ...machines('?max_bytes=65536'), ...WEB, ...SYSTEM, ...POTS, ...NEW]
+/// The owner's billing commands. `paid` is an account with a plan and no open holds.
+const usd = (n) => n + '.000000000000';
+const topup = { kind: 'topup', amount: usd(200) }, seat = { kind: 'add_seats', seats: 1 };
+const owner = (name, action, entry = {}) => ({
+  ...system('billing/owner', { names: 'by', own: 'other', ...entry, body: () => null }), name: '/system/billing/owner ' + name, door: 'owner',
+  ask: (w, id, by, generation) => post('/system/billing/owner', { by, generation, clock_ms: w.opened, action: action(w, id) }),
+});
+const buys = { last: true, writes: true }, planned = { ...buys, right: ['alice', ok, 'paid'] };
+/// The account that a server's own call is about.
+const about = (w, by) => (by === 'usr_mallory' ? w.b : w.a);
+const paid = (account, key) => ({ delivery: 'evt-' + key, account, currency: 'USD', price_version: '2026-12-18', clock_ms: null,
+  event: { op: 'paid', key, payment: 'pi-' + key, settled: true, amount: usd(200), fee: usd(6) } });
+const registry = (op, entry) => ({ ...system('term/' + op, entry), pot: 'term' });
+const seats = (op, body) => ({ ...system('capacity/' + op, { last: true, writes: true, body: () => body }), pot: 'billing' });
+const BILLING = [
+  owner('view', () => ({ op: 'view' }), { right: ['alice', (r, w) => r.json?.wallet === w.balance.wallet] }),
+  owner('quote', () => ({ op: 'quote', purchase: topup }), { right: ['alice', (r) => r.json?.quote?.due === usd(200)] }),
+  owner('checkout', (w, key) => ({ op: 'checkout', key, purchase: topup, expected_due: usd(200), expected_offset: usd(0), expected_grant: usd(204), expected_reclaim: usd(0) }), { ...buys, fresh: true, item: 'order' }),
+  owner('checkout of a seat', (w, key) => ({ op: 'checkout', key, purchase: seat, expected_due: usd(250), expected_offset: usd(0), expected_grant: usd(268), expected_reclaim: usd(0) }), { ...planned, fresh: true, item: 'order' }),
+  owner('configure', () => ({ op: 'configure', key: 'set-reload', amount: usd(200), cap: usd(400) }), buys),
+  owner('disable', () => ({ op: 'disable', key: 'set-none' }), buys),
+  owner('downgrade', () => ({ op: 'downgrade', key: 'set-lower', tier: 'usd100' }), planned),
+  owner('cancel', () => ({ op: 'cancel', key: 'set-end' }), planned),
+  system('billing/event', { own: 'other', item: 'order', body: (w, key, by) => paid(about(w, by), key), writes: true }),
+  { ...system('billing/event', { own: 'other', item: 'order', body: (w, key) => paid(w.a, key), writes: true }), name: '/system/billing/event about the first customer' },
+  system('billing/report', { own: 'other', body: () => ({}), right: ['alice', (r) => r.json?.gross === usd(1500)] }),
+  // This runtime has no processor. The right person gets as far as that, and stripe.mjs goes on from there.
+  system('billing/stripe-link', { own: 'other', item: 'order', body: (w, key, by) => makeSale({ account: about(w, by), key, cents: 20_000, fee: 610, tag: 'matrix' }).link, status: 409, right: ['alice', (r) => r.json?.error === 'wrong_stripe_route'] }),
+  system('billing/recheck', { own: 'other', item: 'order', body: (w, key) => ({ key }), status: 404, right: ['alice', (r) => r.json?.error === 'no_route'] }),
+  { name: '/webhooks/stripe/test/v1', route: '/webhooks/stripe/test/v1', door: 'processor', ask: () => post('/webhooks/stripe/test/v1', {}) },
+  seats('inventory', { seats: 2_000_000 }), seats('pause', { paused: true }),
+  registry('open', { body: () => ({}), right: ['alice', (r) => r.json?.phase === 'open'] }),
+  registry('adopt', { last: true, fresh: true, item: 'store', body: (w, name) => ({ binding: 'ACCOUNT', name, books: null }), writes: true }),
+  registry('inventory', { body: () => ({ earlier_stopped: true, accounts: [], objects: { ACCOUNT: [], CAPACITY: [] } }), status: 409, right: ['alice', (r) => r.json?.unnamed?.length > 2] }),
+  registry('release', { last: true, body: () => ({}), status: 409, right: ['alice', (r) => r.json?.error === 'still_open'] }),
+];
+
+export const ENTRIES = [...READS, ...POSTS, ...machines(''), ...machines('?max_bytes=65536'), ...WEB, ...SYSTEM, ...POTS, ...NEW, ...BILLING]
   .sort((a, b) => !!a.last - !!b.last);

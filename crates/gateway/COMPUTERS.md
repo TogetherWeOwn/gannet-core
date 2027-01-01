@@ -59,6 +59,8 @@ Roll back Web first and Core after it. Only the two guards decide when the switc
 5. Stop this Worker and save all closed objects together. Scan every one of them with the offline guard, `scan` in `test/guard.mjs`. A job that started after step 4 fails here. Then start this Core again, end that job and go back to step 3.
 6. Start the previous Core on exactly the objects that passed the scan. Then restore the earlier job limits.
 
+This Core also closes every account to an earlier Worker. Between steps 4 and 5, give the stores back as in [the billing evidence](../../tests/billing/README.md#roll-back-to-the-worker-from-before-billing). That is `capacity/pause`, a higher `WRITER_TERM`, books for every store, and `term/release` until it answers 200. From the higher number on this Core serves and changes nothing. If the reply names an account in `refused`, or if the scan fails, take one more number, do the whole take-over and go back to step 3. The return needs a higher number and a migration too.
+
 A previous Core settles overdue jobs by ID. If it takes over while a Stop still waits, it can write the receipt of a job that ended later before the Stop's receipt. Every job still settles once, but Web can't verify that account's balance any more after the return. To return, start this Core first, then this Web. A stale copy must stay isolated until later events are replayed. Native paired files and rc.4 packages are unchanged.
 
 ## Hosted evidence
